@@ -52,12 +52,20 @@ done
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${RESOURCES_DIR}/Scripts"
 
 cp "${SHOTREVIEW_BIN}" "${MACOS_DIR}/ShotReview"
 cp "${MCP_BIN}" "${MACOS_DIR}/shotreview-mcp"
 chmod +x "${MACOS_DIR}/ShotReview" "${MACOS_DIR}/shotreview-mcp"
 cp "${ICON_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
+
+# Bundle Python helper scripts (detect_shots.py, render scripts, etc.)
+if [[ -f "${ROOT_DIR}/Tools/detect_shots.py" ]]; then
+    cp "${ROOT_DIR}/Tools/detect_shots.py" "${RESOURCES_DIR}/Scripts/detect_shots.py"
+fi
+if [[ -f "${ROOT_DIR}/Tools/render_shot.py" ]]; then
+    cp "${ROOT_DIR}/Tools/render_shot.py" "${RESOURCES_DIR}/Scripts/render_shot.py"
+fi
 
 # Include bundled Blender bridge extension zip if built in later milestones.
 if [[ -f "${ROOT_DIR}/build/shot_review_bridge.zip" ]]; then
