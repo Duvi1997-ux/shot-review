@@ -396,6 +396,7 @@ private struct DetailRouterView: View {
 private struct FilmDetailView: View {
     let film: Film
     @Bindable var viewModel: AppViewModel
+    @State private var isMainBlendMissing = false
 
     private var dirtyPreviewCount: Int {
         film.enabledShots.filter { $0.dirtyPreview || $0.previewRev == nil }.count
@@ -529,7 +530,7 @@ private struct FilmDetailView: View {
                 .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
             }
 
-            if !FileManager.default.fileExists(atPath: film.mainBlendPath) {
+            if isMainBlendMissing {
                 MissingBlendBannerView(
                     path: film.mainBlendPath,
                     onRelink: {
@@ -655,6 +656,20 @@ private struct FilmDetailView: View {
             }
         }
         .padding(Brand.Space.s24)
+        .task(id: film.mainBlendPath) {
+            // Re-check every few seconds so the banner follows a drive being unplugged or reconnected,
+            // without touching the disk on every redraw.
+            let path = film.mainBlendPath
+            while !Task.isCancelled {
+                let missing = await Task.detached(priority: .utility) {
+                    !FileManager.default.fileExists(atPath: path)
+                }.value
+                if missing != isMainBlendMissing {
+                    isMainBlendMissing = missing
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
         .onAppear {
             viewModel.playerController.sync(film: film)
         }

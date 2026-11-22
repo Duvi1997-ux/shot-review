@@ -95,9 +95,13 @@ public struct CleanupManager: Sendable {
     /// - Protects every shot's current `previewRev` AND every `madeOnRev` referenced by any open
     ///   (non-approved, non-wontfix) note so Before/After Check Fixes never loses its Before frame.
     /// - Protects every shot's current `finalRev`.
+    /// - Protects the revision folder (and snapshot) of every render job that has not completed yet:
+    ///   queued, running and paused jobs always, and failed or cancelled jobs (which can be resumed)
+    ///   while their revision is newer than the shot's current one. A paused final keeps its frames
+    ///   for resume, and a running render never loses the folder it is writing into.
     /// - Never touches `film.json`, `notes.json`, `channel.json`, `notes/`, `renders/`, or any
     ///   `.blend` file outside `.shotreview/<stem>/snapshots/`.
-    public func analyze(film: Film, notes: [Note]) -> FilmStorageReport {
+    public func analyze(film: Film, notes: [Note], jobs: [RenderJob] = []) -> FilmStorageReport {
         let dataDir = AppPaths.filmDataDir(forMainBlendPath: film.mainBlendPath)
         let fm = FileManager.default
         guard fm.fileExists(atPath: dataDir.path) else {
@@ -133,6 +137,28 @@ public struct CleanupManager: Sendable {
             }
         }
 
+        // Protect revisions and snapshots that unfinished render jobs still need.
+        var protectedSnapshotPaths: Set<String> = []
+        for job in jobs where job.filmId == film.id && job.status != .completed {
+            let currentRev: Int? = switch job.kind {
+            case .preview: shotsById[job.shotId]?.previewRev
+            case .final: shotsById[job.shotId]?.finalRev
+            }
+            let isActive = job.status == .queued || job.status == .running || job.status == .paused
+            let isResumableAndNewer = currentRev.map { job.revision > $0 } ?? true
+            guard isActive || isResumableAndNewer else { continue }
+
+            switch job.kind {
+            case .preview:
+                protectedPreviewRevs[job.shotId, default: []].insert(job.revision)
+            case .final:
+                protectedFinalRevs[job.shotId, default: []].insert(job.revision)
+            }
+            if let snapshotPath = job.snapshotPath {
+                protectedSnapshotPaths.insert(URL(fileURLWithPath: snapshotPath).standardizedFileURL.path)
+            }
+        }
+
         var items: [CleanupItem] = []
 
         // 1. Old snapshots beyond the newest 3 in `.shotreview/<stem>/snapshots/`.
@@ -158,7 +184,8 @@ public struct CleanupManager: Sendable {
             }
 
             if sortedNewestFirst.count > retainedSnapshots {
-                for oldSnap in sortedNewestFirst.dropFirst(retainedSnapshots) {
+                for oldSnap in sortedNewestFirst.dropFirst(retainedSnapshots)
+                where !protectedSnapshotPaths.contains(oldSnap.standardizedFileURL.path) {
                     let size = Self.fileSizeBytes(at: oldSnap)
                     items.append(
                         CleanupItem(

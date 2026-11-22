@@ -314,26 +314,46 @@ public struct ClaudeSetup: Sendable {
     public func installMCPServer() async -> SetupActionResult {
         let snippet = expectedMCPSnippetJSON()
 
-        // 1. Prefer official `claude` CLI when available (SPEC §11.4).
+        // 1. Prefer official `claude` CLI when available (SPEC §11.4). Claude Code owns ~/.claude.json
+        //    and rewrites it often, so when the CLI exists we never edit the file ourselves.
         if let claudeCLI = findClaudeCLI() {
+            // `claude mcp add` refuses a name that already exists, so remove an old entry first.
+            if checkMCPServer().state != .missing {
+                _ = runProcess(
+                    executable: claudeCLI,
+                    arguments: ["mcp", "remove", "--scope", "user", Self.mcpServerName]
+                )
+            }
             let cliResult = runProcess(
                 executable: claudeCLI,
                 arguments: ["mcp", "add", "--scope", "user", Self.mcpServerName, "--", env.mcpExecutablePath]
             )
-            if cliResult.exitCode == 0 {
-                let checked = checkMCPServer()
-                if checked.state == .installed {
-                    return SetupActionResult(
-                        status: checked,
-                        message: "Registered via claude CLI. Start a new Claude chat to pick up the MCP server.",
-                        fallbackJSON: nil,
-                        backupPath: nil
-                    )
-                }
+            let checked = checkMCPServer()
+            if cliResult.exitCode == 0, checked.state == .installed {
+                return SetupActionResult(
+                    status: checked,
+                    message: "Registered via claude CLI. Start a new Claude chat to pick up the MCP server.",
+                    fallbackJSON: nil,
+                    backupPath: nil
+                )
             }
+
+            let cliError = [cliResult.stderr, cliResult.stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "exit \(cliResult.exitCode)"
+            let warn = SetupCheckStatus(
+                state: .warning,
+                detail: "claude mcp add failed: \(cliError)"
+            )
+            return SetupActionResult(
+                status: warn,
+                message: "The claude CLI could not register the MCP server (\(cliError)). Copy the JSON snippet below into \(env.claudeJSONURL.path) and start a new Claude chat.",
+                fallbackJSON: snippet,
+                backupPath: nil
+            )
         }
 
-        // 2. Direct edit of ~/.claude.json with backup, atomic write, and post-delay verification.
+        // 2. No claude CLI: direct edit of ~/.claude.json with backup, atomic write, and post-delay verification.
         let fm = FileManager.default
         let targetURL = env.claudeJSONURL
         var backupURL: URL?
@@ -790,7 +810,13 @@ public struct ClaudeSetup: Sendable {
         let stderr: String
     }
 
-    private func runProcess(executable: String, arguments: [String]) -> ProcessOutput {
+    /// Runs a child process, draining stdout and stderr at the same time (so a chatty child can never
+    /// block on a full pipe) and terminating it after `timeoutSeconds`.
+    private func runProcess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 120
+    ) -> ProcessOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -800,18 +826,62 @@ public struct ClaudeSetup: Sendable {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
         do {
             try process.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return ProcessOutput(
-                exitCode: process.terminationStatus,
-                stdout: String(data: outData, encoding: .utf8) ?? "",
-                stderr: String(data: errData, encoding: .utf8) ?? ""
-            )
         } catch {
             return ProcessOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
+
+        let outBox = PipeDataBox()
+        let errBox = PipeDataBox()
+        let readers = DispatchGroup()
+        for (pipe, box) in [(outPipe, outBox), (errPipe, errBox)] {
+            readers.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.set(pipe.fileHandleForReading.readDataToEndOfFile())
+                readers.leave()
+            }
+        }
+
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            timedOut = true
+            process.terminate()
+            if exited.wait(timeout: .now() + 5) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2)
+            }
+        }
+        // A grandchild could keep the pipes open; don't wait on them forever.
+        _ = readers.wait(timeout: .now() + 5)
+
+        var stderr = String(data: errBox.get(), encoding: .utf8) ?? ""
+        if timedOut {
+            stderr += (stderr.isEmpty ? "" : "\n") + "Timed out after \(Int(timeoutSeconds)) s."
+        }
+        return ProcessOutput(
+            exitCode: timedOut ? -2 : process.terminationStatus,
+            stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
+            stderr: stderr
+        )
+    }
+}
+
+/// Thread-safe holder for data read from a pipe on a background queue.
+private final class PipeDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ newData: Data) {
+        lock.lock(); defer { lock.unlock() }
+        data = newData
+    }
+
+    func get() -> Data {
+        lock.lock(); defer { lock.unlock() }
+        return data
     }
 }

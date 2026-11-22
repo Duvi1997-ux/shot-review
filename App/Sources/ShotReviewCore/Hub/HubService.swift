@@ -1667,18 +1667,24 @@ public actor HubService {
     }
 
     /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7).
-    /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, migrates `.shotreview/<stem>/`
-    /// when possible, and re-saves `film.json`, `notes.json`, and `channel.json` preserving all shots and notes.
+    /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, moves `.shotreview/<stem>/`
+    /// along with it, rebases extra `.blend` paths onto the new folder, and re-saves `film.json`,
+    /// `notes.json`, and `channel.json` preserving all shots and notes.
+    ///
+    /// Safety: refuses a `.blend` that another film already uses, refuses to merge into an existing
+    /// data folder, throws (changing nothing) if the data folder cannot be moved, and moves the data
+    /// folder back if saving fails afterwards.
     @discardableResult
     public func relinkFilm(filmId: UUID, newBlendPath: String) throws -> Film {
         guard let index = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
 
+        let fm = FileManager.default
         let newURL = URL(fileURLWithPath: newBlendPath).standardizedFileURL
         let newPath = newURL.path
         guard newURL.pathExtension.lowercased() == "blend",
-              FileManager.default.fileExists(atPath: newPath)
+              fm.fileExists(atPath: newPath)
         else {
             throw HubServiceError.invalidBlendPath(newPath)
         }
@@ -1688,34 +1694,76 @@ public actor HubService {
         let oldFolder = film.folder
         let oldMainRel = FilmStore.relativeBlendPath(oldMainBlendPath, relativeToFolder: oldFolder)
         let oldDataDir = AppPaths.filmDataDir(forMainBlendPath: oldMainBlendPath).standardizedFileURL
+        let isSamePath = URL(fileURLWithPath: oldMainBlendPath).standardizedFileURL.path == newPath
 
         let newFolder = newURL.deletingLastPathComponent().path
         let newName = newURL.deletingPathExtension().lastPathComponent
         let newMainRel = FilmStore.relativeBlendPath(newPath, relativeToFolder: newFolder)
         let newDataDir = AppPaths.filmDataDir(forMainBlendPath: newPath).standardizedFileURL
 
-        // Migrate existing `.shotreview/<oldStem>/` data folder (previews, finals, notes images, snapshots) if distinct.
-        let fm = FileManager.default
-        if oldDataDir != newDataDir,
-           fm.fileExists(atPath: oldDataDir.path),
-           !fm.fileExists(atPath: newDataDir.path) {
-            try fm.createDirectory(at: newDataDir.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do {
-                try fm.moveItem(at: oldDataDir, to: newDataDir)
-            } catch {
-                logger.log(
-                    "Could not move film data directory during relink (\(oldDataDir.path) -> \(newDataDir.path)): \(error.localizedDescription)",
-                    category: "hub"
+        // 1. Refuse a .blend that already belongs to another film (open, or with its own film.json).
+        if !isSamePath {
+            if let other = films.first(where: {
+                $0.id != filmId && URL(fileURLWithPath: $0.mainBlendPath).standardizedFileURL.path == newPath
+            }) {
+                throw HubServiceError.validationError(
+                    "\(newURL.lastPathComponent) is already open as the film \"\(other.name)\". Choose a different .blend file."
+                )
+            }
+            if let existing = try? store.loadFilm(mainBlendPath: newPath), existing.id != filmId {
+                throw HubServiceError.validationError(
+                    "\(newURL.lastPathComponent) already has its own Shot Review film (\"\(existing.name)\"). Choose a different .blend file."
                 )
             }
         }
 
-        // Update shots referencing the old main `.blend` file while keeping all UUIDs, names, and revisions intact.
-        for shotIdx in film.shots.indices {
-            if film.shots[shotIdx].blendFile == oldMainRel || film.shots[shotIdx].blendFile == oldMainBlendPath {
-                film.shots[shotIdx].blendFile = newMainRel
+        // 2. Move `.shotreview/<oldStem>/` (previews, finals, note images, snapshots) next to the new file.
+        //    Never merge into an existing folder, and fail before changing anything if the move fails.
+        var movedDataDir = false
+        if oldDataDir != newDataDir, fm.fileExists(atPath: oldDataDir.path) {
+            if fm.fileExists(atPath: newDataDir.path) {
+                let contents = (try? fm.contentsOfDirectory(atPath: newDataDir.path)) ?? []
+                guard contents.isEmpty else {
+                    throw HubServiceError.validationError(
+                        "A Shot Review data folder already exists at \(newDataDir.path). Move or rename it, then relink again."
+                    )
+                }
+                try fm.removeItem(at: newDataDir)
+            }
+            do {
+                try fm.createDirectory(at: newDataDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: oldDataDir, to: newDataDir)
+                movedDataDir = true
+            } catch {
+                throw HubServiceError.validationError(
+                    "Could not move the film's Shot Review data from \(oldDataDir.path) to \(newDataDir.path): \(error.localizedDescription). Nothing was changed."
+                )
             }
         }
+
+        // 3. Rebase blend paths onto the new folder while keeping all UUIDs, names, and revisions intact.
+        func rebasedBlendPath(_ stored: String) -> String {
+            if stored == oldMainRel || stored == oldMainBlendPath {
+                return newMainRel
+            }
+            let oldAbsolute = FilmStore.absoluteBlendPath(stored, inFolder: oldFolder)
+            if fm.fileExists(atPath: oldAbsolute) {
+                // The extra file stayed where it was: point at it from the new folder.
+                return FilmStore.relativeBlendPath(oldAbsolute, relativeToFolder: newFolder)
+            }
+            if !stored.hasPrefix("/"),
+               fm.fileExists(atPath: FilmStore.absoluteBlendPath(stored, inFolder: newFolder)) {
+                // The extra file moved along with the main file (same relative layout).
+                return stored
+            }
+            // Missing in both places: keep pointing at its last known location.
+            return FilmStore.relativeBlendPath(oldAbsolute, relativeToFolder: newFolder)
+        }
+
+        for shotIdx in film.shots.indices {
+            film.shots[shotIdx].blendFile = rebasedBlendPath(film.shots[shotIdx].blendFile)
+        }
+        film.extraBlendFiles = film.extraBlendFiles.map(rebasedBlendPath)
 
         film.mainBlendPath = newPath
         film.folder = newFolder
@@ -1725,9 +1773,23 @@ public actor HubService {
         let currentNotes = notesByFilm[film.id] ?? []
         let currentChannel = channelsByFilm[film.id] ?? ChannelState()
 
-        try store.saveFilm(film)
-        try store.saveNotes(currentNotes, mainBlendPath: film.mainBlendPath)
-        try store.saveChannel(currentChannel, mainBlendPath: film.mainBlendPath)
+        do {
+            try store.saveFilm(film)
+            try store.saveNotes(currentNotes, mainBlendPath: film.mainBlendPath)
+            try store.saveChannel(currentChannel, mainBlendPath: film.mainBlendPath)
+        } catch {
+            if movedDataDir {
+                do {
+                    try fm.moveItem(at: newDataDir, to: oldDataDir)
+                } catch let rollbackError {
+                    logger.log(
+                        "Relink rollback failed (\(newDataDir.path) -> \(oldDataDir.path)): \(rollbackError.localizedDescription)",
+                        category: "hub"
+                    )
+                }
+            }
+            throw error
+        }
 
         films[index] = film
         var entries = store.loadFilmLibrary().filter {

@@ -52,6 +52,8 @@ final class AppViewModel {
     private var knownCompletedJobIds: Set<UUID> = []
     private var knownFixedNoteIdsByFilm: [UUID: Set<UUID>] = [:]
     private var knownQuestionIdsByFilm: [UUID: Set<UUID>] = [:]
+    private var pendingSettingsPatches = 0
+    private var settingsUpdateTask: Task<Void, Never>?
 
     init(hub: HubService = HubService()) {
         self.hub = hub
@@ -199,7 +201,9 @@ final class AppViewModel {
             }
             NSApplication.shared.activate(ignoringOtherApps: true)
         case .settingsChanged(let updated):
-            self.settings = updated
+            if pendingSettingsPatches == 0 {
+                self.settings = updated
+            }
         case .jobsChanged(let updatedJobs, let waiting):
             self.jobs = updatedJobs
             self.waitingOnFinalDescription = waiting
@@ -803,15 +807,46 @@ final class AppViewModel {
         }
     }
 
+    /// Applies a settings change right away (so quick stepper/picker clicks build on each other),
+    /// then sends the patches to the hub one at a time, in order. Hub responses and broadcasts only
+    /// replace the local settings once no newer local change is still on its way.
     func updateSettings(_ patch: PatchSettingsRequest) {
-        Task {
+        settings = Self.applying(patch, to: settings)
+        pendingSettingsPatches += 1
+
+        let previous = settingsUpdateTask
+        settingsUpdateTask = Task {
+            await previous?.value
+            defer { self.pendingSettingsPatches -= 1 }
             do {
                 let updated = try await hub.updateSettings(patch)
-                self.settings = updated
+                if self.pendingSettingsPatches == 1 {
+                    self.settings = updated
+                }
             } catch {
                 self.errorMessage = error.localizedDescription
+                if self.pendingSettingsPatches == 1 {
+                    self.settings = await hub.getSettings()
+                }
             }
         }
+    }
+
+    private static func applying(_ patch: PatchSettingsRequest, to current: AppSettings) -> AppSettings {
+        var updated = current
+        if let blenderPath = patch.blenderPath, !blenderPath.isEmpty {
+            updated.blenderPath = blenderPath
+        }
+        if let preview = patch.defaultPreviewSettings {
+            updated.defaultPreviewSettings = preview
+        }
+        if let previewPriority = patch.previewPriority {
+            updated.previewPriority = previewPriority
+        }
+        if let finalPriority = patch.finalPriority {
+            updated.finalPriority = finalPriority
+        }
+        return updated
     }
 
     func refreshBridges() {
@@ -824,20 +859,35 @@ final class AppViewModel {
     func refreshStorageReports() {
         let currentFilms = films
         let currentNotes = notesByFilm
+        let currentJobs = jobs
         Task {
             let reports = await Task.detached(priority: .utility) {
                 let manager = CleanupManager()
                 return currentFilms.map { film in
-                    manager.analyze(film: film, notes: currentNotes[film.id] ?? [])
+                    manager.analyze(film: film, notes: currentNotes[film.id] ?? [], jobs: currentJobs)
                 }
             }.value
             self.storageReports = reports
         }
     }
 
+    /// Moves the chosen items to the Trash, but only those that are still reclaimable right now:
+    /// the confirmation sheet may have been open while a render started or a note was added.
     func cleanupFilmItems(_ items: [CleanupItem]) async -> CleanupResult {
+        let currentFilms = films
+        let currentNotes = notesByFilm
+        let currentJobs = await hub.getJobs()
         let result = await Task.detached(priority: .userInitiated) {
-            CleanupManager().executeCleanup(items: items)
+            let manager = CleanupManager()
+            let stillReclaimable = Set(
+                currentFilms.flatMap { film in
+                    manager.analyze(film: film, notes: currentNotes[film.id] ?? [], jobs: currentJobs)
+                        .reclaimableItems
+                        .map { $0.url.standardizedFileURL.path }
+                }
+            )
+            let safeItems = items.filter { stillReclaimable.contains($0.url.standardizedFileURL.path) }
+            return manager.executeCleanup(items: safeItems)
         }.value
         refreshStorageReports()
         return result
