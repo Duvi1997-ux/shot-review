@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+App/.build/
+App/.swiftpm/
+build/
+.blender-test/
+.test-data/
+TestFilm/.shotreview/
+TestFilm/renders/
+Tools/real-film-tests/
+Tools/real-film-detection/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
