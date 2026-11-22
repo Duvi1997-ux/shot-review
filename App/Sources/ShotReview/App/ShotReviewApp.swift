@@ -136,6 +136,74 @@ struct ShotReviewApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(viewModel.selectedFilm == nil)
             }
+
+            CommandMenu("Notes") {
+                Button("New Note Here") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.focusNewNoteField()
+                }
+                .keyboardShortcut("n", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Divider()
+
+                Button("Pin Tool") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.selectDrawingTool(.pin)
+                }
+                .keyboardShortcut("1", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Arrow Tool") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.selectDrawingTool(.arrow)
+                }
+                .keyboardShortcut("2", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Box Tool") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.selectDrawingTool(.box)
+                }
+                .keyboardShortcut("3", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Ellipse Tool") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.selectDrawingTool(.ellipse)
+                }
+                .keyboardShortcut("4", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Pen Tool") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.selectDrawingTool(.pen)
+                }
+                .keyboardShortcut("5", modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Cancel Drawing") {
+                    viewModel.clearDraftDrawing()
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil || (viewModel.draftShapes.isEmpty && viewModel.draftRangeEnd == nil))
+
+                Divider()
+
+                Button("Send to Claude") {
+                    if let film = viewModel.selectedFilm {
+                        viewModel.sendNotes(for: film.id)
+                    }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(viewModel.selectedFilm.map { viewModel.pendingSendCount(for: $0.id) == 0 } ?? true)
+
+                Button("Check Fixes") {
+                    viewModel.showingCheckFixesSheet = true
+                }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(viewModel.selectedFilm.map { viewModel.fixedNotes(for: $0.id).isEmpty } ?? true)
+            }
         }
     }
 
@@ -172,8 +240,11 @@ struct ContentView: View {
                 viewModel.handleDroppedFileURLs(items)
             }
         }
-        .frame(minWidth: 960, minHeight: 620)
+        .frame(minWidth: 1080, minHeight: 660)
         .onChange(of: viewModel.selection) { _, newSelection in
+            viewModel.clearDraftDrawing()
+            viewModel.draftNoteText = ""
+            viewModel.selectedNoteId = nil
             if case .film(let id) = newSelection,
                let film = viewModel.films.first(where: { $0.id == id }) {
                 viewModel.playerController.sync(film: film)
@@ -197,6 +268,9 @@ private struct SidebarView: View {
                         .tag(SidebarDestination.library)
                 } else {
                     ForEach(viewModel.films) { film in
+                        let openCount = viewModel.openNoteCount(for: film.id)
+                        let isClaudeWorking = viewModel.claudeState(for: film.id) == .working
+
                         HStack(spacing: Brand.Space.s8) {
                             AsyncThumbnailImage(
                                 url: AppPaths.filmCoverThumbnailURL(for: film),
@@ -211,14 +285,30 @@ private struct SidebarView: View {
                             )
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(film.name)
-                                    .lineLimit(1)
-                                    .foregroundStyle(Brand.Colors.text)
+                                HStack(spacing: Brand.Space.s4) {
+                                    Text(film.name)
+                                        .lineLimit(1)
+                                        .foregroundStyle(Brand.Colors.text)
+                                    if isClaudeWorking {
+                                        Circle()
+                                            .fill(Brand.Colors.accent)
+                                            .frame(width: 6, height: 6)
+                                            .help("Claude is working on this film")
+                                    }
+                                }
                                 Text("\(film.shots.count) shots")
                                     .font(.caption)
                                     .foregroundStyle(Brand.Colors.text2)
                             }
                             Spacer()
+                            if openCount > 0 {
+                                Text("\(openCount)")
+                                    .font(Brand.Font.mono(11, weight: .medium))
+                                    .foregroundStyle(Brand.Colors.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .brandBadge(fill: Brand.Colors.accentSoft)
+                            }
                         }
                         .tag(SidebarDestination.film(film.id))
                         .dropDestination(for: URL.self) { items, _ in
@@ -292,7 +382,7 @@ private struct DetailRouterView: View {
     }
 }
 
-// MARK: - Film Detail View (M2 Player + Shot Strip)
+// MARK: - Film Detail View (Player + Drawing Canvas + Shot Strip + Notes Panel)
 
 private struct FilmDetailView: View {
     let film: Film
@@ -304,6 +394,18 @@ private struct FilmDetailView: View {
 
     private var dirtyFinalCount: Int {
         film.enabledShots.filter { $0.dirtyFinal || $0.finalRev == nil }.count
+    }
+
+    private var filmNotes: [Note] {
+        viewModel.notes(for: film.id)
+    }
+
+    private var filmChannel: ChannelState {
+        viewModel.channel(for: film.id)
+    }
+
+    private var filmClaudeState: ClaudeConnectionState {
+        viewModel.claudeState(for: film.id)
     }
 
     var body: some View {
@@ -330,8 +432,12 @@ private struct FilmDetailView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 156)
+                .frame(width: 148)
                 .help("Switch between Preview and Final shot movies")
+
+                ClaudeStatePillView(state: filmClaudeState) {
+                    viewModel.showingClaudeConnectSheet = true
+                }
 
                 Spacer()
 
@@ -345,16 +451,18 @@ private struct FilmDetailView: View {
                     }
                 }
 
-                Button {
-                    viewModel.queuePreviews(for: film.id)
-                } label: {
-                    Label(
-                        dirtyPreviewCount > 0 ? "Render Previews (\(dirtyPreviewCount))" : "Previews Up to Date",
-                        systemImage: "play.square.stack"
-                    )
+                if dirtyPreviewCount > 0 {
+                    Button {
+                        viewModel.queuePreviews(for: film.id)
+                    } label: {
+                        Label(
+                            "Render Previews (\(dirtyPreviewCount))",
+                            systemImage: "play.square.stack"
+                        )
+                    }
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .disabled(viewModel.isBusy)
                 }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                .disabled(viewModel.isBusy || dirtyPreviewCount == 0)
 
                 Menu {
                     Button {
@@ -387,58 +495,117 @@ private struct FilmDetailView: View {
                 .overlay(Circle().strokeBorder(Brand.Colors.line, lineWidth: 1))
                 .help("Film options")
 
+                // Secondary capsule button so "Send to Claude" stays the ONE primary button in Film view (SPEC §13)
                 Button("Render Final…") {
                     viewModel.showingRenderFinalSheet = true
                 }
-                .buttonStyle(BrandGlassPrimaryButtonStyle())
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
             }
 
-            // Frame-Accurate Player + Transport + Scrubber
-            PlayerAndCanvasView(
-                film: film,
-                playerController: viewModel.playerController,
-                activeJobForFilm: viewModel.activeJob(for: film.id),
-                waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
-                onPauseFinal: {
-                    viewModel.pauseRunningFinal()
-                },
-                onRenderPreviews: {
-                    viewModel.queuePreviews(for: film.id)
-                }
-            )
+            // Main Workspace: Player + Shot Strip on left, Notes Inspector on right
+            HStack(alignment: .top, spacing: Brand.Space.s16) {
+                VStack(alignment: .leading, spacing: Brand.Space.s12) {
+                    PlayerAndCanvasView(
+                        film: film,
+                        playerController: viewModel.playerController,
+                        notes: filmNotes,
+                        selectedNoteId: viewModel.selectedNoteId,
+                        activeTool: $viewModel.activeDrawingTool,
+                        activeColor: $viewModel.activeDrawingColor,
+                        draftShapes: $viewModel.draftShapes,
+                        draftNoteText: $viewModel.draftNoteText,
+                        draftRangeEnd: $viewModel.draftRangeEnd,
+                        noteFieldFocusTrigger: viewModel.noteFieldFocusTrigger,
+                        activeJobForFilm: viewModel.activeJob(for: film.id),
+                        waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
+                        onPauseFinal: {
+                            viewModel.pauseRunningFinal()
+                        },
+                        onRenderPreviews: {
+                            viewModel.queuePreviews(for: film.id)
+                        },
+                        onAddDraftNote: {
+                            viewModel.addDraftNote()
+                        },
+                        onSelectNote: { note in
+                            viewModel.selectAndJumpToNote(note)
+                        },
+                        onUndoShape: {
+                            viewModel.undoLastDraftShape()
+                        },
+                        onClearShapes: {
+                            viewModel.clearDraftDrawing()
+                        }
+                    )
 
-            // Horizontal Shot Strip
-            ShotStripView(
-                film: film,
-                activeShotId: viewModel.playerController.currentShotId,
-                currentLocation: viewModel.playerController.currentLocation,
-                jobs: viewModel.jobs,
-                onSelectShot: { shot in
-                    viewModel.playerController.jumpToShot(shot.id)
-                },
-                onRerenderPreview: { shot in
-                    viewModel.queuePreviews(for: film.id, shotIds: [shot.id])
-                },
-                onRenderFinal: { shot in
-                    viewModel.queueFinals(for: film.id, shotIds: [shot.id])
-                },
-                onMarkChanged: { shot in
-                    viewModel.markShotChanged(filmId: film.id, shot: shot)
-                },
-                onRenameShot: { shot, newName in
-                    viewModel.renameShot(filmId: film.id, shot: shot, newName: newName)
-                },
-                onSplitShot: { shot, frame in
-                    viewModel.splitShot(filmId: film.id, shot: shot, atFrame: frame)
-                },
-                onToggleEnabled: { shot in
-                    viewModel.toggleShotEnabled(filmId: film.id, shot: shot)
-                },
-                onRevealFrames: { shot in
-                    viewModel.revealShotFrames(film: film, shot: shot)
+                    ShotStripView(
+                        film: film,
+                        activeShotId: viewModel.playerController.currentShotId,
+                        currentLocation: viewModel.playerController.currentLocation,
+                        jobs: viewModel.jobs,
+                        onSelectShot: { shot in
+                            viewModel.playerController.jumpToShot(shot.id)
+                        },
+                        onRerenderPreview: { shot in
+                            viewModel.queuePreviews(for: film.id, shotIds: [shot.id])
+                        },
+                        onRenderFinal: { shot in
+                            viewModel.queueFinals(for: film.id, shotIds: [shot.id])
+                        },
+                        onMarkChanged: { shot in
+                            viewModel.markShotChanged(filmId: film.id, shot: shot)
+                        },
+                        onRenameShot: { shot, newName in
+                            viewModel.renameShot(filmId: film.id, shot: shot, newName: newName)
+                        },
+                        onSplitShot: { shot, frame in
+                            viewModel.splitShot(filmId: film.id, shot: shot, atFrame: frame)
+                        },
+                        onToggleEnabled: { shot in
+                            viewModel.toggleShotEnabled(filmId: film.id, shot: shot)
+                        },
+                        onRevealFrames: { shot in
+                            viewModel.revealShotFrames(film: film, shot: shot)
+                        }
+                    )
                 }
-            )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                NotesPanelView(
+                    film: film,
+                    notes: filmNotes,
+                    channel: filmChannel,
+                    selectedNoteId: viewModel.selectedNoteId,
+                    copiedFeedback: viewModel.copiedMessageFeedback,
+                    onSelectNote: { note in
+                        viewModel.selectAndJumpToNote(note)
+                    },
+                    onDeleteNote: { note in
+                        viewModel.deleteNote(filmId: film.id, noteId: note.id)
+                    },
+                    onApproveNote: { note in
+                        viewModel.approveNote(filmId: film.id, noteId: note.id)
+                    },
+                    onReopenNote: { note, reply in
+                        viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)
+                    },
+                    onAnswerQuestion: { question, optionIds in
+                        viewModel.answerQuestion(filmId: film.id, questionId: question.id, selectedOptionIds: optionIds)
+                    },
+                    onSendToClaude: {
+                        viewModel.sendNotes(for: film.id)
+                    },
+                    onCopyAsMessage: {
+                        viewModel.copyNotesAsMessage(for: film)
+                    },
+                    onCheckFixes: {
+                        viewModel.showingCheckFixesSheet = true
+                    }
+                )
+                .frame(width: 320)
+                .frame(maxHeight: .infinity)
+            }
         }
         .padding(Brand.Space.s24)
         .onAppear {
@@ -458,6 +625,29 @@ private struct FilmDetailView: View {
                     viewModel.showingRenderFinalSheet = false
                     viewModel.queueFinals(for: film.id, all: true)
                 }
+            )
+        }
+        .sheet(isPresented: $viewModel.showingClaudeConnectSheet) {
+            ClaudeConnectSheet(
+                film: film,
+                state: filmClaudeState,
+                onDismiss: { viewModel.showingClaudeConnectSheet = false }
+            )
+        }
+        .sheet(isPresented: $viewModel.showingCheckFixesSheet) {
+            CheckFixesSheetView(
+                film: film,
+                fixedNotes: viewModel.fixedNotes(for: film.id),
+                onApprove: { note in
+                    viewModel.approveNote(filmId: film.id, noteId: note.id)
+                },
+                onReopen: { note, reply in
+                    viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)
+                },
+                onJumpToNote: { note in
+                    viewModel.selectAndJumpToNote(note)
+                },
+                onDismiss: { viewModel.showingCheckFixesSheet = false }
             )
         }
     }

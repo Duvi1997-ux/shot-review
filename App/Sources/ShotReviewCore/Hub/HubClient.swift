@@ -110,6 +110,89 @@ public struct HubClient: Sendable {
         try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/resume")
     }
 
+    // MARK: - Notes, Questions & Long-Poll Wait
+
+    public func listNotes(filmId: UUID, status: NoteStatus? = nil) async throws -> [Note] {
+        var path = "/api/films/\(filmId.uuidString)/notes"
+        if let status {
+            path += "?status=\(status.rawValue)"
+        }
+        return try await send(method: "GET", path: path)
+    }
+
+    public func createNote(filmId: UUID, request: CreateNoteRequest) async throws -> Note {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/notes",
+            body: request
+        )
+    }
+
+    public func updateNote(filmId: UUID, noteId: UUID, request: UpdateNoteRequest) async throws -> Note {
+        try await send(
+            method: "PATCH",
+            path: "/api/films/\(filmId.uuidString)/notes/\(noteId.uuidString)",
+            body: request
+        )
+    }
+
+    public func updateNote(noteId: UUID, request: UpdateNoteRequest) async throws -> Note {
+        try await send(
+            method: "PATCH",
+            path: "/api/notes/\(noteId.uuidString)",
+            body: request
+        )
+    }
+
+    public func deleteNote(filmId: UUID, noteId: UUID) async throws {
+        _ = try await rawRequest(
+            method: "DELETE",
+            path: "/api/films/\(filmId.uuidString)/notes/\(noteId.uuidString)"
+        )
+    }
+
+    public func sendNotes(filmId: UUID) async throws -> SendNotesResponse {
+        try await send(method: "POST", path: "/api/films/\(filmId.uuidString)/send")
+    }
+
+    public func getChannel(filmId: UUID) async throws -> ChannelState {
+        try await send(method: "GET", path: "/api/films/\(filmId.uuidString)/channel")
+    }
+
+    public func askQuestion(filmId: UUID, request: AskQuestionRequest) async throws -> ClaudeQuestion {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/questions",
+            body: request
+        )
+    }
+
+    public func answerQuestion(
+        filmId: UUID,
+        questionId: UUID,
+        selectedOptionIds: [String]
+    ) async throws -> ClaudeQuestion {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/questions/\(questionId.uuidString)/answer",
+            body: AnswerQuestionRequest(selectedOptionIds: selectedOptionIds)
+        )
+    }
+
+    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90) async throws -> WaitResponse {
+        let clamped = max(1, min(100, seconds))
+        var queryItems: [String] = ["seconds=\(clamped)"]
+        if let filmId {
+            queryItems.append("film=\(filmId.uuidString)")
+        }
+        let path = "/api/wait?\(queryItems.joined(separator: "&"))"
+        return try await send(
+            method: "GET",
+            path: path,
+            timeoutInterval: TimeInterval(clamped + 20)
+        )
+    }
+
     // MARK: - Generic Request Helpers
 
     public func send<Response: Decodable>(

@@ -181,6 +181,14 @@ public struct AppPaths: Sendable {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("notes", isDirectory: true)
     }
 
+    public static func noteCompositedPNGURL(forMainBlendPath mainBlendPath: String, noteId: UUID) -> URL {
+        noteImagesDir(forMainBlendPath: mainBlendPath).appendingPathComponent("\(noteId.uuidString).png")
+    }
+
+    public static func noteCleanPNGURL(forMainBlendPath mainBlendPath: String, noteId: UUID) -> URL {
+        noteImagesDir(forMainBlendPath: mainBlendPath).appendingPathComponent("\(noteId.uuidString)-clean.png")
+    }
+
     public static func rendersDir(forMainBlendPath mainBlendPath: String, customRendersFolder: String? = nil) -> URL {
         if let customRendersFolder, !customRendersFolder.isEmpty {
             return URL(fileURLWithPath: customRendersFolder, isDirectory: true)

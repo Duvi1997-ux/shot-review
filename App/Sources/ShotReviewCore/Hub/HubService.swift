@@ -5,9 +5,13 @@ import Foundation
 public enum HubEvent: Sendable {
     case started(HubDiscovery)
     case filmsChanged([Film])
+    case filmUpdated(Film)
     case filmFocused(Film)
     case settingsChanged(AppSettings)
     case jobsChanged([RenderJob], waitingOnFinal: String?)
+    case notesChanged(filmId: UUID)
+    case channelChanged(filmId: UUID)
+    case claudeStateChanged(filmId: UUID?, state: ClaudeConnectionState)
 }
 
 public struct PingResponse: Codable, Equatable, Sendable {
@@ -176,8 +180,11 @@ public struct FilmDetailResponse: Codable, Equatable, Sendable {
 public enum HubServiceError: Error, LocalizedError, Sendable {
     case filmNotFound(UUID)
     case shotNotFound(UUID)
+    case noteNotFound(UUID)
+    case questionNotFound(UUID)
     case invalidBlendPath(String)
     case invalidSplitFrame(Int, Int, Int)
+    case validationError(String)
 
     public var errorDescription: String? {
         switch self {
@@ -185,10 +192,16 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
             "Film not found: \(id.uuidString)"
         case .shotNotFound(let id):
             "Shot not found: \(id.uuidString)"
+        case .noteNotFound(let id):
+            "Note not found: \(id.uuidString)"
+        case .questionNotFound(let id):
+            "Question not found: \(id.uuidString)"
         case .invalidBlendPath(let path):
             "Invalid or missing .blend file: \(path)"
         case .invalidSplitFrame(let frame, let start, let end):
             "Split frame \(frame) must be strictly greater than \(start) and less than or equal to \(end)."
+        case .validationError(let message):
+            message
         }
     }
 }
@@ -196,6 +209,13 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
 // MARK: - Hub Service Actor
 
 public actor HubService {
+    private struct ActiveWaiter {
+        let id: UUID
+        let filmId: UUID?
+        let continuation: CheckedContinuation<WaitResponse, Never>
+        let timeoutTask: Task<Void, Never>
+    }
+
     public let paths: AppPaths
     public let renderQueue: RenderQueue
     private let store: FilmStore
@@ -214,6 +234,9 @@ public actor HubService {
     private var jobs: [RenderJob] = []
     private var waitingOnFinal: String?
 
+    private var activeWaiters: [UUID: ActiveWaiter] = [:]
+    private var lastWildcardWaitEndedAt: Date?
+    private var graceExpiryTasks: [String: Task<Void, Never>] = [:]
     private var subscribers: [UUID: AsyncStream<HubEvent>.Continuation] = [:]
 
     public init(
@@ -303,6 +326,24 @@ public actor HubService {
     }
 
     public func stop() async {
+        for (_, task) in graceExpiryTasks {
+            task.cancel()
+        }
+        graceExpiryTasks.removeAll()
+
+        let waiters = activeWaiters.values
+        activeWaiters.removeAll()
+        for waiter in waiters {
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(
+                returning: WaitResponse(
+                    hasEvents: false,
+                    filmId: waiter.filmId,
+                    message: "Hub stopped."
+                )
+            )
+        }
+
         await renderQueue.stop()
         server?.stop()
         server = nil
@@ -359,16 +400,665 @@ public actor HubService {
         notesByFilm[filmId] ?? []
     }
 
+    public func getChannel(filmId: UUID) -> ChannelState {
+        channelsByFilm[filmId] ?? ChannelState()
+    }
+
     public func claudeState(for filmId: UUID) -> ClaudeConnectionState {
-        let channel = channelsByFilm[filmId] ?? ChannelState()
+        claudeConnectionState(for: filmId)
+    }
+
+    public func claudeConnectionState(for filmId: UUID?) -> ClaudeConnectionState {
         let now = Date()
-        if let waitEnded = channel.lastWaitEndedAt, now.timeIntervalSince(waitEnded) < 3.0 {
+
+        // 1. Active waiter matching this film (or wildcard).
+        let hasActiveWaiter = activeWaiters.values.contains { waiter in
+            guard let filmId else { return true }
+            return waiter.filmId == nil || waiter.filmId == filmId
+        }
+        if hasActiveWaiter {
             return .waiting
         }
-        if let delivered = channel.lastDeliveredAt, now.timeIntervalSince(delivered) < 1800.0 {
-            return .working
+
+        // 2. Grace period (< 3 s since last wait ended) so the pill doesn't blink between polls.
+        if let wildcardEnded = lastWildcardWaitEndedAt, now.timeIntervalSince(wildcardEnded) < 3.0 {
+            return .waiting
         }
+        if let filmId {
+            if let waitEnded = channelsByFilm[filmId]?.lastWaitEndedAt,
+               now.timeIntervalSince(waitEnded) < 3.0 {
+                return .waiting
+            }
+        } else {
+            for channel in channelsByFilm.values {
+                if let waitEnded = channel.lastWaitEndedAt, now.timeIntervalSince(waitEnded) < 3.0 {
+                    return .waiting
+                }
+            }
+        }
+
+        // 3. Working if events were delivered within the last 30 minutes.
+        if let filmId {
+            if let delivered = channelsByFilm[filmId]?.lastDeliveredAt,
+               now.timeIntervalSince(delivered) < 1800.0 {
+                return .working
+            }
+        } else {
+            for channel in channelsByFilm.values {
+                if let delivered = channel.lastDeliveredAt, now.timeIntervalSince(delivered) < 1800.0 {
+                    return .working
+                }
+            }
+        }
+
         return .disconnected
+    }
+
+    // MARK: - Notes, Questions, Inbox & Long-Poll Wait
+
+    public func listNotes(filmId: UUID, status: NoteStatus? = nil) throws -> [Note] {
+        guard films.contains(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let all = notesByFilm[filmId] ?? []
+        guard let status else { return all }
+        return all.filter { $0.status == status }
+    }
+
+    public func createNote(
+        filmId: UUID,
+        shotId: UUID,
+        blendFrame: Int,
+        filmFrame: Int,
+        rangeEnd: Int? = nil,
+        text: String,
+        drawing: [DrawingShape] = [],
+        madeOnRev: Int? = nil
+    ) throws -> Note {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        guard let shot = film.shots.first(where: { $0.id == shotId }) else {
+            throw HubServiceError.shotNotFound(shotId)
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty && drawing.isEmpty {
+            throw HubServiceError.validationError("A note must contain either text or a drawing annotation.")
+        }
+
+        let validRangeEnd: Int?
+        if let rangeEnd, rangeEnd > blendFrame {
+            validRangeEnd = rangeEnd
+        } else {
+            validRangeEnd = nil
+        }
+
+        let resolvedRev = madeOnRev ?? shot.previewRev ?? film.revision
+        let note = Note(
+            shotId: shotId,
+            blendFrame: blendFrame,
+            filmFrame: max(0, filmFrame),
+            rangeEnd: validRangeEnd,
+            text: trimmed,
+            drawing: drawing,
+            status: .draft,
+            madeOnRev: resolvedRev
+        )
+
+        var notes = notesByFilm[filmId] ?? []
+        notes.append(note)
+        notesByFilm[filmId] = notes
+        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        broadcast(.notesChanged(filmId: filmId))
+        logger.log("Created draft note \(note.id.uuidString) on '\(film.name)' (\(shot.name) f \(blendFrame))", category: "notes")
+        return note
+    }
+
+    public func updateNote(
+        filmId: UUID? = nil,
+        noteId: UUID,
+        request: UpdateNoteRequest
+    ) throws -> Note {
+        let located = try locateNote(filmId: filmId, noteId: noteId)
+        let filmIndex = located.filmIndex
+        let noteIndex = located.noteIndex
+        var film = films[filmIndex]
+        var notes = notesByFilm[film.id] ?? []
+        var note = notes[noteIndex]
+
+        if let newText = request.text {
+            note.text = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let newDrawing = request.drawing {
+            note.drawing = newDrawing
+        }
+        if request.clearRangeEnd == true {
+            note.rangeEnd = nil
+        } else if let newRangeEnd = request.rangeEnd {
+            note.rangeEnd = newRangeEnd > note.blendFrame ? newRangeEnd : nil
+        }
+
+        let trimmedReply = request.reply?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var filmDidChange = false
+        var shouldWakeWaiters = false
+
+        if let newStatus = request.status {
+            switch newStatus {
+            case .working:
+                note.status = .working
+                if let reply = trimmedReply, !reply.isEmpty {
+                    note.replies.append(NoteReply(from: .claude, text: reply))
+                }
+
+            case .fixed:
+                guard let reply = trimmedReply, !reply.isEmpty else {
+                    throw HubServiceError.validationError("Marking a note fixed requires a non-empty reply.")
+                }
+                note.replies.append(NoteReply(from: .claude, text: reply))
+                note.status = .fixed
+                note.fixedAt = Date()
+                note.fixedInRev = film.revision
+
+                if let datablocks = request.changedDatablocks, !datablocks.isEmpty {
+                    var merged = note.changedDatablocks ?? []
+                    for block in datablocks where !merged.contains(block) {
+                        merged.append(block)
+                    }
+                    note.changedDatablocks = merged
+                }
+
+                let touchedShotIds = resolveTouchedShotIds(in: film, requested: request.shotsTouched, defaultShotId: note.shotId)
+                let summarySource = note.text.isEmpty ? "note" : note.text
+                let summary = summarySource.count > 60
+                    ? String(summarySource.prefix(57)) + "…"
+                    : summarySource
+                let reason = "Fixed: \(summary)"
+
+                for idx in film.shots.indices where touchedShotIds.contains(film.shots[idx].id) {
+                    film.shots[idx].dirtyPreview = true
+                    film.shots[idx].dirtyFinal = true
+                    film.shots[idx].dirtyReason = reason
+                    filmDidChange = true
+                }
+
+            case .question, .wontfix:
+                note.status = newStatus
+                if let reply = trimmedReply, !reply.isEmpty {
+                    note.replies.append(NoteReply(from: .claude, text: reply))
+                }
+
+            case .approved:
+                note.status = .approved
+                if let reply = trimmedReply, !reply.isEmpty {
+                    note.replies.append(NoteReply(from: .duvan, text: reply))
+                }
+                var channel = channelsByFilm[film.id] ?? ChannelState()
+                channel.inbox.append(InboxEvent(kind: .noteApproved, filmId: film.id, noteIds: [note.id]))
+                channelsByFilm[film.id] = channel
+                try store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+                broadcast(.channelChanged(filmId: film.id))
+                shouldWakeWaiters = true
+
+            case .reopened:
+                note.status = .reopened
+                if let reply = trimmedReply, !reply.isEmpty {
+                    note.replies.append(NoteReply(from: .duvan, text: reply))
+                }
+
+            case .draft, .sent:
+                note.status = newStatus
+                if newStatus == .sent && note.sentAt == nil {
+                    note.sentAt = Date()
+                }
+            }
+        } else if let reply = trimmedReply, !reply.isEmpty {
+            note.replies.append(NoteReply(from: .duvan, text: reply))
+        }
+
+        notes[noteIndex] = note
+        notesByFilm[film.id] = notes
+        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+
+        if filmDidChange {
+            film.updatedAt = Date()
+            try store.saveFilm(film)
+            films[filmIndex] = film
+            broadcast(.filmUpdated(film))
+        }
+
+        broadcast(.notesChanged(filmId: film.id))
+
+        if shouldWakeWaiters {
+            wakeWaiters(for: film.id)
+        }
+
+        return note
+    }
+
+    public func deleteNote(filmId: UUID, noteId: UUID) throws {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var notes = notesByFilm[filmId] ?? []
+        guard let index = notes.firstIndex(where: { $0.id == noteId }) else {
+            throw HubServiceError.noteNotFound(noteId)
+        }
+        guard notes[index].status == .draft else {
+            throw HubServiceError.validationError("Only draft notes can be deleted.")
+        }
+        notes.remove(at: index)
+        notesByFilm[filmId] = notes
+        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        broadcast(.notesChanged(filmId: filmId))
+    }
+
+    public func sendNotes(filmId: UUID) async throws -> SendNotesResponse {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+
+        let currentNotes = notesByFilm[filmId] ?? []
+        let pendingNotes = currentNotes.filter { $0.status == .draft || $0.status == .reopened }
+        guard !pendingNotes.isEmpty else {
+            return SendNotesResponse(filmId: filmId, sentNotes: [], imagePaths: [:])
+        }
+
+        // Composite frame PNGs for each note outside mutable actor state mutations.
+        let shotsById = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0) })
+        var imagePaths: [String: CompositedNoteImages] = [:]
+        for note in pendingNotes {
+            let composited = try await NoteImageCompositor.composite(
+                note: note,
+                film: film,
+                shot: shotsById[note.shotId]
+            )
+            imagePaths[note.id.uuidString] = composited
+        }
+
+        // Re-fetch latest film & notes after awaiting image compositing for actor reentrancy safety.
+        guard let latestFilm = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let pendingIdSet = Set(pendingNotes.map(\.id))
+        let now = Date()
+        var notes = notesByFilm[filmId] ?? []
+        var sentNotes: [Note] = []
+        var sentIds: [UUID] = []
+
+        for idx in notes.indices {
+            guard pendingIdSet.contains(notes[idx].id),
+                  notes[idx].status == .draft || notes[idx].status == .reopened
+            else {
+                continue
+            }
+            notes[idx].status = .sent
+            notes[idx].sentAt = now
+            sentNotes.append(notes[idx])
+            sentIds.append(notes[idx].id)
+        }
+
+        guard !sentIds.isEmpty else {
+            return SendNotesResponse(filmId: filmId, sentNotes: [], imagePaths: [:])
+        }
+
+        notesByFilm[filmId] = notes
+        try store.saveNotes(notes, mainBlendPath: latestFilm.mainBlendPath)
+
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        channel.inbox.append(InboxEvent(kind: .notesSent, filmId: filmId, noteIds: sentIds, createdAt: now))
+        channelsByFilm[filmId] = channel
+        try store.saveChannel(channel, mainBlendPath: latestFilm.mainBlendPath)
+
+        logger.log("Sent \(sentIds.count) note(s) for '\(latestFilm.name)'", category: "notes")
+        broadcast(.notesChanged(filmId: filmId))
+        broadcast(.channelChanged(filmId: filmId))
+
+        wakeWaiters(for: filmId)
+
+        return SendNotesResponse(
+            filmId: filmId,
+            sentNotes: sentNotes,
+            imagePaths: imagePaths
+        )
+    }
+
+    public func askQuestion(
+        filmId: UUID,
+        question: String,
+        options: [QuestionOption],
+        multi: Bool = false
+    ) throws -> ClaudeQuestion {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw HubServiceError.validationError("Question text cannot be empty.")
+        }
+        guard !options.isEmpty else {
+            throw HubServiceError.validationError("Question must provide at least one option.")
+        }
+
+        let q = ClaudeQuestion(
+            filmId: filmId,
+            question: trimmed,
+            options: options,
+            multi: multi
+        )
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        channel.questions.append(q)
+        channelsByFilm[filmId] = channel
+        try store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        broadcast(.channelChanged(filmId: filmId))
+        logger.log("Claude asked question '\(trimmed)' on '\(film.name)'", category: "channel")
+        return q
+    }
+
+    public func answerQuestion(
+        filmId: UUID,
+        questionId: UUID,
+        selectedOptionIds: [String]
+    ) throws -> ClaudeQuestion {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        guard let qIndex = channel.questions.firstIndex(where: { $0.id == questionId }) else {
+            throw HubServiceError.questionNotFound(questionId)
+        }
+        guard !selectedOptionIds.isEmpty else {
+            throw HubServiceError.validationError("Please select at least one option.")
+        }
+
+        var q = channel.questions[qIndex]
+        if !q.multi && selectedOptionIds.count > 1 {
+            throw HubServiceError.validationError("This question accepts only a single selection.")
+        }
+        let validIds = Set(q.options.map(\.id))
+        for optId in selectedOptionIds where !validIds.contains(optId) {
+            throw HubServiceError.validationError("Unknown option id: \(optId)")
+        }
+
+        let now = Date()
+        q.selectedOptionIds = selectedOptionIds
+        q.answeredAt = now
+        channel.questions[qIndex] = q
+        channel.inbox.append(
+            InboxEvent(kind: .questionAnswered, filmId: filmId, questionId: questionId, createdAt: now)
+        )
+        channelsByFilm[filmId] = channel
+        try store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        broadcast(.channelChanged(filmId: filmId))
+        logger.log("Answered question \(questionId.uuidString) on '\(film.name)'", category: "channel")
+
+        wakeWaiters(for: filmId)
+        return q
+    }
+
+    /// Long-poll wait endpoint for Claude (`shot_wait`). Clamps `seconds` to `1...100`.
+    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90) async -> WaitResponse {
+        let clampedSeconds = max(1, min(100, seconds))
+
+        // Immediate delivery if pending inbox events already exist for a matching film.
+        if let pendingFilmId = firstFilmWithPendingInbox(matching: filmId) {
+            let response = drainInboxAndBuildWaitResponse(filmId: pendingFilmId, clearWildcardGrace: filmId == nil)
+            broadcast(.claudeStateChanged(filmId: pendingFilmId, state: claudeConnectionState(for: pendingFilmId)))
+            return response
+        }
+
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<WaitResponse, Never>) in
+                let timeoutTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(clampedSeconds))
+                    await self?.completeWaiterOnTimeout(waiterId: waiterId)
+                }
+                activeWaiters[waiterId] = ActiveWaiter(
+                    id: waiterId,
+                    filmId: filmId,
+                    continuation: continuation,
+                    timeoutTask: timeoutTask
+                )
+                broadcast(.claudeStateChanged(filmId: filmId, state: .waiting))
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(waiterId: waiterId)
+            }
+        }
+    }
+
+    // MARK: - Waiter & Note Helpers
+
+    private func firstFilmWithPendingInbox(matching filmId: UUID?) -> UUID? {
+        if let filmId {
+            if let channel = channelsByFilm[filmId], !channel.inbox.isEmpty {
+                return filmId
+            }
+            return nil
+        }
+
+        for film in films {
+            if let channel = channelsByFilm[film.id], !channel.inbox.isEmpty {
+                return film.id
+            }
+        }
+        for (fid, channel) in channelsByFilm where !channel.inbox.isEmpty {
+            return fid
+        }
+        return nil
+    }
+
+    private func wakeWaiters(for filmId: UUID) {
+        let matchingIds = activeWaiters.values
+            .filter { $0.filmId == nil || $0.filmId == filmId }
+            .map(\.id)
+        guard !matchingIds.isEmpty else { return }
+
+        let hadWildcard = matchingIds.contains { activeWaiters[$0]?.filmId == nil }
+        let response = drainInboxAndBuildWaitResponse(filmId: filmId, clearWildcardGrace: hadWildcard)
+
+        var resumedWaiters: [ActiveWaiter] = []
+        for id in matchingIds {
+            if let waiter = activeWaiters.removeValue(forKey: id) {
+                waiter.timeoutTask.cancel()
+                resumedWaiters.append(waiter)
+            }
+        }
+
+        let newState = claudeConnectionState(for: filmId)
+        broadcast(.claudeStateChanged(filmId: filmId, state: newState))
+        if hadWildcard {
+            broadcast(.claudeStateChanged(filmId: nil, state: claudeConnectionState(for: nil)))
+        }
+
+        for waiter in resumedWaiters {
+            waiter.continuation.resume(returning: response)
+        }
+    }
+
+    private func drainInboxAndBuildWaitResponse(filmId: UUID, clearWildcardGrace: Bool) -> WaitResponse {
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        let events = channel.inbox
+        channel.inbox = []
+        let now = Date()
+        channel.lastDeliveredAt = now
+        channel.lastWaitEndedAt = nil
+        if clearWildcardGrace {
+            lastWildcardWaitEndedAt = nil
+        }
+        channelsByFilm[filmId] = channel
+
+        let film = films.first { $0.id == filmId }
+        if let film {
+            try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        }
+
+        // Collect all referenced note IDs plus any `.sent` notes so nothing is left behind.
+        var referencedNoteIds = Set(events.flatMap(\.noteIds))
+        var notes = notesByFilm[filmId] ?? []
+        var notesMutated = false
+        for idx in notes.indices {
+            if notes[idx].status == .sent {
+                referencedNoteIds.insert(notes[idx].id)
+                notes[idx].status = .working
+                notesMutated = true
+            }
+        }
+        if notesMutated {
+            notesByFilm[filmId] = notes
+            if let film {
+                try? store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+            }
+            broadcast(.notesChanged(filmId: filmId))
+        }
+
+        let deliveredNotes = notes.filter { referencedNoteIds.contains($0.id) }
+
+        var imagePaths: [String: CompositedNoteImages] = [:]
+        if let film {
+            let fm = FileManager.default
+            for note in deliveredNotes {
+                let annotatedURL = AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
+                let cleanURL = AppPaths.noteCleanPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
+                if fm.fileExists(atPath: annotatedURL.path) || fm.fileExists(atPath: cleanURL.path) {
+                    imagePaths[note.id.uuidString] = CompositedNoteImages(
+                        noteId: note.id,
+                        annotatedPath: annotatedURL.path,
+                        cleanPath: cleanURL.path
+                    )
+                }
+            }
+        }
+
+        let answeredQuestionIds = Set(events.compactMap(\.questionId))
+        let questions = channel.questions.filter { answeredQuestionIds.contains($0.id) }
+
+        broadcast(.channelChanged(filmId: filmId))
+
+        return WaitResponse(
+            hasEvents: true,
+            filmId: filmId,
+            events: events,
+            notes: deliveredNotes,
+            noteImagePaths: imagePaths,
+            questions: questions,
+            message: nil
+        )
+    }
+
+    private func completeWaiterOnTimeout(waiterId: UUID) {
+        guard let waiter = activeWaiters.removeValue(forKey: waiterId) else {
+            return
+        }
+        let now = Date()
+        if let fid = waiter.filmId {
+            var channel = channelsByFilm[fid] ?? ChannelState()
+            channel.lastWaitEndedAt = now
+            channelsByFilm[fid] = channel
+            if let film = films.first(where: { $0.id == fid }) {
+                try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+            }
+        } else {
+            lastWildcardWaitEndedAt = now
+        }
+
+        broadcast(.claudeStateChanged(filmId: waiter.filmId, state: claudeConnectionState(for: waiter.filmId)))
+        scheduleGraceExpiryBroadcast(for: waiter.filmId)
+
+        waiter.continuation.resume(
+            returning: WaitResponse(
+                hasEvents: false,
+                filmId: waiter.filmId,
+                message: "Nothing from Duvan yet; call shot_wait again."
+            )
+        )
+    }
+
+    private func cancelWaiter(waiterId: UUID) {
+        guard let waiter = activeWaiters.removeValue(forKey: waiterId) else {
+            return
+        }
+        waiter.timeoutTask.cancel()
+        broadcast(.claudeStateChanged(filmId: waiter.filmId, state: claudeConnectionState(for: waiter.filmId)))
+        waiter.continuation.resume(
+            returning: WaitResponse(
+                hasEvents: false,
+                filmId: waiter.filmId,
+                message: "Wait cancelled."
+            )
+        )
+    }
+
+    private func scheduleGraceExpiryBroadcast(for filmId: UUID?) {
+        let key = filmId?.uuidString ?? "wildcard"
+        graceExpiryTasks[key]?.cancel()
+        graceExpiryTasks[key] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(3_150))
+            guard !Task.isCancelled else { return }
+            await self?.emitPostGraceClaudeState(filmId: filmId, key: key)
+        }
+    }
+
+    private func emitPostGraceClaudeState(filmId: UUID?, key: String) {
+        graceExpiryTasks.removeValue(forKey: key)
+        broadcast(.claudeStateChanged(filmId: filmId, state: claudeConnectionState(for: filmId)))
+    }
+
+    private func locateNote(filmId: UUID?, noteId: UUID) throws -> (filmIndex: Int, noteIndex: Int) {
+        if let filmId {
+            guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+                throw HubServiceError.filmNotFound(filmId)
+            }
+            let notes = notesByFilm[filmId] ?? []
+            guard let noteIndex = notes.firstIndex(where: { $0.id == noteId }) else {
+                throw HubServiceError.noteNotFound(noteId)
+            }
+            return (filmIndex, noteIndex)
+        }
+
+        for (filmIndex, film) in films.enumerated() {
+            let notes = notesByFilm[film.id] ?? []
+            if let noteIndex = notes.firstIndex(where: { $0.id == noteId }) {
+                return (filmIndex, noteIndex)
+            }
+        }
+        throw HubServiceError.noteNotFound(noteId)
+    }
+
+    private func resolveTouchedShotIds(
+        in film: Film,
+        requested: [String]?,
+        defaultShotId: UUID
+    ) -> Set<UUID> {
+        guard let requested, !requested.isEmpty else {
+            return [defaultShotId]
+        }
+        var matched = Set<UUID>()
+        for raw in requested {
+            let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let uuid = UUID(uuidString: token), film.shots.contains(where: { $0.id == uuid }) {
+                matched.insert(uuid)
+            } else if let byName = film.shots.first(where: { $0.name.lowercased() == token.lowercased() }) {
+                matched.insert(byName.id)
+            }
+        }
+        return matched.isEmpty ? [defaultShotId] : matched
+    }
+
+    private func resolveFilmId(from queryValue: String) -> UUID? {
+        if let uuid = UUID(uuidString: queryValue) {
+            return films.contains(where: { $0.id == uuid }) ? uuid : nil
+        }
+        let standardized = URL(fileURLWithPath: queryValue).standardizedFileURL.path
+        if let byPath = films.first(where: { $0.mainBlendPath == standardized }) {
+            return byPath.id
+        }
+        if let byName = films.first(where: { $0.name.lowercased() == queryValue.lowercased() }) {
+            return byName.id
+        }
+        return nil
     }
 
     // MARK: - Film Operations
@@ -1066,6 +1756,134 @@ public actor HubService {
                 return .json(value: updated)
             }
 
+            if request.method == "GET", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "notes" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let statusFilter: NoteStatus?
+                if let rawStatus = request.queryItems["status"], !rawStatus.isEmpty {
+                    guard let parsed = NoteStatus(rawValue: rawStatus) else {
+                        return .error(status: 400, message: "Invalid note status filter: \(rawStatus)")
+                    }
+                    statusFilter = parsed
+                } else {
+                    statusFilter = nil
+                }
+                let notes = try listNotes(filmId: filmId, status: statusFilter)
+                return .json(value: notes)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "notes" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = try decodeBody(CreateNoteRequest.self, from: request.body)
+                let note = try createNote(
+                    filmId: filmId,
+                    shotId: body.shotId,
+                    blendFrame: body.blendFrame,
+                    filmFrame: body.filmFrame,
+                    rangeEnd: body.rangeEnd,
+                    text: body.text,
+                    drawing: body.drawing,
+                    madeOnRev: body.madeOnRev
+                )
+                return .json(status: 201, value: note)
+            }
+
+            if request.method == "PATCH", segments.count == 5, segments[0] == "api", segments[1] == "films", segments[3] == "notes" {
+                guard let filmId = UUID(uuidString: segments[2]), let noteId = UUID(uuidString: segments[4]) else {
+                    return .error(status: 400, message: "Invalid film or note UUID")
+                }
+                let body = try decodeBody(UpdateNoteRequest.self, from: request.body)
+                let updated = try updateNote(filmId: filmId, noteId: noteId, request: body)
+                return .json(value: updated)
+            }
+
+            if request.method == "PATCH", segments.count == 3, segments[0] == "api", segments[1] == "notes" {
+                guard let noteId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid note UUID")
+                }
+                let body = try decodeBody(UpdateNoteRequest.self, from: request.body)
+                let updated = try updateNote(filmId: nil, noteId: noteId, request: body)
+                return .json(value: updated)
+            }
+
+            if request.method == "DELETE", segments.count == 5, segments[0] == "api", segments[1] == "films", segments[3] == "notes" {
+                guard let filmId = UUID(uuidString: segments[2]), let noteId = UUID(uuidString: segments[4]) else {
+                    return .error(status: 400, message: "Invalid film or note UUID")
+                }
+                try deleteNote(filmId: filmId, noteId: noteId)
+                return .empty(status: 204)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "send" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let result = try await sendNotes(filmId: filmId)
+                return .json(value: result)
+            }
+
+            if request.method == "GET", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "channel" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                guard films.contains(where: { $0.id == filmId }) else {
+                    throw HubServiceError.filmNotFound(filmId)
+                }
+                return .json(value: getChannel(filmId: filmId))
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "questions" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = try decodeBody(AskQuestionRequest.self, from: request.body)
+                let created = try askQuestion(
+                    filmId: filmId,
+                    question: body.question,
+                    options: body.options,
+                    multi: body.multi
+                )
+                return .json(status: 201, value: created)
+            }
+
+            if request.method == "POST", segments.count == 6, segments[0] == "api", segments[1] == "films", segments[3] == "questions", segments[5] == "answer" {
+                guard let filmId = UUID(uuidString: segments[2]), let questionId = UUID(uuidString: segments[4]) else {
+                    return .error(status: 400, message: "Invalid film or question UUID")
+                }
+                let body = try decodeBody(AnswerQuestionRequest.self, from: request.body)
+                let answered = try answerQuestion(
+                    filmId: filmId,
+                    questionId: questionId,
+                    selectedOptionIds: body.selectedOptionIds
+                )
+                return .json(value: answered)
+            }
+
+            if request.method == "GET", segments == ["api", "wait"] {
+                let targetFilmId: UUID?
+                if let rawFilm = request.queryItems["film"], !rawFilm.isEmpty {
+                    guard let resolved = resolveFilmId(from: rawFilm) else {
+                        return .error(status: 404, message: "Film not found: \(rawFilm)")
+                    }
+                    targetFilmId = resolved
+                } else {
+                    targetFilmId = nil
+                }
+
+                let seconds: Int
+                if let rawSeconds = request.queryItems["seconds"], let parsed = Int(rawSeconds) {
+                    seconds = parsed
+                } else {
+                    seconds = 90
+                }
+
+                let response = await waitForEvents(filmId: targetFilmId, seconds: seconds)
+                return .json(value: response)
+            }
+
             if request.method == "POST", segments == ["api", "open"] {
                 let body = try decodeBody(OpenFilmRequest.self, from: request.body)
                 let film = try await openFilm(at: body.path, focusUI: true)
@@ -1085,9 +1903,9 @@ public actor HubService {
             return .error(status: 404, message: "Not found: \(request.method) \(request.path)")
         } catch let error as HubServiceError {
             switch error {
-            case .filmNotFound, .shotNotFound:
+            case .filmNotFound, .shotNotFound, .noteNotFound, .questionNotFound:
                 return .error(status: 404, message: error.localizedDescription)
-            case .invalidBlendPath, .invalidSplitFrame:
+            case .invalidBlendPath, .invalidSplitFrame, .validationError:
                 return .error(status: 400, message: error.localizedDescription)
             }
         } catch let error as RenderQueueError {

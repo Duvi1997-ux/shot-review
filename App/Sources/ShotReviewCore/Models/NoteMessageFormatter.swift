@@ -1,0 +1,41 @@
+import Foundation
+
+/// Formats review notes into a concise pasteable message for Claude chat when no `shot_wait` is active.
+public enum NoteMessageFormatter {
+    public static func formatCopyAsMessage(film: Film, notes: [Note]) -> String {
+        let shotNames = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0.name) })
+        let shotOrders = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0.order) })
+
+        let sortedNotes = notes.sorted { lhs, rhs in
+            let lo = shotOrders[lhs.shotId] ?? Int.max
+            let ro = shotOrders[rhs.shotId] ?? Int.max
+            if lo != ro { return lo < ro }
+            if lhs.blendFrame != rhs.blendFrame { return lhs.blendFrame < rhs.blendFrame }
+            return lhs.createdAt < rhs.createdAt
+        }
+
+        var lines: [String] = [
+            "Open \(film.mainBlendPath) in Shot Review and address these notes:"
+        ]
+
+        if sortedNotes.isEmpty {
+            return "Open \(film.mainBlendPath) in Shot Review and wait for my notes"
+        }
+
+        lines.append("")
+        for note in sortedNotes {
+            let shotName = shotNames[note.shotId] ?? "shot"
+            let frameText: String
+            if let rangeEnd = note.rangeEnd, rangeEnd > note.blendFrame {
+                frameText = "f \(note.blendFrame)–\(rangeEnd)"
+            } else {
+                frameText = "f \(note.blendFrame)"
+            }
+            let body = note.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let noteQuote = body.isEmpty ? "(drawing annotation)" : "\"\(body)\""
+            lines.append("- \(shotName) · \(frameText): \(noteQuote)")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+}
