@@ -73,7 +73,11 @@ if [[ -f "${ROOT_DIR}/Skill/shot-review/SKILL.md" ]]; then
     cp "${ROOT_DIR}/Skill/shot-review/SKILL.md" "${RESOURCES_DIR}/Skill/shot-review/SKILL.md"
 fi
 
-# Include bundled Blender bridge extension zip if built in later milestones.
+# Build and include bundled Blender bridge extension zip.
+if [[ -x "${ROOT_DIR}/BlenderAddon/build_zip.sh" ]]; then
+    echo "==> Building Blender bridge extension zip..."
+    "${ROOT_DIR}/BlenderAddon/build_zip.sh" "${ROOT_DIR}/build/shot_review_bridge.zip"
+fi
 if [[ -f "${ROOT_DIR}/build/shot_review_bridge.zip" ]]; then
     cp "${ROOT_DIR}/build/shot_review_bridge.zip" "${RESOURCES_DIR}/shot_review_bridge.zip"
 fi

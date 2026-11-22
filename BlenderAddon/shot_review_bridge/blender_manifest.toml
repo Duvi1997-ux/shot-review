@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "shot_review_bridge"
+version = "1.0.0"
+name = "Shot Review Bridge"
+tagline = "Live Claude editing and snapshots for Shot Review"
+maintainer = "Duvan Prieto"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+network = "Local server for the Shot Review app"
+files = "Saves snapshot copies for Shot Review"
