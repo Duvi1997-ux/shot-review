@@ -131,7 +131,7 @@ struct DrawingCanvasView: View {
         CGPoint(x: CGFloat(pt.x) * size.width, y: CGFloat(pt.y) * size.height)
     }
 
-    private static func draw(shape: DrawingShape, in context: inout GraphicsContext, size: CGSize) {
+    static func draw(shape: DrawingShape, in context: inout GraphicsContext, size: CGSize) {
         let lineWidth = max(2.5, min(size.width, size.height) * 0.0055)
         let backingWidth = lineWidth + max(2.0, lineWidth * 0.75)
         let color = swiftUIColor(for: shape.color)

@@ -82,6 +82,20 @@ public struct HubClient: Sendable {
         )
     }
 
+    public func previewAllShots(filmId: UUID) async throws -> [RenderJob] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/preview-all"
+        )
+    }
+
+    public func dismissSharedDatablocks(filmId: UUID) async throws -> Film {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/dismiss-shared-datablocks"
+        )
+    }
+
     public func queueFinals(filmId: UUID, shots: [String]? = nil, all: Bool = false) async throws -> [RenderJob] {
         try await send(
             method: "POST",

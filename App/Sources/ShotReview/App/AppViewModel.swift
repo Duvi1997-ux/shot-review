@@ -509,6 +509,30 @@ final class AppViewModel {
         }
     }
 
+    func renderPreviewForShot(filmId: UUID, shotId: UUID) {
+        queuePreviews(for: filmId, shotIds: [shotId])
+    }
+
+    func rerenderAllShots(for filmId: UUID) {
+        Task {
+            do {
+                _ = try await hub.markAllShotsDirtyAndPreview(filmId: filmId)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func dismissSharedDatablocks(for filmId: UUID) {
+        Task {
+            do {
+                _ = try await hub.dismissSharedDatablocks(filmId: filmId)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     func queueFinals(for filmId: UUID, shotIds: [UUID]? = nil, all: Bool = false) {
         let identifiers = shotIds?.map(\.uuidString)
         Task {

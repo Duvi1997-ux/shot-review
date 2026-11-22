@@ -220,6 +220,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var renderWithUserAddons: Bool
     public var revision: Int
     public var shots: [Shot]
+    public var pendingSharedDatablocks: [String]
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -237,6 +238,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         renderWithUserAddons: Bool = false,
         revision: Int = 1,
         shots: [Shot] = [],
+        pendingSharedDatablocks: [String] = [],
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -253,8 +255,48 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.renderWithUserAddons = renderWithUserAddons
         self.revision = revision
         self.shots = shots
+        self.pendingSharedDatablocks = pendingSharedDatablocks
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case mainBlendPath
+        case extraBlendFiles
+        case folder
+        case rendersFolder
+        case fps
+        case fpsBase
+        case resolution
+        case previewSettings
+        case renderWithUserAddons
+        case revision
+        case shots
+        case pendingSharedDatablocks
+        case createdAt
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.mainBlendPath = try c.decode(String.self, forKey: .mainBlendPath)
+        self.extraBlendFiles = try c.decodeIfPresent([String].self, forKey: .extraBlendFiles) ?? []
+        self.folder = try c.decode(String.self, forKey: .folder)
+        self.rendersFolder = try c.decodeIfPresent(String.self, forKey: .rendersFolder)
+        self.fps = try c.decode(Int.self, forKey: .fps)
+        self.fpsBase = try c.decode(Double.self, forKey: .fpsBase)
+        self.resolution = try c.decode(Resolution.self, forKey: .resolution)
+        self.previewSettings = try c.decodeIfPresent(PreviewSettings.self, forKey: .previewSettings) ?? PreviewSettings()
+        self.renderWithUserAddons = try c.decodeIfPresent(Bool.self, forKey: .renderWithUserAddons) ?? false
+        self.revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+        self.shots = try c.decodeIfPresent([Shot].self, forKey: .shots) ?? []
+        self.pendingSharedDatablocks = try c.decodeIfPresent([String].self, forKey: .pendingSharedDatablocks) ?? []
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 
     public var frameRate: RationalFrameRate {

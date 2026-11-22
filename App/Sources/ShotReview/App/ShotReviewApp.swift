@@ -503,6 +503,18 @@ private struct FilmDetailView: View {
                 .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
             }
 
+            if !film.pendingSharedDatablocks.isEmpty {
+                SharedDatablocksBannerView(
+                    datablocks: film.pendingSharedDatablocks,
+                    onRerenderAllShots: {
+                        viewModel.rerenderAllShots(for: film.id)
+                    },
+                    onDismiss: {
+                        viewModel.dismissSharedDatablocks(for: film.id)
+                    }
+                )
+            }
+
             // Main Workspace: Player + Shot Strip on left, Notes Inspector on right
             HStack(alignment: .top, spacing: Brand.Space.s16) {
                 VStack(alignment: .leading, spacing: Brand.Space.s12) {
@@ -635,14 +647,18 @@ private struct FilmDetailView: View {
             )
         }
         .sheet(isPresented: $viewModel.showingCheckFixesSheet) {
-            CheckFixesSheetView(
+            CheckFixesView(
                 film: film,
                 fixedNotes: viewModel.fixedNotes(for: film.id),
+                activeJobs: viewModel.jobs,
                 onApprove: { note in
                     viewModel.approveNote(filmId: film.id, noteId: note.id)
                 },
                 onReopen: { note, reply in
                     viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)
+                },
+                onRenderPreview: { shotId in
+                    viewModel.renderPreviewForShot(filmId: film.id, shotId: shotId)
                 },
                 onJumpToNote: { note in
                     viewModel.selectAndJumpToNote(note)

@@ -281,7 +281,7 @@ public enum BridgeDatablockAnalyzer: Sendable {
     }
 
     /// Filters `changedDatablocks` for shared scene-wide datablocks (World, Material, Scene,
-    /// shader/compositor NodeTrees, render settings) that may affect multiple shots.
+    /// shader/compositor NodeTrees, Light, Image, render settings) that may affect multiple shots.
     public static func sharedDatablocks(from changedDatablocks: [String]) -> [String] {
         let sharedPrefixes = [
             "world",
@@ -290,6 +290,8 @@ public enum BridgeDatablockAnalyzer: Sendable {
             "shadernodetree",
             "nodetree",
             "compositor",
+            "light",
+            "image",
             "render",
         ]
 

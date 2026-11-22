@@ -401,6 +401,7 @@ public actor RenderQueue {
     private var isProcessing = false
     private var processingTask: Task<Void, Never>?
     private var isStopped = false
+    private var snapshotCache: [String: String] = [:]
 
     public init(
         paths: AppPaths = .default,
@@ -516,6 +517,7 @@ public actor RenderQueue {
                 updated.shotName = candidate.shotName
                 updated.totalFrames = candidate.totalFrames
                 updated.priority = candidate.priority
+                updated.snapshotPath = candidate.snapshotPath
                 jobs[existingIdx] = updated
                 result.append(updated)
             } else {
@@ -725,10 +727,21 @@ public actor RenderQueue {
         )
         let logURL = job.logPath.map { URL(fileURLWithPath: $0) } ?? paths.jobLogURL(jobId: job.id)
 
-        // Resolve source blend path: live Bridge snapshot if open (M5/M6), else saved file on disk.
+        // Resolve source blend path: reuse batch snapshot if attached and present on disk,
+        // else obtain one live Bridge snapshot per (film, blendPath, revision), else saved file on disk.
         let diskBlendPath = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
+        let snapshotCacheKey = "\(film.id.uuidString)|\(diskBlendPath)|\(job.revision)"
         var effectiveBlendPath = diskBlendPath
-        if let snapshotProvider {
+
+        if let precomputed = job.snapshotPath,
+           !precomputed.isEmpty,
+           FileManager.default.fileExists(atPath: precomputed) {
+            effectiveBlendPath = precomputed
+            snapshotCache[snapshotCacheKey] = precomputed
+        } else if let cached = snapshotCache[snapshotCacheKey],
+                  FileManager.default.fileExists(atPath: cached) {
+            effectiveBlendPath = cached
+        } else if let snapshotProvider {
             do {
                 if let snapshotPath = try await snapshotProvider.snapshotIfOpen(
                     film: film,
@@ -736,6 +749,10 @@ public actor RenderQueue {
                     revision: job.revision
                 ) {
                     effectiveBlendPath = snapshotPath
+                    snapshotCache[snapshotCacheKey] = snapshotPath
+                    if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
+                        jobs[currentIdx].snapshotPath = snapshotPath
+                    }
                 }
             } catch {
                 logger.log("Snapshot fallback to disk for \(shot.name): \(error.localizedDescription)", category: "render")

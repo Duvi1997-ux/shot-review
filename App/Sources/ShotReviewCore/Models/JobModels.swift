@@ -44,6 +44,7 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var errorMessage: String?
     public var outputMovPath: String?
     public var finalExportPath: String?
+    public var snapshotPath: String?
     public var logPath: String?
     public var createdAt: Date
 
@@ -65,6 +66,7 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
         errorMessage: String? = nil,
         outputMovPath: String? = nil,
         finalExportPath: String? = nil,
+        snapshotPath: String? = nil,
         logPath: String? = nil,
         createdAt: Date = Date()
     ) {
@@ -85,6 +87,7 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.errorMessage = errorMessage
         self.outputMovPath = outputMovPath
         self.finalExportPath = finalExportPath
+        self.snapshotPath = snapshotPath
         self.logPath = logPath
         self.createdAt = createdAt
     }
