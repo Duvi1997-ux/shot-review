@@ -15,14 +15,18 @@ enum SidebarDestination: Hashable {
 @Observable
 final class AppViewModel {
     let hub: HubService
+    let playerController = PlayerController()
 
     var films: [Film] = []
+    var jobs: [RenderJob] = []
+    var waitingOnFinalDescription: String?
     var selection: SidebarDestination? = .library
     var settings: AppSettings = AppSettings()
     var hubDiscovery: HubDiscovery?
     var isBusy: Bool = false
     var busyMessage: String?
     var errorMessage: String?
+    var showingRenderFinalSheet: Bool = false
 
     private var eventTask: Task<Void, Never>?
     private var hasStarted = false
@@ -34,6 +38,14 @@ final class AppViewModel {
     var selectedFilm: Film? {
         guard case .film(let id) = selection else { return nil }
         return films.first { $0.id == id }
+    }
+
+    var activeAndQueuedJobCount: Int {
+        jobs.filter { $0.status == .running || $0.status == .queued }.count
+    }
+
+    func activeJob(for filmId: UUID) -> RenderJob? {
+        jobs.first { $0.filmId == filmId && $0.status == .running }
     }
 
     func startIfNeeded() {
@@ -56,8 +68,11 @@ final class AppViewModel {
                 let loadedFilms = await hub.getFilms()
                 self.films = loadedFilms
                 self.settings = await hub.getSettings()
+                self.jobs = await hub.getJobs()
+                self.waitingOnFinalDescription = await hub.waitingOnFinalDescription()
                 if case .library = self.selection, let first = loadedFilms.first {
                     self.selection = .film(first.id)
+                    self.playerController.sync(film: first)
                 }
             } catch {
                 self.errorMessage = "Could not start local Hub: \(error.localizedDescription)"
@@ -66,6 +81,7 @@ final class AppViewModel {
     }
 
     func shutdown() {
+        playerController.pause()
         eventTask?.cancel()
         eventTask = nil
         let hubRef = hub
@@ -83,21 +99,29 @@ final class AppViewModel {
             self.hubDiscovery = discovery
         case .filmsChanged(let updated):
             self.films = updated
-            if case .film(let id) = self.selection, !updated.contains(where: { $0.id == id }) {
-                self.selection = updated.first.map { .film($0.id) } ?? .library
+            if case .film(let id) = self.selection {
+                if let current = updated.first(where: { $0.id == id }) {
+                    self.playerController.sync(film: current)
+                } else {
+                    self.selection = updated.first.map { .film($0.id) } ?? .library
+                }
             }
         case .filmFocused(let film):
             if !self.films.contains(where: { $0.id == film.id }) {
                 self.films.insert(film, at: 0)
             }
             self.selection = .film(film.id)
+            self.playerController.sync(film: film)
             NSApplication.shared.activate(ignoringOtherApps: true)
         case .settingsChanged(let updated):
             self.settings = updated
+        case .jobsChanged(let updatedJobs, let waiting):
+            self.jobs = updatedJobs
+            self.waitingOnFinalDescription = waiting
         }
     }
 
-    // MARK: - User Actions
+    // MARK: - Film Operations
 
     func openFilmPanel() {
         let panel = NSOpenPanel()
@@ -137,8 +161,13 @@ final class AppViewModel {
         }
         runAsync(message: "Detecting shots in \(url.lastPathComponent)…") { [hub] in
             let film = try await hub.openFilm(at: url.path, focusUI: true)
+            let needsInitialPreviews = film.enabledShots.contains { $0.previewRev == nil }
+            if needsInitialPreviews {
+                _ = try? await hub.queuePreviews(filmId: film.id)
+            }
             await MainActor.run {
                 self.selection = .film(film.id)
+                self.playerController.sync(film: film)
             }
         }
     }
@@ -146,7 +175,10 @@ final class AppViewModel {
     func addExtraBlend(url: URL, to filmId: UUID) {
         guard url.isFileURL, url.pathExtension.lowercased() == "blend" else { return }
         runAsync(message: "Detecting shots in \(url.lastPathComponent)…") { [hub] in
-            _ = try await hub.addExtraBlend(filmId: filmId, rawPath: url.path)
+            let updated = try await hub.addExtraBlend(filmId: filmId, rawPath: url.path)
+            if updated.enabledShots.contains(where: { $0.previewRev == nil }) {
+                _ = try? await hub.queuePreviews(filmId: filmId)
+            }
         }
     }
 
@@ -155,6 +187,8 @@ final class AppViewModel {
             _ = try await hub.redetectShots(filmId: filmId)
         }
     }
+
+    // MARK: - Shot Mutations
 
     func toggleShotEnabled(filmId: UUID, shot: Shot) {
         Task {
@@ -169,6 +203,186 @@ final class AppViewModel {
             }
         }
     }
+
+    func markShotChanged(filmId: UUID, shot: Shot) {
+        Task {
+            do {
+                _ = try await hub.patchShot(
+                    filmId: filmId,
+                    shotId: shot.id,
+                    patch: PatchShotRequest(
+                        dirtyPreview: true,
+                        dirtyFinal: true,
+                        dirtyReason: "Marked changed manually"
+                    )
+                )
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func renameShot(filmId: UUID, shot: Shot, newName: String) {
+        Task {
+            do {
+                _ = try await hub.patchShot(
+                    filmId: filmId,
+                    shotId: shot.id,
+                    patch: PatchShotRequest(name: newName)
+                )
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func splitShot(filmId: UUID, shot: Shot, atFrame frame: Int) {
+        Task {
+            do {
+                _ = try await hub.patchShot(
+                    filmId: filmId,
+                    shotId: shot.id,
+                    patch: PatchShotRequest(splitAtFrame: frame)
+                )
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Render Queue Actions
+
+    func queuePreviews(for filmId: UUID, shotIds: [UUID]? = nil) {
+        let identifiers = shotIds?.map(\.uuidString)
+        Task {
+            do {
+                _ = try await hub.queuePreviews(filmId: filmId, shotIdentifiers: identifiers)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func queuePreviewForCurrentShot() {
+        guard let film = selectedFilm else { return }
+        if let currentShotId = playerController.currentShotId {
+            queuePreviews(for: film.id, shotIds: [currentShotId])
+        } else {
+            queuePreviews(for: film.id)
+        }
+    }
+
+    func queueFinals(for filmId: UUID, shotIds: [UUID]? = nil, all: Bool = false) {
+        let identifiers = shotIds?.map(\.uuidString)
+        Task {
+            do {
+                _ = try await hub.queueFinals(filmId: filmId, shotIdentifiers: identifiers, all: all)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func pauseRunningFinal() {
+        Task {
+            do {
+                _ = try await hub.pauseRunningFinal()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func pauseJob(id: UUID) {
+        Task {
+            do {
+                _ = try await hub.pauseJob(id: id)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func resumeJob(id: UUID) {
+        Task {
+            do {
+                _ = try await hub.resumeJob(id: id)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelJob(id: UUID) {
+        Task {
+            do {
+                _ = try await hub.cancelJob(id: id)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Finder Reveal Helpers
+
+    func revealShotFrames(film: Film, shot: Shot) {
+        let fm = FileManager.default
+        if let finalRev = shot.finalRev {
+            let dir = AppPaths.shotFramesDir(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: shot.id,
+                kind: .final,
+                revision: finalRev
+            )
+            if fm.fileExists(atPath: dir.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([dir])
+                return
+            }
+        }
+        if let previewRev = shot.previewRev {
+            let dir = AppPaths.shotFramesDir(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: shot.id,
+                kind: .preview,
+                revision: previewRev
+            )
+            if fm.fileExists(atPath: dir.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([dir])
+                return
+            }
+        }
+        let filmDir = AppPaths.filmDataDir(forMainBlendPath: film.mainBlendPath)
+        if fm.fileExists(atPath: filmDir.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([filmDir])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: film.mainBlendPath)])
+        }
+    }
+
+    func revealJobOutput(_ job: RenderJob) {
+        let fm = FileManager.default
+        if let movPath = job.outputMovPath, fm.fileExists(atPath: movPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: movPath)])
+            return
+        }
+        if let film = films.first(where: { $0.id == job.filmId }) {
+            let dir = AppPaths.shotFramesDir(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: job.shotId,
+                kind: job.kind,
+                revision: job.revision
+            )
+            if fm.fileExists(atPath: dir.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([dir])
+                return
+            }
+        }
+        if let logPath = job.logPath, fm.fileExists(atPath: logPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+        }
+    }
+
+    // MARK: - Drag/Drop & URL Handling
 
     @discardableResult
     func handleDroppedFileURLs(_ urls: [URL], ontoFilmId targetFilmId: UUID? = nil) -> Bool {

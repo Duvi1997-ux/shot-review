@@ -7,6 +7,7 @@ public enum HubEvent: Sendable {
     case filmsChanged([Film])
     case filmFocused(Film)
     case settingsChanged(AppSettings)
+    case jobsChanged([RenderJob], waitingOnFinal: String?)
 }
 
 public struct PingResponse: Codable, Equatable, Sendable {
@@ -95,6 +96,24 @@ public struct AddBlendRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct QueuePreviewRequest: Codable, Equatable, Sendable {
+    public var shots: [String]?
+
+    public init(shots: [String]? = nil) {
+        self.shots = shots
+    }
+}
+
+public struct QueueRenderRequest: Codable, Equatable, Sendable {
+    public var shots: [String]?
+    public var all: Bool?
+
+    public init(shots: [String]? = nil, all: Bool? = nil) {
+        self.shots = shots
+        self.all = all
+    }
+}
+
 public struct PatchShotRequest: Codable, Equatable, Sendable {
     public var name: String?
     public var order: Int?
@@ -178,6 +197,7 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
 
 public actor HubService {
     public let paths: AppPaths
+    public let renderQueue: RenderQueue
     private let store: FilmStore
     private let detector: any ShotDetecting
     private let logger: RotatingLogger
@@ -192,17 +212,27 @@ public actor HubService {
     private var channelsByFilm: [UUID: ChannelState] = [:]
     private var settings: AppSettings = AppSettings()
     private var jobs: [RenderJob] = []
+    private var waitingOnFinal: String?
 
     private var subscribers: [UUID: AsyncStream<HubEvent>.Continuation] = [:]
 
     public init(
         paths: AppPaths = .default,
         detector: any ShotDetecting = ShotDetector(),
+        executor: any RenderExecutor = BlenderRenderExecutor(),
+        snapshotProvider: (any SnapshotProviding)? = nil,
+        renderScriptURLOverride: URL? = nil,
         portRange: ClosedRange<UInt16> = 7790...7799
     ) {
         self.paths = paths
         self.store = FilmStore(paths: paths)
         self.detector = detector
+        self.renderQueue = RenderQueue(
+            paths: paths,
+            executor: executor,
+            snapshotProvider: snapshotProvider,
+            scriptURLOverride: renderScriptURLOverride
+        )
         self.logger = RotatingLogger(logsDir: paths.logsDir)
         self.portRange = portRange
     }
@@ -216,6 +246,31 @@ public actor HubService {
         }
 
         loadPersistedState()
+
+        let callbacks = RenderQueueCallbacks(
+            resolveFilm: { [weak self] filmId in
+                await self?.getFilm(id: filmId)
+            },
+            resolveSettings: { [weak self] in
+                await self?.getSettings() ?? AppSettings()
+            },
+            onJobsUpdated: { [weak self] updatedJobs, waiting in
+                await self?.handleRenderQueueUpdated(jobs: updatedJobs, waitingOnFinal: waiting)
+            },
+            onShotRendered: { [weak self] filmId, shotId, kind, revision, outputMovPath in
+                await self?.handleShotRendered(
+                    filmId: filmId,
+                    shotId: shotId,
+                    kind: kind,
+                    revision: revision,
+                    outputMovPath: outputMovPath
+                )
+            }
+        )
+        await renderQueue.setCallbacks(callbacks)
+        let loadedJobs = await renderQueue.loadPersistedJobs(startProcessing: true)
+        self.jobs = loadedJobs
+        self.waitingOnFinal = await renderQueue.waitingOnFinalDescription
 
         let generatedToken = try HubAuth.generateToken()
         self.token = generatedToken
@@ -243,10 +298,12 @@ public actor HubService {
         broadcast(.started(disc))
         broadcast(.filmsChanged(films))
         broadcast(.settingsChanged(settings))
+        broadcast(.jobsChanged(jobs, waitingOnFinal: waitingOnFinal))
         return disc
     }
 
-    public func stop() {
+    public func stop() async {
+        await renderQueue.stop()
         server?.stop()
         server = nil
         HubAuth.removeDiscovery(at: paths.hubJSONURL)
@@ -572,6 +629,222 @@ public actor HubService {
         return settings
     }
 
+    // MARK: - Render Queue Operations
+
+    public func getJobs() async -> [RenderJob] {
+        await renderQueue.getJobs()
+    }
+
+    public func getJob(id: UUID) async -> RenderJob? {
+        await renderQueue.getJob(id: id)
+    }
+
+    public func waitingOnFinalDescription() async -> String? {
+        await renderQueue.waitingOnFinalDescription
+    }
+
+    /// Queues preview renders for the requested shots (by UUID or name), or defaults to all
+    /// enabled shots that are dirty or have no preview yet.
+    public func queuePreviews(
+        filmId: UUID,
+        shotIdentifiers: [String]? = nil
+    ) async throws -> [RenderJob] {
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+
+        var film = films[filmIndex]
+        let targetShots = selectTargetShots(
+            in: film,
+            identifiers: shotIdentifiers,
+            includeAllEnabled: false,
+            kind: .preview
+        )
+        guard !targetShots.isEmpty else {
+            return []
+        }
+
+        let maxExistingRev = targetShots.compactMap(\.previewRev).max() ?? 0
+        let targetRev: Int
+        if film.revision <= maxExistingRev {
+            film.revision = maxExistingRev + 1
+            targetRev = film.revision
+        } else {
+            targetRev = film.revision
+        }
+        film.updatedAt = Date()
+        try store.saveFilm(film)
+        films[filmIndex] = film
+        broadcast(.filmsChanged(films))
+
+        let newJobs = targetShots.map { shot in
+            RenderJob(
+                filmId: film.id,
+                shotId: shot.id,
+                shotName: shot.name,
+                kind: .preview,
+                revision: targetRev,
+                status: .queued,
+                priority: settings.previewPriority,
+                totalFrames: shot.frameCount
+            )
+        }
+
+        let enqueued = await renderQueue.enqueue(newJobs)
+        logger.log("Queued \(enqueued.count) preview job(s) for '\(film.name)' (rev \(targetRev))", category: "render")
+        return enqueued
+    }
+
+    /// Queues final renders for the requested shots, all enabled shots (`all == true`),
+    /// or defaults to enabled shots that are dirty or have no final yet.
+    public func queueFinals(
+        filmId: UUID,
+        shotIdentifiers: [String]? = nil,
+        all: Bool = false
+    ) async throws -> [RenderJob] {
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+
+        var film = films[filmIndex]
+        let targetShots = selectTargetShots(
+            in: film,
+            identifiers: shotIdentifiers,
+            includeAllEnabled: all,
+            kind: .final
+        )
+        guard !targetShots.isEmpty else {
+            return []
+        }
+
+        let maxExistingRev = targetShots.compactMap(\.finalRev).max() ?? 0
+        let targetRev: Int
+        if film.revision <= maxExistingRev {
+            film.revision = maxExistingRev + 1
+            targetRev = film.revision
+        } else {
+            targetRev = film.revision
+        }
+        film.updatedAt = Date()
+        try store.saveFilm(film)
+        films[filmIndex] = film
+        broadcast(.filmsChanged(films))
+
+        let newJobs = targetShots.map { shot in
+            RenderJob(
+                filmId: film.id,
+                shotId: shot.id,
+                shotName: shot.name,
+                kind: .final,
+                revision: targetRev,
+                status: .queued,
+                priority: settings.finalPriority,
+                totalFrames: shot.frameCount
+            )
+        }
+
+        let enqueued = await renderQueue.enqueue(newJobs)
+        logger.log("Queued \(enqueued.count) final job(s) for '\(film.name)' (rev \(targetRev))", category: "render")
+        return enqueued
+    }
+
+    public func cancelJob(id: UUID) async throws -> RenderJob {
+        try await renderQueue.cancelJob(id: id)
+    }
+
+    public func pauseJob(id: UUID) async throws -> RenderJob {
+        try await renderQueue.pauseJob(id: id)
+    }
+
+    public func pauseRunningFinal() async throws -> RenderJob {
+        try await renderQueue.pauseRunningFinal()
+    }
+
+    public func resumeJob(id: UUID) async throws -> RenderJob {
+        try await renderQueue.resumeJob(id: id)
+    }
+
+    private func selectTargetShots(
+        in film: Film,
+        identifiers: [String]?,
+        includeAllEnabled: Bool,
+        kind: RenderJobKind
+    ) -> [Shot] {
+        let ordered = film.shots.sorted { $0.order < $1.order }
+
+        if let identifiers, !identifiers.isEmpty {
+            var matched: [Shot] = []
+            var seen: Set<UUID> = []
+            for raw in identifiers {
+                let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let found: Shot?
+                if let uuid = UUID(uuidString: token) {
+                    found = ordered.first { $0.id == uuid }
+                } else {
+                    found = ordered.first { $0.name.lowercased() == token.lowercased() }
+                }
+                if let found, seen.insert(found.id).inserted {
+                    matched.append(found)
+                }
+            }
+            return matched
+        }
+
+        let enabled = ordered.filter(\.enabled)
+        if includeAllEnabled {
+            return enabled
+        }
+
+        switch kind {
+        case .preview:
+            return enabled.filter { $0.dirtyPreview || $0.previewRev == nil }
+        case .final:
+            return enabled.filter { $0.dirtyFinal || $0.finalRev == nil }
+        }
+    }
+
+    private func handleRenderQueueUpdated(jobs updatedJobs: [RenderJob], waitingOnFinal waiting: String?) {
+        self.jobs = updatedJobs
+        self.waitingOnFinal = waiting
+        broadcast(.jobsChanged(updatedJobs, waitingOnFinal: waiting))
+    }
+
+    private func handleShotRendered(
+        filmId: UUID,
+        shotId: UUID,
+        kind: RenderJobKind,
+        revision: Int,
+        outputMovPath: String
+    ) {
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }),
+              let shotIndex = films[filmIndex].shots.firstIndex(where: { $0.id == shotId })
+        else {
+            return
+        }
+
+        var film = films[filmIndex]
+        switch kind {
+        case .preview:
+            film.shots[shotIndex].previewRev = revision
+            film.shots[shotIndex].dirtyPreview = false
+        case .final:
+            film.shots[shotIndex].finalRev = revision
+            film.shots[shotIndex].dirtyFinal = false
+        }
+        if !film.shots[shotIndex].dirtyPreview && !film.shots[shotIndex].dirtyFinal {
+            film.shots[shotIndex].dirtyReason = nil
+        }
+        film.updatedAt = Date()
+
+        do {
+            try store.saveFilm(film)
+            films[filmIndex] = film
+            broadcast(.filmsChanged(films))
+        } catch {
+            logger.log("Failed saving film.json after render for \(film.name): \(error.localizedDescription)", category: "render")
+        }
+    }
+
     // MARK: - Persistence Helpers
 
     private func loadPersistedState() {
@@ -658,12 +931,7 @@ public actor HubService {
                         openNoteCount: openNoteCount(for: film.id)
                     )
                 }
-                let queueSummary = QueueSummary(
-                    queued: jobs.filter { $0.status == .queued }.count,
-                    running: jobs.filter { $0.status == .running }.count,
-                    completed: jobs.filter { $0.status == .completed }.count,
-                    failed: jobs.filter { $0.status == .failed }.count
-                )
+                let queueSummary = await renderQueue.queueSummary()
                 return .json(
                     value: HubStatusResponse(
                         port: discovery?.port ?? 0,
@@ -720,6 +988,73 @@ public actor HubService {
                 return .json(value: updated)
             }
 
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "preview" {
+                let rawFilmId = segments[2]
+                guard let filmId = UUID(uuidString: rawFilmId) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body: QueuePreviewRequest = request.body.isEmpty
+                    ? QueuePreviewRequest()
+                    : try decodeBody(QueuePreviewRequest.self, from: request.body)
+                let queued = try await queuePreviews(filmId: filmId, shotIdentifiers: body.shots)
+                return .json(value: queued)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "render" {
+                let rawFilmId = segments[2]
+                guard let filmId = UUID(uuidString: rawFilmId) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body: QueueRenderRequest = request.body.isEmpty
+                    ? QueueRenderRequest()
+                    : try decodeBody(QueueRenderRequest.self, from: request.body)
+                let queued = try await queueFinals(
+                    filmId: filmId,
+                    shotIdentifiers: body.shots,
+                    all: body.all ?? false
+                )
+                return .json(value: queued)
+            }
+
+            if request.method == "GET", segments == ["api", "jobs"] {
+                let currentJobs = await getJobs()
+                return .json(value: currentJobs)
+            }
+
+            if request.method == "GET", segments.count == 3, segments[0] == "api", segments[1] == "jobs" {
+                guard let jobId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid job UUID")
+                }
+                guard let job = await getJob(id: jobId) else {
+                    return .error(status: 404, message: "Job not found")
+                }
+                return .json(value: job)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "jobs", segments[3] == "cancel" {
+                guard let jobId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid job UUID")
+                }
+                let updated = try await cancelJob(id: jobId)
+                return .json(value: updated)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "jobs", segments[3] == "pause" {
+                guard let jobId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid job UUID")
+                }
+                let updated = try await pauseJob(id: jobId)
+                return .json(value: updated)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "jobs", segments[3] == "resume" {
+                guard let jobId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid job UUID")
+                }
+                let updated = try await resumeJob(id: jobId)
+                return .json(value: updated)
+            }
+
             if request.method == "PATCH", segments.count == 5, segments[0] == "api", segments[1] == "films", segments[3] == "shots" {
                 let rawFilmId = segments[2]
                 let rawShotId = segments[4]
@@ -754,6 +1089,15 @@ public actor HubService {
                 return .error(status: 404, message: error.localizedDescription)
             case .invalidBlendPath, .invalidSplitFrame:
                 return .error(status: 400, message: error.localizedDescription)
+            }
+        } catch let error as RenderQueueError {
+            switch error {
+            case .jobNotFound:
+                return .error(status: 404, message: error.localizedDescription)
+            case .noRunningFinalToPause, .jobCannotResume:
+                return .error(status: 409, message: error.localizedDescription)
+            default:
+                return .error(status: 500, message: error.localizedDescription)
             }
         } catch let error as DecodingError {
             return .error(status: 400, message: "Invalid JSON body: \(error.localizedDescription)")

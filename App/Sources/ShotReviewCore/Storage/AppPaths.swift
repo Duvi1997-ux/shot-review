@@ -46,6 +46,10 @@ public struct AppPaths: Sendable {
         appSupportDir.appendingPathComponent("logs", isDirectory: true)
     }
 
+    public func jobLogURL(jobId: UUID) -> URL {
+        logsDir.appendingPathComponent("job-\(jobId.uuidString).log")
+    }
+
     // MARK: - Per-film paths
 
     /// Hidden per-film data directory: `<folder>/.shotreview/<mainStem>/`
@@ -80,6 +84,97 @@ public struct AppPaths: Sendable {
 
     public static func finalsDir(forMainBlendPath mainBlendPath: String) -> URL {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("finals", isDirectory: true)
+    }
+
+    public static func shotFramesDir(
+        forMainBlendPath mainBlendPath: String,
+        shotId: UUID,
+        kind: RenderJobKind,
+        revision: Int
+    ) -> URL {
+        let base = kind == .preview
+            ? previewsDir(forMainBlendPath: mainBlendPath)
+            : finalsDir(forMainBlendPath: mainBlendPath)
+        return base
+            .appendingPathComponent(shotId.uuidString, isDirectory: true)
+            .appendingPathComponent(String(revision), isDirectory: true)
+    }
+
+    public static func shotMovieURL(
+        forMainBlendPath mainBlendPath: String,
+        shotId: UUID,
+        kind: RenderJobKind,
+        revision: Int
+    ) -> URL {
+        shotFramesDir(
+            forMainBlendPath: mainBlendPath,
+            shotId: shotId,
+            kind: kind,
+            revision: revision
+        ).appendingPathComponent("shot.mov")
+    }
+
+    public static func shotFramePNGURL(
+        forMainBlendPath mainBlendPath: String,
+        shotId: UUID,
+        kind: RenderJobKind,
+        revision: Int,
+        blendFrame: Int
+    ) -> URL {
+        let filename = String(format: "%04d.png", max(0, blendFrame))
+        return shotFramesDir(
+            forMainBlendPath: mainBlendPath,
+            shotId: shotId,
+            kind: kind,
+            revision: revision
+        ).appendingPathComponent(filename)
+    }
+
+    /// Returns the middle rendered PNG frame for a shot (preferring latest preview, falling back to final).
+    public static func shotThumbnailPNGURL(for film: Film, shot: Shot) -> URL? {
+        let fm = FileManager.default
+        let candidates: [(RenderJobKind, Int)] = [
+            shot.previewRev.map { (.preview, $0) },
+            shot.finalRev.map { (.final, $0) },
+        ].compactMap { $0 }
+
+        for (kind, rev) in candidates {
+            let dir = shotFramesDir(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: shot.id,
+                kind: kind,
+                revision: rev
+            )
+            let midFrame = shot.frameStart + max(0, (shot.frameCount - 1) / 2)
+            let midURL = dir.appendingPathComponent(String(format: "%04d.png", midFrame))
+            if fm.fileExists(atPath: midURL.path) {
+                return midURL
+            }
+            if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                let pngs = urls
+                    .filter { $0.pathExtension.lowercased() == "png" }
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                if !pngs.isEmpty {
+                    return pngs[pngs.count / 2]
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Returns the film cover thumbnail: middle frame of the first rendered preview shot.
+    public static func filmCoverThumbnailURL(for film: Film) -> URL? {
+        for shot in film.enabledShots {
+            if let url = shotThumbnailPNGURL(for: film, shot: shot) {
+                return url
+            }
+        }
+        for shot in film.shots.sorted(by: { $0.order < $1.order }) {
+            if let url = shotThumbnailPNGURL(for: film, shot: shot) {
+                return url
+            }
+        }
+        return nil
     }
 
     public static func noteImagesDir(forMainBlendPath mainBlendPath: String) -> URL {

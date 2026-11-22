@@ -59,7 +59,7 @@ struct ShotReviewApp: App {
                     viewModel.handleIncomingURL(url)
                 }
         }
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Film…") {
@@ -67,7 +67,81 @@ struct ShotReviewApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
             }
+
+            CommandMenu("Playback") {
+                Button(viewModel.playerController.isPlaying ? "Pause" : "Play") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.togglePlayPause()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Divider()
+
+                Button("Step Back 1 Frame") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.stepFrames(-1)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Step Forward 1 Frame") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.stepFrames(1)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Step Back 10 Frames") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.stepFrames(-10)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: .shift)
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Step Forward 10 Frames") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.stepFrames(10)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: .shift)
+                .disabled(viewModel.selectedFilm == nil)
+
+                Divider()
+
+                Button("Previous Shot") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.jumpToPreviousShot()
+                }
+                .keyboardShortcut(.upArrow, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Next Shot") {
+                    guard !isEditingTextField() else { return }
+                    viewModel.playerController.jumpToNextShot()
+                }
+                .keyboardShortcut(.downArrow, modifiers: [])
+                .disabled(viewModel.selectedFilm == nil)
+
+                Divider()
+
+                Button("Re-render Current Shot Preview") {
+                    viewModel.queuePreviewForCurrentShot()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(viewModel.selectedFilm == nil)
+
+                Button("Render Final…") {
+                    viewModel.showingRenderFinalSheet = true
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedFilm == nil)
+            }
         }
+    }
+
+    @MainActor
+    private func isEditingTextField() -> Bool {
+        NSApp.keyWindow?.firstResponder is NSTextView
     }
 }
 
@@ -80,7 +154,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(viewModel: viewModel)
-                .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 310)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
         } detail: {
             ZStack(alignment: .top) {
                 DetailRouterView(viewModel: viewModel)
@@ -98,7 +172,15 @@ struct ContentView: View {
                 viewModel.handleDroppedFileURLs(items)
             }
         }
-        .frame(minWidth: 920, minHeight: 580)
+        .frame(minWidth: 960, minHeight: 620)
+        .onChange(of: viewModel.selection) { _, newSelection in
+            if case .film(let id) = newSelection,
+               let film = viewModel.films.first(where: { $0.id == id }) {
+                viewModel.playerController.sync(film: film)
+            } else {
+                viewModel.playerController.pause()
+            }
+        }
     }
 }
 
@@ -116,8 +198,18 @@ private struct SidebarView: View {
                 } else {
                     ForEach(viewModel.films) { film in
                         HStack(spacing: Brand.Space.s8) {
-                            Image(systemName: "film")
-                                .foregroundStyle(Brand.Colors.text2)
+                            AsyncThumbnailImage(
+                                url: AppPaths.filmCoverThumbnailURL(for: film),
+                                maxPixelSize: 120,
+                                placeholderSymbol: "film"
+                            )
+                            .frame(width: 40, height: 24)
+                            .clipShape(BrandChrome.badgeShape())
+                            .overlay(
+                                BrandChrome.badgeShape()
+                                    .strokeBorder(Brand.Colors.line, lineWidth: 1)
+                            )
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(film.name)
                                     .lineLimit(1)
@@ -138,6 +230,7 @@ private struct SidebarView: View {
 
             Section {
                 Label("Renders", systemImage: "rectangle.stack")
+                    .badge(viewModel.activeAndQueuedJobCount)
                     .tag(SidebarDestination.renders)
                 Label("Settings", systemImage: "gearshape")
                     .tag(SidebarDestination.settings)
@@ -161,7 +254,7 @@ private struct SidebarView: View {
 // MARK: - Detail Router
 
 private struct DetailRouterView: View {
-    let viewModel: AppViewModel
+    @Bindable var viewModel: AppViewModel
 
     var body: some View {
         switch viewModel.selection ?? .library {
@@ -184,9 +277,14 @@ private struct DetailRouterView: View {
                 onDropURLs: { viewModel.handleDroppedFileURLs($0) }
             )
         case .renders:
-            PlaceholderSectionView(
-                symbol: "rectangle.stack",
-                message: "No renders queued yet."
+            RendersView(
+                jobs: viewModel.jobs,
+                films: viewModel.films,
+                waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
+                onPauseJob: { viewModel.pauseJob(id: $0) },
+                onResumeJob: { viewModel.resumeJob(id: $0) },
+                onCancelJob: { viewModel.cancelJob(id: $0) },
+                onRevealJobOutput: { viewModel.revealJobOutput($0) }
             )
         case .settings:
             SettingsOverviewView(viewModel: viewModel)
@@ -194,44 +292,46 @@ private struct DetailRouterView: View {
     }
 }
 
-// MARK: - Film Detail View (M1 Shots + Metadata)
+// MARK: - Film Detail View (M2 Player + Shot Strip)
 
 private struct FilmDetailView: View {
     let film: Film
-    let viewModel: AppViewModel
+    @Bindable var viewModel: AppViewModel
+
+    private var dirtyPreviewCount: Int {
+        film.enabledShots.filter { $0.dirtyPreview || $0.previewRev == nil }.count
+    }
+
+    private var dirtyFinalCount: Int {
+        film.enabledShots.filter { $0.dirtyFinal || $0.finalRev == nil }.count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Brand.Space.s16) {
-            // Header
+            // Film Toolbar Header
             HStack(alignment: .center, spacing: Brand.Space.s12) {
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text(film.name)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Brand.Colors.text)
+                Text(film.name)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Brand.Colors.text)
+                    .lineLimit(1)
 
-                    HStack(spacing: Brand.Space.s8) {
-                        Text(film.frameRate.displayLabel)
-                            .font(Brand.Font.mono(12))
-                            .foregroundStyle(Brand.Colors.accent)
-                            .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, Brand.Space.s4)
-                            .brandBadge(fill: Brand.Colors.accentSoft)
-
-                        Text(film.resolution.displayLabel)
-                            .font(Brand.Font.mono(12))
-                            .foregroundStyle(Brand.Colors.text2)
-                            .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, Brand.Space.s4)
-                            .brandBadge()
-
-                        Text("\(film.totalFrames) frames · \(film.frameRate.smpteTimecode(forFrameIndex: film.totalFrames))")
-                            .font(Brand.Font.mono(12))
-                            .foregroundStyle(Brand.Colors.text2)
-                            .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, Brand.Space.s4)
-                            .brandBadge()
+                Picker(
+                    "Playback Mode",
+                    selection: Binding(
+                        get: { viewModel.playerController.playbackMode },
+                        set: { newMode in
+                            viewModel.playerController.sync(film: film, mode: newMode)
+                        }
+                    )
+                ) {
+                    ForEach(PlaybackMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 156)
+                .help("Switch between Preview and Final shot movies")
 
                 Spacer()
 
@@ -245,120 +345,173 @@ private struct FilmDetailView: View {
                     }
                 }
 
-                Button("Add .blend…") {
-                    viewModel.addExtraBlendPanel(for: film)
+                Button {
+                    viewModel.queuePreviews(for: film.id)
+                } label: {
+                    Label(
+                        dirtyPreviewCount > 0 ? "Render Previews (\(dirtyPreviewCount))" : "Previews Up to Date",
+                        systemImage: "play.square.stack"
+                    )
                 }
                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                .disabled(viewModel.isBusy)
+                .disabled(viewModel.isBusy || dirtyPreviewCount == 0)
 
-                Button("Re-detect Shots") {
-                    viewModel.redetectShots(for: film.id)
+                Menu {
+                    Button {
+                        viewModel.addExtraBlendPanel(for: film)
+                    } label: {
+                        Label("Add Extra .blend…", systemImage: "plus.rectangle.on.folder")
+                    }
+
+                    Button {
+                        viewModel.redetectShots(for: film.id)
+                    } label: {
+                        Label("Re-detect Shots", systemImage: "arrow.triangle.2.circlepath")
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
+                    } label: {
+                        Label("Re-render All Previews", systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 30, height: 30)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Brand.Colors.raised))
+                .overlay(Circle().strokeBorder(Brand.Colors.line, lineWidth: 1))
+                .help("Film options")
+
+                Button("Render Final…") {
+                    viewModel.showingRenderFinalSheet = true
                 }
                 .buttonStyle(BrandGlassPrimaryButtonStyle())
-                .disabled(viewModel.isBusy)
+                .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
             }
 
-            // Shot List Panel
-            VStack(alignment: .leading, spacing: Brand.Space.s12) {
-                HStack {
-                    Text("Detected Shots")
-                        .font(.headline)
-                        .foregroundStyle(Brand.Colors.text)
-                    Spacer()
-                    Text("\(film.enabledShots.count) of \(film.shots.count) enabled")
-                        .font(.callout)
-                        .foregroundStyle(Brand.Colors.text2)
+            // Frame-Accurate Player + Transport + Scrubber
+            PlayerAndCanvasView(
+                film: film,
+                playerController: viewModel.playerController,
+                activeJobForFilm: viewModel.activeJob(for: film.id),
+                waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
+                onPauseFinal: {
+                    viewModel.pauseRunningFinal()
+                },
+                onRenderPreviews: {
+                    viewModel.queuePreviews(for: film.id)
                 }
+            )
 
-                if film.shots.isEmpty {
-                    Text("No shots detected yet.")
-                        .font(.body)
-                        .foregroundStyle(Brand.Colors.text2)
-                        .frame(maxWidth: .infinity, minHeight: 160)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: Brand.Space.s8) {
-                            ForEach(film.shots.sorted(by: { $0.order < $1.order })) { shot in
-                                ShotRowView(
-                                    shot: shot,
-                                    onToggleEnabled: {
-                                        viewModel.toggleShotEnabled(filmId: film.id, shot: shot)
-                                    }
-                                )
-                            }
-                        }
-                    }
+            // Horizontal Shot Strip
+            ShotStripView(
+                film: film,
+                activeShotId: viewModel.playerController.currentShotId,
+                currentLocation: viewModel.playerController.currentLocation,
+                jobs: viewModel.jobs,
+                onSelectShot: { shot in
+                    viewModel.playerController.jumpToShot(shot.id)
+                },
+                onRerenderPreview: { shot in
+                    viewModel.queuePreviews(for: film.id, shotIds: [shot.id])
+                },
+                onRenderFinal: { shot in
+                    viewModel.queueFinals(for: film.id, shotIds: [shot.id])
+                },
+                onMarkChanged: { shot in
+                    viewModel.markShotChanged(filmId: film.id, shot: shot)
+                },
+                onRenameShot: { shot, newName in
+                    viewModel.renameShot(filmId: film.id, shot: shot, newName: newName)
+                },
+                onSplitShot: { shot, frame in
+                    viewModel.splitShot(filmId: film.id, shot: shot, atFrame: frame)
+                },
+                onToggleEnabled: { shot in
+                    viewModel.toggleShotEnabled(filmId: film.id, shot: shot)
+                },
+                onRevealFrames: { shot in
+                    viewModel.revealShotFrames(film: film, shot: shot)
                 }
-            }
-            .padding(Brand.Space.s16)
-            .brandPanel()
-
-            Spacer(minLength: 0)
+            )
         }
         .padding(Brand.Space.s24)
+        .onAppear {
+            viewModel.playerController.sync(film: film)
+        }
+        .sheet(isPresented: $viewModel.showingRenderFinalSheet) {
+            RenderFinalConfirmationSheet(
+                film: film,
+                dirtyCount: dirtyFinalCount,
+                enabledCount: film.enabledShots.count,
+                onCancel: { viewModel.showingRenderFinalSheet = false },
+                onRenderChanged: {
+                    viewModel.showingRenderFinalSheet = false
+                    viewModel.queueFinals(for: film.id, all: false)
+                },
+                onRenderAll: {
+                    viewModel.showingRenderFinalSheet = false
+                    viewModel.queueFinals(for: film.id, all: true)
+                }
+            )
+        }
     }
 }
 
-private struct ShotRowView: View {
-    let shot: Shot
-    let onToggleEnabled: () -> Void
+// MARK: - Render Final Confirmation Sheet
+
+private struct RenderFinalConfirmationSheet: View {
+    let film: Film
+    let dirtyCount: Int
+    let enabledCount: Int
+    let onCancel: () -> Void
+    let onRenderChanged: () -> Void
+    let onRenderAll: () -> Void
 
     var body: some View {
-        HStack(spacing: Brand.Space.s12) {
-            Button(action: onToggleEnabled) {
-                Image(systemName: shot.enabled ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(shot.enabled ? Brand.Colors.accent : Brand.Colors.text3)
-            }
-            .buttonStyle(.plain)
-            .help(shot.enabled ? "Disable shot" : "Enable shot")
+        VStack(alignment: .leading, spacing: Brand.Space.s16) {
+            Text("Render Final — \(film.name)")
+                .font(.headline)
+                .foregroundStyle(Brand.Colors.text)
 
-            Text(String(format: "%02d", shot.order + 1))
-                .font(Brand.Font.mono(12))
-                .foregroundStyle(Brand.Colors.text3)
-                .frame(width: 24, alignment: .leading)
+            Text(
+                dirtyCount > 0
+                    ? "\(dirtyCount) of \(enabledCount) enabled shot(s) changed or have no final render yet. Finals run one at a time in the background using the file's full-quality render settings."
+                    : "All \(enabledCount) enabled shots already have up-to-date final renders. You can re-render all shots if needed."
+            )
+            .font(.callout)
+            .foregroundStyle(Brand.Colors.text2)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(shot.name)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(shot.enabled ? Brand.Colors.text : Brand.Colors.text3)
-                HStack(spacing: Brand.Space.s8) {
-                    Label(shot.scene, systemImage: "film.stack")
-                    if let camera = shot.camera {
-                        Label(camera, systemImage: "camera")
-                    }
-                    Text(shot.blendFile)
-                        .foregroundStyle(Brand.Colors.text3)
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button("Render All (\(enabledCount))", action: onRenderAll)
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .disabled(enabledCount == 0)
+
+                if dirtyCount > 0 {
+                    Button("Render Changed (\(dirtyCount))", action: onRenderChanged)
+                        .buttonStyle(BrandGlassPrimaryButtonStyle())
+                        .keyboardShortcut(.defaultAction)
                 }
-                .font(.caption)
-                .foregroundStyle(Brand.Colors.text2)
             }
-
-            Spacer()
-
-            Text("f \(shot.frameStart)–\(shot.frameEnd) · \(shot.frameCount)f")
-                .font(Brand.Font.mono(12))
-                .foregroundStyle(Brand.Colors.text2)
-                .padding(.horizontal, Brand.Space.s8)
-                .padding(.vertical, Brand.Space.s4)
-                .brandBadge()
-
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(shot.dirtyPreview ? Brand.Colors.accent : Color.green)
-                    .frame(width: 7, height: 7)
-                Text(shot.dirtyPreview ? "Needs preview" : "Ready")
-                    .font(.caption)
-                    .foregroundStyle(Brand.Colors.text2)
-            }
-            .frame(width: 104, alignment: .trailing)
         }
-        .padding(.horizontal, Brand.Space.s12)
-        .padding(.vertical, Brand.Space.s8)
-        .brandField()
+        .padding(Brand.Space.s24)
+        .frame(width: 440)
+        .background(Brand.Colors.surface)
     }
 }
 
-// MARK: - Settings Overview (M1)
+// MARK: - Settings Overview
 
 private struct SettingsOverviewView: View {
     let viewModel: AppViewModel
@@ -489,23 +642,5 @@ private struct ErrorBannerView: View {
         .padding(.horizontal, Brand.Space.s16)
         .padding(.vertical, Brand.Space.s12)
         .brandPanel(fill: Brand.Colors.raised)
-    }
-}
-
-private struct PlaceholderSectionView: View {
-    let symbol: String
-    let message: String
-
-    var body: some View {
-        VStack(spacing: Brand.Space.s12) {
-            Image(systemName: symbol)
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(Brand.Colors.text3)
-                .accessibilityHidden(true)
-            Text(message)
-                .font(.body)
-                .foregroundStyle(Brand.Colors.text2)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

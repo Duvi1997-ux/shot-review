@@ -74,6 +74,42 @@ public struct HubClient: Sendable {
         try await send(method: "PATCH", path: "/api/settings", body: patch)
     }
 
+    public func queuePreviews(filmId: UUID, shots: [String]? = nil) async throws -> [RenderJob] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/preview",
+            body: QueuePreviewRequest(shots: shots)
+        )
+    }
+
+    public func queueFinals(filmId: UUID, shots: [String]? = nil, all: Bool = false) async throws -> [RenderJob] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/render",
+            body: QueueRenderRequest(shots: shots, all: all)
+        )
+    }
+
+    public func listJobs() async throws -> [RenderJob] {
+        try await send(method: "GET", path: "/api/jobs")
+    }
+
+    public func getJob(id: UUID) async throws -> RenderJob {
+        try await send(method: "GET", path: "/api/jobs/\(id.uuidString)")
+    }
+
+    public func cancelJob(id: UUID) async throws -> RenderJob {
+        try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/cancel")
+    }
+
+    public func pauseJob(id: UUID) async throws -> RenderJob {
+        try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/pause")
+    }
+
+    public func resumeJob(id: UUID) async throws -> RenderJob {
+        try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/resume")
+    }
+
     // MARK: - Generic Request Helpers
 
     public func send<Response: Decodable>(

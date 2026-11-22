@@ -1,0 +1,969 @@
+import Foundation
+import os
+
+// MARK: - Render Execution Protocols & Models
+
+public struct RenderExecutionConfig: Codable, Equatable, Sendable {
+    public let mode: String
+    public let scene: String
+    public let camera: String?
+    public let frameStart: Int
+    public let frameEnd: Int
+    public let outputDir: String
+    public let engine: String
+    public let percent: Int
+    public let samples: Int
+    public let overrideSamples: Int?
+
+    public init(
+        mode: RenderJobKind,
+        scene: String,
+        camera: String?,
+        frameStart: Int,
+        frameEnd: Int,
+        outputDir: String,
+        engine: PreviewEngine,
+        percent: Int,
+        samples: Int,
+        overrideSamples: Int? = nil
+    ) {
+        self.mode = mode.rawValue
+        self.scene = scene
+        self.camera = camera
+        self.frameStart = frameStart
+        self.frameEnd = frameEnd
+        self.outputDir = outputDir
+        self.engine = engine.rawValue
+        self.percent = percent
+        self.samples = samples
+        self.overrideSamples = overrideSamples
+    }
+}
+
+public struct RenderExecutionRequest: Sendable {
+    public let job: RenderJob
+    public let film: Film
+    public let shot: Shot
+    public let blendPath: String
+    public let blenderPath: String
+    public let scriptURL: URL
+    public let useFactoryStartup: Bool
+    public let priority: RenderPriority
+    public let config: RenderExecutionConfig
+    public let logURL: URL
+
+    public init(
+        job: RenderJob,
+        film: Film,
+        shot: Shot,
+        blendPath: String,
+        blenderPath: String,
+        scriptURL: URL,
+        useFactoryStartup: Bool,
+        priority: RenderPriority,
+        config: RenderExecutionConfig,
+        logURL: URL
+    ) {
+        self.job = job
+        self.film = film
+        self.shot = shot
+        self.blendPath = blendPath
+        self.blenderPath = blenderPath
+        self.scriptURL = scriptURL
+        self.useFactoryStartup = useFactoryStartup
+        self.priority = priority
+        self.config = config
+        self.logURL = logURL
+    }
+}
+
+public protocol RenderRunningProcess: Sendable {
+    func terminate()
+}
+
+public protocol RenderExecutor: Sendable {
+    func execute(
+        request: RenderExecutionRequest,
+        onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws
+}
+
+/// Optional hook for obtaining a live snapshot copy from the Blender Bridge (M5/M6).
+public protocol SnapshotProviding: Sendable {
+    func snapshotIfOpen(film: Film, blendPath: String, revision: Int) async throws -> String?
+}
+
+public enum RenderQueueError: Error, LocalizedError, Sendable {
+    case jobNotFound(UUID)
+    case noRunningFinalToPause
+    case jobCannotResume(UUID, RenderJobStatus)
+    case blenderNotFound(String)
+    case renderScriptNotFound
+    case blendFileNotFound(String)
+    case noFramesProduced(String)
+    case blenderExited(code: Int32, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .jobNotFound(let id):
+            "Render job not found: \(id.uuidString)"
+        case .noRunningFinalToPause:
+            "No running final render to pause."
+        case .jobCannotResume(let id, let status):
+            "Render job \(id.uuidString) cannot be resumed from status '\(status.rawValue)'."
+        case .blenderNotFound(let path):
+            "Blender binary not found at \(path)."
+        case .renderScriptNotFound:
+            "render_shot.py could not be located in app resources or Tools/."
+        case .blendFileNotFound(let path):
+            "Blend file not found: \(path)."
+        case .noFramesProduced(let dir):
+            "Blender finished without writing any PNG frames in \(dir)."
+        case .blenderExited(let code, let detail):
+            detail.isEmpty
+                ? "Blender render exited with status \(code)."
+                : "Blender render exited with status \(code): \(detail)"
+        }
+    }
+}
+
+// MARK: - Live Blender Render Executor
+
+private final class ProcessHandle: RenderRunningProcess, @unchecked Sendable {
+    private let process: Process
+    private let lock = OSAllocatedUnfairLock()
+    private var terminated = false
+
+    init(_ process: Process) {
+        self.process = process
+    }
+
+    func terminate() {
+        lock.withLock {
+            guard !terminated else { return }
+            terminated = true
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+}
+
+private final class LogLineAccumulator: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock()
+    private var buffer = Data()
+    private var tailLines: [String] = []
+    private let logURL: URL
+    private let onLine: @Sendable (String) -> Void
+    private let maxTailLines = 25
+
+    init(logURL: URL, onLine: @escaping @Sendable (String) -> Void) {
+        self.logURL = logURL
+        self.onLine = onLine
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil)
+        }
+    }
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        let linesToEmit: [String] = lock.withLock {
+            var collected: [String] = []
+            appendRawToLogFileLocked(chunk)
+            buffer.append(chunk)
+            while let newlineIdx = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                let lineData = buffer[buffer.startIndex..<newlineIdx]
+                buffer.removeSubrange(buffer.startIndex...newlineIdx)
+                if let str = String(data: lineData, encoding: .utf8), !str.isEmpty {
+                    recordLineLocked(str)
+                    collected.append(str)
+                }
+            }
+            return collected
+        }
+        for line in linesToEmit {
+            onLine(line)
+        }
+    }
+
+    func flushRemaining() {
+        let remaining: String? = lock.withLock {
+            guard !buffer.isEmpty else { return nil }
+            let str = String(data: buffer, encoding: .utf8)
+            buffer.removeAll()
+            if let str, !str.isEmpty {
+                recordLineLocked(str)
+                return str
+            }
+            return nil
+        }
+        if let remaining {
+            onLine(remaining)
+        }
+    }
+
+    func recentDetail() -> String {
+        lock.withLock {
+            tailLines.suffix(6).joined(separator: " | ")
+        }
+    }
+
+    private func recordLineLocked(_ line: String) {
+        tailLines.append(line)
+        if tailLines.count > maxTailLines {
+            tailLines.removeFirst(tailLines.count - maxTailLines)
+        }
+    }
+
+    private func appendRawToLogFileLocked(_ data: Data) {
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        }
+    }
+}
+
+public struct BlenderLaunchCommand: Equatable, Sendable {
+    public let executablePath: String
+    public let arguments: [String]
+}
+
+public struct BlenderRenderExecutor: RenderExecutor, Sendable {
+    public init() {}
+
+    public static func buildLaunchCommand(
+        request: RenderExecutionRequest,
+        configURL: URL
+    ) -> BlenderLaunchCommand {
+        var blenderArgs = ["-b"]
+        if request.useFactoryStartup {
+            blenderArgs.append("--factory-startup")
+        }
+        blenderArgs.append(contentsOf: [
+            request.blendPath,
+            "--python",
+            request.scriptURL.path,
+            "--",
+            "--config",
+            configURL.path,
+        ])
+
+        if request.priority == .background {
+            return BlenderLaunchCommand(
+                executablePath: "/usr/bin/taskpolicy",
+                arguments: ["-b", request.blenderPath] + blenderArgs
+            )
+        }
+        return BlenderLaunchCommand(
+            executablePath: request.blenderPath,
+            arguments: blenderArgs
+        )
+    }
+
+    public func execute(
+        request: RenderExecutionRequest,
+        onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: request.blendPath) else {
+            throw RenderQueueError.blendFileNotFound(request.blendPath)
+        }
+        guard fm.isExecutableFile(atPath: request.blenderPath) else {
+            throw RenderQueueError.blenderNotFound(request.blenderPath)
+        }
+
+        let outputDirURL = URL(fileURLWithPath: request.config.outputDir, isDirectory: true)
+        try fm.createDirectory(at: outputDirURL, withIntermediateDirectories: true)
+
+        let configURL = fm.temporaryDirectory.appendingPathComponent(
+            "shotreview-render-config-\(request.job.id.uuidString).json"
+        )
+        try AtomicStore.encodeAndWriteAtomic(request.config, to: configURL)
+        defer { try? fm.removeItem(at: configURL) }
+
+        let command = Self.buildLaunchCommand(request: request, configURL: configURL)
+        let accumulator = LogLineAccumulator(logURL: request.logURL, onLine: onOutputLine)
+        let headerLine = "[shotreview] Launching: \(command.executablePath) \(command.arguments.joined(separator: " "))\n"
+        accumulator.append(Data(headerLine.utf8))
+
+        let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: command.executablePath)
+            process.arguments = command.arguments
+
+            var env = ProcessInfo.processInfo.environment
+            if env["TMPDIR"] == nil || env["TMPDIR"]?.isEmpty == true {
+                env["TMPDIR"] = "/tmp"
+            }
+            process.environment = env
+
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+
+            let readHandle = pipe.fileHandleForReading
+            readHandle.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    accumulator.append(data)
+                }
+            }
+
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            process.terminationHandler = { proc in
+                readHandle.readabilityHandler = nil
+                let remaining = readHandle.readDataToEndOfFile()
+                if !remaining.isEmpty {
+                    accumulator.append(remaining)
+                }
+                accumulator.flushRemaining()
+
+                let alreadyResumed = resumed.withLock { flag -> Bool in
+                    if flag { return true }
+                    flag = true
+                    return false
+                }
+                guard !alreadyResumed else { return }
+                continuation.resume(returning: proc.terminationStatus)
+            }
+
+            do {
+                try process.run()
+                onStarted(ProcessHandle(process))
+            } catch {
+                readHandle.readabilityHandler = nil
+                let alreadyResumed = resumed.withLock { flag -> Bool in
+                    if flag { return true }
+                    flag = true
+                    return false
+                }
+                if !alreadyResumed {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        if exitCode != 0 {
+            throw RenderQueueError.blenderExited(code: exitCode, detail: accumulator.recentDetail())
+        }
+    }
+}
+
+// MARK: - Render Queue Actor
+
+public struct RenderQueueCallbacks: Sendable {
+    public let resolveFilm: @Sendable (UUID) async -> Film?
+    public let resolveSettings: @Sendable () async -> AppSettings
+    public let onJobsUpdated: @Sendable ([RenderJob], String?) async -> Void
+    public let onShotRendered: @Sendable (UUID, UUID, RenderJobKind, Int, String) async -> Void
+
+    public init(
+        resolveFilm: @escaping @Sendable (UUID) async -> Film?,
+        resolveSettings: @escaping @Sendable () async -> AppSettings,
+        onJobsUpdated: @escaping @Sendable ([RenderJob], String?) async -> Void,
+        onShotRendered: @escaping @Sendable (UUID, UUID, RenderJobKind, Int, String) async -> Void
+    ) {
+        self.resolveFilm = resolveFilm
+        self.resolveSettings = resolveSettings
+        self.onJobsUpdated = onJobsUpdated
+        self.onShotRendered = onShotRendered
+    }
+}
+
+public actor RenderQueue {
+    private enum StopIntent: Sendable {
+        case pause
+        case cancel
+    }
+
+    public let paths: AppPaths
+    private let store: FilmStore
+    private let executor: any RenderExecutor
+    private let snapshotProvider: (any SnapshotProviding)?
+    private let scriptURLOverride: URL?
+    private let logger: RotatingLogger
+    private var callbacks: RenderQueueCallbacks?
+
+    private var jobs: [RenderJob] = []
+    private var runningJobId: UUID?
+    private var runningProcess: (any RenderRunningProcess)?
+    private var stopIntent: StopIntent?
+    private var activeParser: BlenderProgressParser?
+    private var lastProgressBroadcastAt: Date = .distantPast
+
+    private var isProcessing = false
+    private var processingTask: Task<Void, Never>?
+    private var isStopped = false
+
+    public init(
+        paths: AppPaths = .default,
+        executor: any RenderExecutor = BlenderRenderExecutor(),
+        snapshotProvider: (any SnapshotProviding)? = nil,
+        scriptURLOverride: URL? = nil,
+        callbacks: RenderQueueCallbacks? = nil
+    ) {
+        self.paths = paths
+        self.store = FilmStore(paths: paths)
+        self.executor = executor
+        self.snapshotProvider = snapshotProvider
+        self.scriptURLOverride = scriptURLOverride
+        self.logger = RotatingLogger(logsDir: paths.logsDir)
+        self.callbacks = callbacks
+    }
+
+    public func setCallbacks(_ callbacks: RenderQueueCallbacks) {
+        self.callbacks = callbacks
+    }
+
+    // MARK: - Startup & Shutdown
+
+    /// Loads persisted `jobs.json` and resets any `.running` job from a prior crash/quit back to `.queued`
+    /// so it resumes cleanly (skipping already completed PNGs).
+    @discardableResult
+    public func loadPersistedJobs(startProcessing: Bool = true) -> [RenderJob] {
+        var loaded = store.loadJobs()
+        var mutated = false
+        for i in loaded.indices where loaded[i].status == .running {
+            loaded[i].status = .queued
+            loaded[i].startedAt = nil
+            loaded[i].etaSeconds = nil
+            mutated = true
+        }
+        jobs = loaded
+        if mutated {
+            persistJobs()
+        }
+        isStopped = false
+        notifyJobsUpdated()
+        if startProcessing {
+            ensureProcessingLoop()
+        }
+        return jobs
+    }
+
+    public func start() {
+        isStopped = false
+        ensureProcessingLoop()
+    }
+
+    public func stop() {
+        isStopped = true
+        if runningJobId != nil {
+            stopIntent = .pause
+            runningProcess?.terminate()
+        }
+        processingTask?.cancel()
+        processingTask = nil
+    }
+
+    // MARK: - Queries
+
+    public func getJobs() -> [RenderJob] {
+        jobs
+    }
+
+    public func getJob(id: UUID) -> RenderJob? {
+        jobs.first { $0.id == id }
+    }
+
+    public func queueSummary() -> QueueSummary {
+        QueueSummary(
+            queued: jobs.filter { $0.status == .queued }.count,
+            running: jobs.filter { $0.status == .running }.count,
+            completed: jobs.filter { $0.status == .completed }.count,
+            failed: jobs.filter { $0.status == .failed }.count
+        )
+    }
+
+    /// Returns a clear user-facing banner message when a preview is queued behind a running final.
+    public var waitingOnFinalDescription: String? {
+        guard let running = jobs.first(where: { $0.status == .running && $0.kind == .final }),
+              jobs.contains(where: { $0.status == .queued && $0.kind == .preview })
+        else {
+            return nil
+        }
+
+        if let eta = running.etaSeconds, eta > 0 {
+            let formatted = BlenderProgressParser.formatETAProse(eta)
+            return "Preview waits for the final render of \(running.shotName) (\(formatted))"
+        }
+        return "Preview waits for the final render of \(running.shotName)"
+    }
+
+    // MARK: - Enqueue & Controls
+
+    @discardableResult
+    public func enqueue(_ newJobs: [RenderJob], autoStart: Bool = true) -> [RenderJob] {
+        var result: [RenderJob] = []
+
+        for candidate in newJobs {
+            // Avoid duplicate queued jobs for the exact same (filmId, shotId, kind).
+            if let existingIdx = jobs.firstIndex(where: {
+                $0.filmId == candidate.filmId &&
+                $0.shotId == candidate.shotId &&
+                $0.kind == candidate.kind &&
+                $0.status == .queued
+            }) {
+                var updated = jobs[existingIdx]
+                updated.revision = candidate.revision
+                updated.shotName = candidate.shotName
+                updated.totalFrames = candidate.totalFrames
+                updated.priority = candidate.priority
+                jobs[existingIdx] = updated
+                result.append(updated)
+            } else {
+                var inserted = candidate
+                if inserted.logPath == nil {
+                    inserted.logPath = paths.jobLogURL(jobId: inserted.id).path
+                }
+                jobs.append(inserted)
+                result.append(inserted)
+            }
+        }
+
+        persistJobs()
+        notifyJobsUpdated()
+        if autoStart && !isStopped {
+            ensureProcessingLoop()
+        }
+        return result
+    }
+
+    /// Terminates the active final render cleanly, sets it to `.paused` (keeping completed PNGs for resume),
+    /// and immediately lets queued previews run.
+    @discardableResult
+    public func pauseRunningFinal() throws -> RenderJob {
+        guard let runId = runningJobId,
+              let idx = jobs.firstIndex(where: { $0.id == runId }),
+              jobs[idx].kind == .final,
+              jobs[idx].status == .running
+        else {
+            throw RenderQueueError.noRunningFinalToPause
+        }
+
+        stopIntent = .pause
+        jobs[idx].status = .paused
+        jobs[idx].etaSeconds = nil
+        let pausedJob = jobs[idx]
+        persistJobs()
+        notifyJobsUpdated()
+
+        runningProcess?.terminate()
+        logger.log("Paused final render \(pausedJob.shotName) (\(pausedJob.id.uuidString))", category: "render")
+        return pausedJob
+    }
+
+    /// Pauses a specific job (if it is the running final, pauses it cleanly; if queued, marks it paused).
+    @discardableResult
+    public func pauseJob(id: UUID) throws -> RenderJob {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
+            throw RenderQueueError.jobNotFound(id)
+        }
+
+        if jobs[idx].status == .running {
+            guard jobs[idx].kind == .final else {
+                // Previews are quick; pausing a running preview cancels/pauses it cleanly as well.
+                stopIntent = .pause
+                jobs[idx].status = .paused
+                jobs[idx].etaSeconds = nil
+                let paused = jobs[idx]
+                persistJobs()
+                notifyJobsUpdated()
+                runningProcess?.terminate()
+                return paused
+            }
+            return try pauseRunningFinal()
+        }
+
+        if jobs[idx].status == .queued {
+            jobs[idx].status = .paused
+            let paused = jobs[idx]
+            persistJobs()
+            notifyJobsUpdated()
+            return paused
+        }
+
+        return jobs[idx]
+    }
+
+    @discardableResult
+    public func resumeJob(id: UUID) throws -> RenderJob {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
+            throw RenderQueueError.jobNotFound(id)
+        }
+        let status = jobs[idx].status
+        guard status == .paused || status == .failed || status == .cancelled else {
+            throw RenderQueueError.jobCannotResume(id, status)
+        }
+
+        jobs[idx].status = .queued
+        jobs[idx].errorMessage = nil
+        jobs[idx].finishedAt = nil
+        jobs[idx].etaSeconds = nil
+        let resumed = jobs[idx]
+        persistJobs()
+        notifyJobsUpdated()
+
+        if !isStopped {
+            ensureProcessingLoop()
+        }
+        logger.log("Resumed job \(resumed.shotName) (\(resumed.id.uuidString))", category: "render")
+        return resumed
+    }
+
+    @discardableResult
+    public func cancelJob(id: UUID) throws -> RenderJob {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
+            throw RenderQueueError.jobNotFound(id)
+        }
+
+        switch jobs[idx].status {
+        case .running:
+            stopIntent = .cancel
+            jobs[idx].status = .cancelled
+            jobs[idx].etaSeconds = nil
+            jobs[idx].finishedAt = Date()
+            let cancelled = jobs[idx]
+            persistJobs()
+            notifyJobsUpdated()
+            runningProcess?.terminate()
+            logger.log("Cancelled running job \(cancelled.shotName) (\(cancelled.id.uuidString))", category: "render")
+            return cancelled
+
+        case .queued, .paused:
+            jobs[idx].status = .cancelled
+            jobs[idx].etaSeconds = nil
+            jobs[idx].finishedAt = Date()
+            let cancelled = jobs[idx]
+            persistJobs()
+            notifyJobsUpdated()
+            logger.log("Cancelled queued job \(cancelled.shotName) (\(cancelled.id.uuidString))", category: "render")
+            return cancelled
+
+        case .completed, .failed, .cancelled:
+            return jobs[idx]
+        }
+    }
+
+    // MARK: - Processing Loop (Strictly 1 Concurrent Render)
+
+    private func ensureProcessingLoop() {
+        guard !isProcessing, !isStopped else { return }
+        guard pickNextQueuedJobId() != nil else { return }
+
+        isProcessing = true
+        processingTask = Task { [weak self] in
+            await self?.runProcessingLoop()
+        }
+    }
+
+    private func runProcessingLoop() async {
+        while !Task.isCancelled && !isStopped {
+            guard let nextId = pickNextQueuedJobId() else {
+                break
+            }
+            await executeJob(id: nextId)
+        }
+
+        isProcessing = false
+        processingTask = nil
+
+        // Guard against a job being enqueued right as the loop exits.
+        if !isStopped && !Task.isCancelled && pickNextQueuedJobId() != nil {
+            ensureProcessingLoop()
+        }
+    }
+
+    /// Scheduling policy (SPEC §9): queued previews always jump ahead of queued finals,
+    /// without interrupting a currently running final.
+    private func pickNextQueuedJobId() -> UUID? {
+        if let preview = jobs.first(where: { $0.status == .queued && $0.kind == .preview }) {
+            return preview.id
+        }
+        if let final = jobs.first(where: { $0.status == .queued && $0.kind == .final }) {
+            return final.id
+        }
+        return nil
+    }
+
+    private func executeJob(id: UUID) async {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard jobs[idx].status == .queued else { return }
+
+        guard let callbacks else {
+            markFailed(id: id, message: "Render queue callbacks not configured.")
+            return
+        }
+
+        let job = jobs[idx]
+        guard let film = await callbacks.resolveFilm(job.filmId) else {
+            markFailed(id: id, message: "Film not found for job.")
+            return
+        }
+        guard let shot = film.shots.first(where: { $0.id == job.shotId }) else {
+            markFailed(id: id, message: "Shot '\(job.shotName)' not found in film.")
+            return
+        }
+        guard let scriptURL = scriptURLOverride ?? AppPaths.scriptURL(named: "render_shot.py") else {
+            markFailed(id: id, message: RenderQueueError.renderScriptNotFound.localizedDescription)
+            return
+        }
+
+        let settings = await callbacks.resolveSettings()
+        let outputDir = AppPaths.shotFramesDir(
+            forMainBlendPath: film.mainBlendPath,
+            shotId: shot.id,
+            kind: job.kind,
+            revision: job.revision
+        )
+        let logURL = job.logPath.map { URL(fileURLWithPath: $0) } ?? paths.jobLogURL(jobId: job.id)
+
+        // Resolve source blend path: live Bridge snapshot if open (M5/M6), else saved file on disk.
+        let diskBlendPath = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
+        var effectiveBlendPath = diskBlendPath
+        if let snapshotProvider {
+            do {
+                if let snapshotPath = try await snapshotProvider.snapshotIfOpen(
+                    film: film,
+                    blendPath: diskBlendPath,
+                    revision: job.revision
+                ) {
+                    effectiveBlendPath = snapshotPath
+                }
+            } catch {
+                logger.log("Snapshot fallback to disk for \(shot.name): \(error.localizedDescription)", category: "render")
+            }
+        }
+
+        let existingPNGCount = Self.completedPNGURLs(in: outputDir).count
+        let now = Date()
+
+        runningJobId = id
+        runningProcess = nil
+        stopIntent = nil
+        activeParser = BlenderProgressParser(
+            totalFrames: shot.frameCount,
+            initiallyCompletedFrames: job.kind == .final ? existingPNGCount : 0,
+            startedAt: now
+        )
+        lastProgressBroadcastAt = .distantPast
+
+        if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
+            jobs[currentIdx].status = .running
+            jobs[currentIdx].startedAt = now
+            jobs[currentIdx].finishedAt = nil
+            jobs[currentIdx].errorMessage = nil
+            jobs[currentIdx].totalFrames = shot.frameCount
+            jobs[currentIdx].completedFrames = job.kind == .final ? existingPNGCount : 0
+            jobs[currentIdx].logPath = logURL.path
+        }
+        persistJobs()
+        notifyJobsUpdated()
+
+        let config = RenderExecutionConfig(
+            mode: job.kind,
+            scene: shot.scene,
+            camera: shot.camera,
+            frameStart: shot.frameStart,
+            frameEnd: shot.frameEnd,
+            outputDir: outputDir.path,
+            engine: film.previewSettings.engine,
+            percent: film.previewSettings.percent,
+            samples: film.previewSettings.samples,
+            overrideSamples: nil
+        )
+
+        let request = RenderExecutionRequest(
+            job: jobs.first(where: { $0.id == id }) ?? job,
+            film: film,
+            shot: shot,
+            blendPath: effectiveBlendPath,
+            blenderPath: settings.blenderPath,
+            scriptURL: scriptURL,
+            useFactoryStartup: !film.renderWithUserAddons,
+            priority: job.priority,
+            config: config,
+            logURL: logURL
+        )
+
+        logger.log("Starting \(job.kind.rawValue) render for \(shot.name) (rev \(job.revision))", category: "render")
+
+        do {
+            try await executor.execute(
+                request: request,
+                onStarted: { [weak self] proc in
+                    Task { await self?.registerRunningProcess(jobId: id, process: proc) }
+                },
+                onOutputLine: { [weak self] line in
+                    Task { await self?.ingestOutputLine(jobId: id, line: line) }
+                }
+            )
+
+            // If user paused or cancelled while executor was finishing, honor that state.
+            if let intent = stopIntent {
+                finishStoppedJob(id: id, intent: intent)
+                return
+            }
+
+            // Encode PNG sequence into `shot.mov` right beside the PNGs.
+            let pngURLs = Self.completedPNGURLs(in: outputDir)
+            guard !pngURLs.isEmpty else {
+                throw RenderQueueError.noFramesProduced(outputDir.path)
+            }
+
+            let movURL = AppPaths.shotMovieURL(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: shot.id,
+                kind: job.kind,
+                revision: job.revision
+            )
+            let codec: VideoCodec = job.kind == .final ? .proRes422HQ : .h264
+            try await VideoEncoder.encodePNGSequence(
+                pngURLs: pngURLs,
+                outputURL: movURL,
+                frameRate: film.frameRate,
+                codec: codec
+            )
+
+            if let intent = stopIntent {
+                finishStoppedJob(id: id, intent: intent)
+                return
+            }
+
+            if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
+                jobs[currentIdx].status = .completed
+                jobs[currentIdx].completedFrames = max(jobs[currentIdx].totalFrames, pngURLs.count)
+                jobs[currentIdx].etaSeconds = 0
+                jobs[currentIdx].finishedAt = Date()
+                jobs[currentIdx].outputMovPath = movURL.path
+            }
+
+            clearRunningState()
+            persistJobs()
+            notifyJobsUpdated()
+
+            await callbacks.onShotRendered(film.id, shot.id, job.kind, job.revision, movURL.path)
+            logger.log("Completed \(job.kind.rawValue) render for \(shot.name) -> \(movURL.lastPathComponent)", category: "render")
+        } catch {
+            if let intent = stopIntent {
+                finishStoppedJob(id: id, intent: intent)
+                return
+            }
+            clearRunningState()
+            markFailed(id: id, message: error.localizedDescription)
+        }
+    }
+
+    private func registerRunningProcess(jobId: UUID, process: any RenderRunningProcess) {
+        guard runningJobId == jobId else {
+            process.terminate()
+            return
+        }
+        runningProcess = process
+        if stopIntent != nil {
+            process.terminate()
+        }
+    }
+
+    private func ingestOutputLine(jobId: UUID, line: String) {
+        guard runningJobId == jobId, var parser = activeParser else { return }
+        let update = parser.ingest(line: line)
+        activeParser = parser
+
+        guard update.didChangeProgress,
+              let idx = jobs.firstIndex(where: { $0.id == jobId }),
+              jobs[idx].status == .running
+        else {
+            return
+        }
+
+        jobs[idx].completedFrames = update.snapshot.completedFrames
+        jobs[idx].currentFrame = update.snapshot.currentFrame
+        jobs[idx].etaSeconds = update.snapshot.etaSeconds
+
+        let now = Date()
+        if update.savedPath != nil || now.timeIntervalSince(lastProgressBroadcastAt) >= 0.25 {
+            lastProgressBroadcastAt = now
+            persistJobs()
+            notifyJobsUpdated()
+        }
+    }
+
+    private func finishStoppedJob(id: UUID, intent: StopIntent) {
+        if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            switch intent {
+            case .pause:
+                jobs[idx].status = .paused
+                jobs[idx].etaSeconds = nil
+            case .cancel:
+                jobs[idx].status = .cancelled
+                jobs[idx].etaSeconds = nil
+                jobs[idx].finishedAt = Date()
+            }
+        }
+        clearRunningState()
+        persistJobs()
+        notifyJobsUpdated()
+    }
+
+    private func markFailed(id: UUID, message: String) {
+        if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            jobs[idx].status = .failed
+            jobs[idx].etaSeconds = nil
+            jobs[idx].finishedAt = Date()
+            jobs[idx].errorMessage = message
+            logger.log("Render job \(jobs[idx].shotName) failed: \(message)", category: "render")
+        }
+        persistJobs()
+        notifyJobsUpdated()
+    }
+
+    private func clearRunningState() {
+        runningJobId = nil
+        runningProcess = nil
+        stopIntent = nil
+        activeParser = nil
+    }
+
+    private func persistJobs() {
+        try? store.saveJobs(jobs)
+    }
+
+    private func notifyJobsUpdated() {
+        guard let callbacks else { return }
+        let snapshotJobs = jobs
+        let waiting = waitingOnFinalDescription
+        Task {
+            await callbacks.onJobsUpdated(snapshotJobs, waiting)
+        }
+    }
+
+    /// Returns all non-empty PNG files in `directory` sorted naturally by filename (`0001.png` ...).
+    public static func completedPNGURLs(in directory: URL) -> [URL] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return items
+            .filter { url in
+                guard url.pathExtension.lowercased() == "png" else { return false }
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return size > 0
+            }
+            .sorted { lhs, rhs in
+                lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+            }
+    }
+}
