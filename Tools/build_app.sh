@@ -67,6 +67,12 @@ if [[ -f "${ROOT_DIR}/Tools/render_shot.py" ]]; then
     cp "${ROOT_DIR}/Tools/render_shot.py" "${RESOURCES_DIR}/Scripts/render_shot.py"
 fi
 
+# Bundle Claude skill
+if [[ -f "${ROOT_DIR}/Skill/shot-review/SKILL.md" ]]; then
+    mkdir -p "${RESOURCES_DIR}/Skill/shot-review"
+    cp "${ROOT_DIR}/Skill/shot-review/SKILL.md" "${RESOURCES_DIR}/Skill/shot-review/SKILL.md"
+fi
+
 # Include bundled Blender bridge extension zip if built in later milestones.
 if [[ -f "${ROOT_DIR}/build/shot_review_bridge.zip" ]]; then
     cp "${ROOT_DIR}/build/shot_review_bridge.zip" "${RESOURCES_DIR}/shot_review_bridge.zip"

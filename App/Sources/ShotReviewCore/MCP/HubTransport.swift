@@ -1,0 +1,356 @@
+import Foundation
+
+// MARK: - Hub Transport Protocol
+
+public enum HubTransportError: Error, LocalizedError, Sendable {
+    case filmNotFound(String)
+    case jobNotFound(UUID)
+    case hubUnavailable(String)
+    case appBundleNotFound
+
+    public var errorDescription: String? {
+        switch self {
+        case .filmNotFound(let identifier):
+            "Film not found: \(identifier)"
+        case .jobNotFound(let id):
+            "Render job not found: \(id.uuidString)"
+        case .hubUnavailable(let reason):
+            reason
+        case .appBundleNotFound:
+            "Could not locate Shot Review.app to auto-launch the Hub."
+        }
+    }
+}
+
+public protocol HubTransport: Sendable {
+    func status() async throws -> HubStatusResponse
+    func listFilms() async throws -> [Film]
+    func openFilm(path: String) async throws -> Film
+    func getFilm(id: UUID) async throws -> FilmDetailResponse
+    func resolveFilm(_ identifier: String) async throws -> Film
+    func listNotes(filmId: UUID, status: NoteStatus?) async throws -> [Note]
+    func updateNote(noteId: UUID, request: UpdateNoteRequest) async throws -> Note
+    func askQuestion(filmId: UUID, request: AskQuestionRequest) async throws -> ClaudeQuestion
+    func waitForEvents(filmId: UUID?, seconds: Int) async throws -> WaitResponse
+    func queuePreviews(filmId: UUID, shots: [String]?) async throws -> [RenderJob]
+    func queueFinals(filmId: UUID, shots: [String]?, all: Bool) async throws -> [RenderJob]
+    func getJob(id: UUID) async throws -> RenderJob
+    func bridgeScene(film: String?, detail: String) async throws -> JSONValue
+    func bridgeExec(_ request: BridgeExecRequest) async throws -> BridgeExecResult
+    func bridgeLook(_ request: BridgeLookRequest) async throws -> BridgeLookResult
+    func bridgeSave(film: String?) async throws -> BridgeSaveResult
+}
+
+// MARK: - HTTP Hub Transport (Production)
+
+public struct HTTPHubTransport: HubTransport, Sendable {
+    public let client: HubClient
+    public let launchTimeoutSeconds: TimeInterval
+    private let environment: [String: String]
+
+    public init(
+        paths: AppPaths = .default,
+        session: URLSession = .shared,
+        launchTimeoutSeconds: TimeInterval = 20,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.client = HubClient(paths: paths, session: session)
+        self.launchTimeoutSeconds = launchTimeoutSeconds
+        self.environment = environment
+    }
+
+    /// Ensures the local Shot Review Hub is reachable; if not, launches the enclosing `.app` hidden
+    /// (`open -g -a "<appPath>"`) and polls `hub.json` + `/api/ping` up to `launchTimeoutSeconds`.
+    public func ensureHubReady() async throws {
+        if (try? await client.ping()) != nil {
+            return
+        }
+
+        if environment["SHOTREVIEW_NO_AUTOLAUNCH"] == "1" {
+            throw HubTransportError.hubUnavailable(
+                "Shot Review Hub is not running (auto-launch disabled via SHOTREVIEW_NO_AUTOLAUNCH=1)."
+            )
+        }
+
+        guard let appPath = Self.locateAppBundlePath(environment: environment) else {
+            throw HubTransportError.appBundleNotFound
+        }
+
+        try Self.launchAppHidden(at: appPath)
+
+        let deadline = Date().addingTimeInterval(max(1, launchTimeoutSeconds))
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: client.paths.hubJSONURL.path),
+               (try? await client.ping()) != nil {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+
+        throw HubTransportError.hubUnavailable(
+            "Timed out waiting \(Int(launchTimeoutSeconds))s for Shot Review Hub after launching \(appPath)."
+        )
+    }
+
+    public static func locateAppBundlePath(
+        executableURL: URL? = Bundle.main.executableURL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        let fm = FileManager.default
+
+        if let explicit = environment["SHOTREVIEW_APP_PATH"], !explicit.isEmpty,
+           fm.fileExists(atPath: explicit) {
+            return explicit
+        }
+
+        // Climb from executable path (`.../Shot Review.app/Contents/MacOS/shotreview-mcp`).
+        if let execURL = executableURL?.resolvingSymlinksInPath() {
+            var cursor = execURL.deletingLastPathComponent()
+            for _ in 0..<8 {
+                if cursor.pathExtension.lowercased() == "app" && fm.fileExists(atPath: cursor.path) {
+                    return cursor.path
+                }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+        }
+
+        let applicationsPath = "/Applications/\(ShotReviewInfo.appName).app"
+        if fm.fileExists(atPath: applicationsPath) {
+            return applicationsPath
+        }
+
+        return nil
+    }
+
+    private static func launchAppHidden(at appPath: String) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-a", appPath]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        proc.waitUntilExit()
+    }
+
+    public func status() async throws -> HubStatusResponse {
+        try await ensureHubReady()
+        return try await client.status()
+    }
+
+    public func listFilms() async throws -> [Film] {
+        try await ensureHubReady()
+        return try await client.listFilms()
+    }
+
+    public func openFilm(path: String) async throws -> Film {
+        try await ensureHubReady()
+        return try await client.openFilm(path: path)
+    }
+
+    public func getFilm(id: UUID) async throws -> FilmDetailResponse {
+        try await ensureHubReady()
+        return try await client.getFilm(id: id)
+    }
+
+    public func resolveFilm(_ identifier: String) async throws -> Film {
+        let films = try await listFilms()
+        if let matched = Self.matchFilm(identifier, in: films) {
+            return matched
+        }
+        throw HubTransportError.filmNotFound(identifier)
+    }
+
+    public func listNotes(filmId: UUID, status: NoteStatus?) async throws -> [Note] {
+        try await ensureHubReady()
+        return try await client.listNotes(filmId: filmId, status: status)
+    }
+
+    public func updateNote(noteId: UUID, request: UpdateNoteRequest) async throws -> Note {
+        try await ensureHubReady()
+        return try await client.updateNote(noteId: noteId, request: request)
+    }
+
+    public func askQuestion(filmId: UUID, request: AskQuestionRequest) async throws -> ClaudeQuestion {
+        try await ensureHubReady()
+        return try await client.askQuestion(filmId: filmId, request: request)
+    }
+
+    public func waitForEvents(filmId: UUID?, seconds: Int) async throws -> WaitResponse {
+        try await ensureHubReady()
+        return try await client.waitForEvents(filmId: filmId, seconds: seconds)
+    }
+
+    public func queuePreviews(filmId: UUID, shots: [String]?) async throws -> [RenderJob] {
+        try await ensureHubReady()
+        return try await client.queuePreviews(filmId: filmId, shots: shots)
+    }
+
+    public func queueFinals(filmId: UUID, shots: [String]?, all: Bool) async throws -> [RenderJob] {
+        try await ensureHubReady()
+        return try await client.queueFinals(filmId: filmId, shots: shots, all: all)
+    }
+
+    public func getJob(id: UUID) async throws -> RenderJob {
+        try await ensureHubReady()
+        return try await client.getJob(id: id)
+    }
+
+    public func bridgeScene(film: String?, detail: String) async throws -> JSONValue {
+        try await ensureHubReady()
+        return try await client.bridgeScene(film: film, detail: detail)
+    }
+
+    public func bridgeExec(_ request: BridgeExecRequest) async throws -> BridgeExecResult {
+        try await ensureHubReady()
+        return try await client.bridgeExec(request)
+    }
+
+    public func bridgeLook(_ request: BridgeLookRequest) async throws -> BridgeLookResult {
+        try await ensureHubReady()
+        return try await client.bridgeLook(request)
+    }
+
+    public func bridgeSave(film: String?) async throws -> BridgeSaveResult {
+        try await ensureHubReady()
+        return try await client.bridgeSave(film: film)
+    }
+
+    internal static func matchFilm(_ identifier: String, in films: [Film]) -> Film? {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let uuid = UUID(uuidString: trimmed),
+           let byId = films.first(where: { $0.id == uuid }) {
+            return byId
+        }
+
+        let standardized = BridgeClient.normalizedPath(trimmed)
+        if let byPath = films.first(where: { BridgeClient.normalizedPath($0.mainBlendPath) == standardized }) {
+            return byPath
+        }
+
+        let resolved = BridgeClient.resolvedPath(trimmed)
+        if let byResolved = films.first(where: { BridgeClient.resolvedPath($0.mainBlendPath) == resolved }) {
+            return byResolved
+        }
+
+        let lower = trimmed.lowercased()
+        if let byName = films.first(where: { $0.name.lowercased() == lower }) {
+            return byName
+        }
+
+        let queryFilename = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        let queryStem = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent.lowercased()
+
+        if let byFilename = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).lastPathComponent.lowercased() == queryFilename
+        }) {
+            return byFilename
+        }
+
+        if let byStem = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).deletingPathExtension().lastPathComponent.lowercased() == queryStem
+        }) {
+            return byStem
+        }
+
+        return nil
+    }
+}
+
+// MARK: - In-Process Hub Transport (Testing & Sandbox CLI)
+
+public struct InProcessHubTransport: HubTransport, Sendable {
+    public let hub: HubService
+
+    public init(hub: HubService) {
+        self.hub = hub
+    }
+
+    public func status() async throws -> HubStatusResponse {
+        await hub.status()
+    }
+
+    public func listFilms() async throws -> [Film] {
+        await hub.getFilms()
+    }
+
+    public func openFilm(path: String) async throws -> Film {
+        try await hub.openFilm(at: path, focusUI: true)
+    }
+
+    public func getFilm(id: UUID) async throws -> FilmDetailResponse {
+        try await hub.getFilmDetail(id: id)
+    }
+
+    public func resolveFilm(_ identifier: String) async throws -> Film {
+        guard let film = await hub.resolveFilm(identifier) else {
+            throw HubTransportError.filmNotFound(identifier)
+        }
+        return film
+    }
+
+    public func listNotes(filmId: UUID, status: NoteStatus?) async throws -> [Note] {
+        try await hub.listNotes(filmId: filmId, status: status)
+    }
+
+    public func updateNote(noteId: UUID, request: UpdateNoteRequest) async throws -> Note {
+        try await hub.updateNote(filmId: nil, noteId: noteId, request: request)
+    }
+
+    public func askQuestion(filmId: UUID, request: AskQuestionRequest) async throws -> ClaudeQuestion {
+        try await hub.askQuestion(
+            filmId: filmId,
+            question: request.question,
+            options: request.options,
+            multi: request.multi
+        )
+    }
+
+    public func waitForEvents(filmId: UUID?, seconds: Int) async throws -> WaitResponse {
+        await hub.waitForEvents(filmId: filmId, seconds: seconds)
+    }
+
+    public func queuePreviews(filmId: UUID, shots: [String]?) async throws -> [RenderJob] {
+        try await hub.queuePreviews(filmId: filmId, shotIdentifiers: shots)
+    }
+
+    public func queueFinals(filmId: UUID, shots: [String]?, all: Bool) async throws -> [RenderJob] {
+        try await hub.queueFinals(filmId: filmId, shotIdentifiers: shots, all: all)
+    }
+
+    public func getJob(id: UUID) async throws -> RenderJob {
+        guard let job = await hub.getJob(id: id) else {
+            throw HubTransportError.jobNotFound(id)
+        }
+        return job
+    }
+
+    public func bridgeScene(film: String?, detail: String) async throws -> JSONValue {
+        try await hub.bridgeScene(filmIdentifier: film, detail: detail)
+    }
+
+    public func bridgeExec(_ request: BridgeExecRequest) async throws -> BridgeExecResult {
+        try await hub.bridgeExec(
+            code: request.code,
+            label: request.label,
+            noteId: request.note,
+            filmIdentifier: request.film
+        )
+    }
+
+    public func bridgeLook(_ request: BridgeLookRequest) async throws -> BridgeLookResult {
+        try await hub.bridgeLook(
+            shotIdentifier: request.shot,
+            frame: request.frame,
+            width: request.width,
+            filmIdentifier: request.film
+        )
+    }
+
+    public func bridgeSave(film: String?) async throws -> BridgeSaveResult {
+        try await hub.bridgeSave(filmIdentifier: film)
+    }
+}

@@ -78,6 +78,23 @@ public struct AppPaths: Sendable {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("snapshots", isDirectory: true)
     }
 
+    public static func snapshotURL(forMainBlendPath mainBlendPath: String, revision: Int) -> URL {
+        snapshotsDir(forMainBlendPath: mainBlendPath).appendingPathComponent("\(revision).blend")
+    }
+
+    public static func looksDir(forMainBlendPath mainBlendPath: String) -> URL {
+        filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("looks", isDirectory: true)
+    }
+
+    public static func lookPNGURL(forMainBlendPath mainBlendPath: String, shotName: String, frame: Int) -> URL {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let sanitized = shotName.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let safeShot = String(sanitized).trimmingCharacters(in: CharacterSet(charactersIn: "_."))
+        let prefix = safeShot.isEmpty ? "shot" : safeShot
+        return looksDir(forMainBlendPath: mainBlendPath)
+            .appendingPathComponent("\(prefix)-f\(max(0, frame)).png")
+    }
+
     public static func previewsDir(forMainBlendPath mainBlendPath: String) -> URL {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("previews", isDirectory: true)
     }

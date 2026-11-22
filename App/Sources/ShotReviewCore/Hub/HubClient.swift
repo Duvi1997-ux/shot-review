@@ -193,6 +193,50 @@ public struct HubClient: Sendable {
         )
     }
 
+    // MARK: - Blender Bridge Proxy
+
+    public func bridgeScene(film: String? = nil, detail: String = "summary") async throws -> JSONValue {
+        var queryItems: [String] = []
+        let encodedDetail = detail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? detail
+        queryItems.append("detail=\(encodedDetail)")
+        if let film, !film.isEmpty {
+            let encodedFilm = film.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? film
+            queryItems.append("film=\(encodedFilm)")
+        }
+        return try await send(
+            method: "GET",
+            path: "/api/bridge/scene?\(queryItems.joined(separator: "&"))",
+            timeoutInterval: 45
+        )
+    }
+
+    public func bridgeExec(_ request: BridgeExecRequest) async throws -> BridgeExecResult {
+        try await send(
+            method: "POST",
+            path: "/api/bridge/exec",
+            body: request,
+            timeoutInterval: 150
+        )
+    }
+
+    public func bridgeLook(_ request: BridgeLookRequest) async throws -> BridgeLookResult {
+        try await send(
+            method: "POST",
+            path: "/api/bridge/look",
+            body: request,
+            timeoutInterval: 135
+        )
+    }
+
+    public func bridgeSave(film: String? = nil) async throws -> BridgeSaveResult {
+        try await send(
+            method: "POST",
+            path: "/api/bridge/save",
+            body: BridgeSaveRequest(film: film),
+            timeoutInterval: 45
+        )
+    }
+
     // MARK: - Generic Request Helpers
 
     public func send<Response: Decodable>(

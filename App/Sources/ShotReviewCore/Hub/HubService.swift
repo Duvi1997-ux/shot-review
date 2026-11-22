@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Hub Events & DTOs
 
@@ -179,19 +180,26 @@ public struct FilmDetailResponse: Codable, Equatable, Sendable {
 
 public enum HubServiceError: Error, LocalizedError, Sendable {
     case filmNotFound(UUID)
+    case filmIdentifierNotFound(String)
     case shotNotFound(UUID)
+    case shotIdentifierNotFound(String)
     case noteNotFound(UUID)
     case questionNotFound(UUID)
     case invalidBlendPath(String)
     case invalidSplitFrame(Int, Int, Int)
     case validationError(String)
+    case bridgeUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
         case .filmNotFound(let id):
             "Film not found: \(id.uuidString)"
+        case .filmIdentifierNotFound(let identifier):
+            "Film not found: \(identifier)"
         case .shotNotFound(let id):
             "Shot not found: \(id.uuidString)"
+        case .shotIdentifierNotFound(let identifier):
+            "Shot not found: \(identifier)"
         case .noteNotFound(let id):
             "Note not found: \(id.uuidString)"
         case .questionNotFound(let id):
@@ -201,6 +209,8 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
         case .invalidSplitFrame(let frame, let start, let end):
             "Split frame \(frame) must be strictly greater than \(start) and less than or equal to \(end)."
         case .validationError(let message):
+            message
+        case .bridgeUnavailable(let message):
             message
         }
     }
@@ -220,6 +230,10 @@ public actor HubService {
     public let renderQueue: RenderQueue
     private let store: FilmStore
     private let detector: any ShotDetecting
+    private let bridgeClient: any BridgeCommunicating
+    private let renderExecutor: any RenderExecutor
+    private let renderScriptURLOverride: URL?
+    private let tokenBox: OSAllocatedUnfairLock<String>
     private let logger: RotatingLogger
     private let portRange: ClosedRange<UInt16>
 
@@ -244,16 +258,32 @@ public actor HubService {
         detector: any ShotDetecting = ShotDetector(),
         executor: any RenderExecutor = BlenderRenderExecutor(),
         snapshotProvider: (any SnapshotProviding)? = nil,
+        bridgeClient: (any BridgeCommunicating)? = nil,
         renderScriptURLOverride: URL? = nil,
         portRange: ClosedRange<UInt16> = 7790...7799
     ) {
         self.paths = paths
         self.store = FilmStore(paths: paths)
         self.detector = detector
+        self.renderExecutor = executor
+        self.renderScriptURLOverride = renderScriptURLOverride
+        let sharedTokenBox = OSAllocatedUnfairLock(initialState: "")
+        self.tokenBox = sharedTokenBox
+        let resolvedBridge: any BridgeCommunicating = bridgeClient ?? BridgeClient(
+            paths: paths,
+            tokenProvider: {
+                let value = sharedTokenBox.withLock { $0 }
+                return value.isEmpty ? nil : value
+            }
+        )
+        self.bridgeClient = resolvedBridge
+        let resolvedSnapshotProvider: any SnapshotProviding = snapshotProvider
+            ?? (resolvedBridge as? (any SnapshotProviding))
+            ?? BridgeSnapshotAdapter(bridgeClient: resolvedBridge)
         self.renderQueue = RenderQueue(
             paths: paths,
             executor: executor,
-            snapshotProvider: snapshotProvider,
+            snapshotProvider: resolvedSnapshotProvider,
             scriptURLOverride: renderScriptURLOverride
         )
         self.logger = RotatingLogger(logsDir: paths.logsDir)
@@ -262,41 +292,28 @@ public actor HubService {
 
     // MARK: - Lifecycle
 
+    /// Loads persisted films, notes, channels, settings, and jobs without binding an HTTP socket.
+    /// Useful for in-process MCP execution and headless testing inside strict sandboxes.
+    public func loadStateWithoutHTTP(startRenderProcessing: Bool = true) async {
+        loadPersistedState()
+        let callbacks = makeRenderQueueCallbacks()
+        await renderQueue.setCallbacks(callbacks)
+        let loadedJobs = await renderQueue.loadPersistedJobs(startProcessing: startRenderProcessing)
+        self.jobs = loadedJobs
+        self.waitingOnFinal = await renderQueue.waitingOnFinalDescription
+    }
+
     @discardableResult
     public func start() async throws -> HubDiscovery {
         if let existing = discovery {
             return existing
         }
 
-        loadPersistedState()
-
-        let callbacks = RenderQueueCallbacks(
-            resolveFilm: { [weak self] filmId in
-                await self?.getFilm(id: filmId)
-            },
-            resolveSettings: { [weak self] in
-                await self?.getSettings() ?? AppSettings()
-            },
-            onJobsUpdated: { [weak self] updatedJobs, waiting in
-                await self?.handleRenderQueueUpdated(jobs: updatedJobs, waitingOnFinal: waiting)
-            },
-            onShotRendered: { [weak self] filmId, shotId, kind, revision, outputMovPath in
-                await self?.handleShotRendered(
-                    filmId: filmId,
-                    shotId: shotId,
-                    kind: kind,
-                    revision: revision,
-                    outputMovPath: outputMovPath
-                )
-            }
-        )
-        await renderQueue.setCallbacks(callbacks)
-        let loadedJobs = await renderQueue.loadPersistedJobs(startProcessing: true)
-        self.jobs = loadedJobs
-        self.waitingOnFinal = await renderQueue.waitingOnFinalDescription
+        await loadStateWithoutHTTP(startRenderProcessing: true)
 
         let generatedToken = try HubAuth.generateToken()
         self.token = generatedToken
+        tokenBox.withLock { $0 = generatedToken }
 
         let httpServer = HTTPServer(portRange: portRange) { [weak self] request in
             guard let self else {
@@ -323,6 +340,29 @@ public actor HubService {
         broadcast(.settingsChanged(settings))
         broadcast(.jobsChanged(jobs, waitingOnFinal: waitingOnFinal))
         return disc
+    }
+
+    private func makeRenderQueueCallbacks() -> RenderQueueCallbacks {
+        RenderQueueCallbacks(
+            resolveFilm: { [weak self] filmId in
+                await self?.getFilm(id: filmId)
+            },
+            resolveSettings: { [weak self] in
+                await self?.getSettings() ?? AppSettings()
+            },
+            onJobsUpdated: { [weak self] updatedJobs, waiting in
+                await self?.handleRenderQueueUpdated(jobs: updatedJobs, waitingOnFinal: waiting)
+            },
+            onShotRendered: { [weak self] filmId, shotId, kind, revision, outputMovPath in
+                await self?.handleShotRendered(
+                    filmId: filmId,
+                    shotId: shotId,
+                    kind: kind,
+                    revision: revision,
+                    outputMovPath: outputMovPath
+                )
+            }
+        )
     }
 
     public func stop() async {
@@ -1047,18 +1087,431 @@ public actor HubService {
         return matched.isEmpty ? [defaultShotId] : matched
     }
 
-    private func resolveFilmId(from queryValue: String) -> UUID? {
-        if let uuid = UUID(uuidString: queryValue) {
-            return films.contains(where: { $0.id == uuid }) ? uuid : nil
+    public func status() async -> HubStatusResponse {
+        let summaries = films.map { film in
+            FilmSummary(
+                id: film.id,
+                name: film.name,
+                mainBlendPath: film.mainBlendPath,
+                shotCount: film.shots.count,
+                openNoteCount: openNoteCount(for: film.id)
+            )
         }
-        let standardized = URL(fileURLWithPath: queryValue).standardizedFileURL.path
-        if let byPath = films.first(where: { $0.mainBlendPath == standardized }) {
-            return byPath.id
+        let queueSummary = await renderQueue.queueSummary()
+        let bridges = await bridgeClient.listBridges()
+        return HubStatusResponse(
+            port: discovery?.port ?? 0,
+            bridges: bridges,
+            films: summaries,
+            queue: queueSummary
+        )
+    }
+
+    public func getFilmDetail(id: UUID) throws -> FilmDetailResponse {
+        guard let film = getFilm(id: id) else {
+            throw HubServiceError.filmNotFound(id)
         }
-        if let byName = films.first(where: { $0.name.lowercased() == queryValue.lowercased() }) {
-            return byName.id
+        return FilmDetailResponse(
+            film: film,
+            noteCounts: noteCounts(for: film.id),
+            claudeState: claudeState(for: film.id)
+        )
+    }
+
+    /// Resolves a film by UUID string, exact normalized `.blend` path (including symlink-resolved),
+    /// film name, or filename/stem match.
+    public func resolveFilm(_ identifier: String) -> Film? {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let uuid = UUID(uuidString: trimmed),
+           let byId = films.first(where: { $0.id == uuid }) {
+            return byId
         }
+
+        let standardized = BridgeClient.normalizedPath(trimmed)
+        if let byPath = films.first(where: { BridgeClient.normalizedPath($0.mainBlendPath) == standardized }) {
+            return byPath
+        }
+
+        let resolved = BridgeClient.resolvedPath(trimmed)
+        if let byResolved = films.first(where: { BridgeClient.resolvedPath($0.mainBlendPath) == resolved }) {
+            return byResolved
+        }
+
+        let lower = trimmed.lowercased()
+        if let byName = films.first(where: { $0.name.lowercased() == lower }) {
+            return byName
+        }
+
+        let queryFilename = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        let queryStem = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent.lowercased()
+
+        if let byFilename = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).lastPathComponent.lowercased() == queryFilename
+        }) {
+            return byFilename
+        }
+
+        if let byStem = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).deletingPathExtension().lastPathComponent.lowercased() == queryStem
+        }) {
+            return byStem
+        }
+
         return nil
+    }
+
+    private func resolveFilmId(from queryValue: String) -> UUID? {
+        resolveFilm(queryValue)?.id
+    }
+
+    // MARK: - Blender Bridge Proxy
+
+    public func bridgeScene(
+        filmIdentifier: String? = nil,
+        detail: String = "summary"
+    ) async throws -> JSONValue {
+        let bridge = try await resolveBridge(forFilmIdentifier: filmIdentifier)
+        return try await bridgeClient.scene(bridge: bridge, detail: detail)
+    }
+
+    public func bridgeExec(
+        code: String,
+        label: String,
+        noteId: UUID? = nil,
+        filmIdentifier: String? = nil
+    ) async throws -> BridgeExecResult {
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCode.isEmpty else {
+            throw HubServiceError.validationError("Code cannot be empty.")
+        }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = trimmedLabel.isEmpty ? "Edit" : trimmedLabel
+
+        if let forbidden = BridgeDatablockAnalyzer.forbiddenCall(in: code) {
+            return BridgeExecResult(
+                ok: false,
+                error: "Refused unsafe Blender call '\(forbidden)' to protect Duvan's open session."
+            )
+        }
+
+        // Determine target film from explicit identifier or noteId.
+        var targetFilm: Film?
+        if let filmIdentifier, !filmIdentifier.isEmpty {
+            targetFilm = resolveFilm(filmIdentifier)
+        }
+        if targetFilm == nil, let noteId {
+            if let located = try? locateNote(filmId: nil, noteId: noteId) {
+                targetFilm = films[located.filmIndex]
+            }
+        }
+
+        let bridge = try await resolveBridge(
+            forFilmIdentifier: targetFilm?.mainBlendPath ?? filmIdentifier
+        )
+
+        if targetFilm == nil, !bridge.filepath.isEmpty {
+            targetFilm = resolveFilm(bridge.filepath)
+        }
+
+        var result = try await bridgeClient.exec(bridge: bridge, code: code, label: effectiveLabel)
+        let shared = BridgeDatablockAnalyzer.sharedDatablocks(from: result.changedDatablocks)
+        result.sharedDatablocksChanged = shared
+
+        // Mark shots dirty when their camera datablock changed.
+        if let film = targetFilm,
+           let filmIndex = films.firstIndex(where: { $0.id == film.id }),
+           !result.changedDatablocks.isEmpty {
+            var updatedFilm = films[filmIndex]
+            var markedDirtyNames: [String] = []
+            for idx in updatedFilm.shots.indices {
+                guard let cam = updatedFilm.shots[idx].camera, !cam.isEmpty else { continue }
+                let camChanged = result.changedDatablocks.contains {
+                    BridgeDatablockAnalyzer.matchesCamera($0, cameraName: cam)
+                }
+                if camChanged {
+                    updatedFilm.shots[idx].dirtyPreview = true
+                    updatedFilm.shots[idx].dirtyFinal = true
+                    updatedFilm.shots[idx].dirtyReason = "Camera edited: \(effectiveLabel)"
+                    markedDirtyNames.append(updatedFilm.shots[idx].name)
+                }
+            }
+            if !markedDirtyNames.isEmpty {
+                updatedFilm.updatedAt = Date()
+                try store.saveFilm(updatedFilm)
+                films[filmIndex] = updatedFilm
+                result.shotsMarkedDirty = markedDirtyNames
+                broadcast(.filmUpdated(updatedFilm))
+                broadcast(.filmsChanged(films))
+            }
+        }
+
+        // Append changed datablocks to the note when `noteId` is supplied.
+        if let noteId, !result.changedDatablocks.isEmpty {
+            if let located = try? locateNote(filmId: targetFilm?.id, noteId: noteId) {
+                let noteFilm = films[located.filmIndex]
+                var notes = notesByFilm[noteFilm.id] ?? []
+                if notes.indices.contains(located.noteIndex) {
+                    var note = notes[located.noteIndex]
+                    var merged = note.changedDatablocks ?? []
+                    for block in result.changedDatablocks where !merged.contains(block) {
+                        merged.append(block)
+                    }
+                    note.changedDatablocks = merged
+                    notes[located.noteIndex] = note
+                    notesByFilm[noteFilm.id] = notes
+                    try store.saveNotes(notes, mainBlendPath: noteFilm.mainBlendPath)
+                    broadcast(.notesChanged(filmId: noteFilm.id))
+                }
+            }
+        }
+
+        logger.log("Executed bridge edit '\(effectiveLabel)' (ok=\(result.ok), datablocks=\(result.changedDatablocks.count))", category: "bridge")
+        return result
+    }
+
+    public func bridgeLook(
+        shotIdentifier: String,
+        frame: Int? = nil,
+        width: Int? = nil,
+        filmIdentifier: String? = nil
+    ) async throws -> BridgeLookResult {
+        let (film, shot) = try resolveShot(identifier: shotIdentifier, filmIdentifier: filmIdentifier)
+        let resolvedFrame = frame ?? (shot.frameStart + max(0, (shot.frameCount - 1) / 2))
+        let resolvedWidth = max(160, min(3840, width ?? 1280))
+
+        let looksDir = AppPaths.looksDir(forMainBlendPath: film.mainBlendPath)
+        try FileManager.default.createDirectory(at: looksDir, withIntermediateDirectories: true)
+        let outURL = AppPaths.lookPNGURL(
+            forMainBlendPath: film.mainBlendPath,
+            shotName: shot.name,
+            frame: resolvedFrame
+        )
+
+        let shotBlendPath = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
+
+        // 1. Try connected live Blender Bridge first.
+        var bridgeFailureReason: String?
+        let matchedBridge: BridgeRegistration?
+        if let exact = await bridgeClient.findBridge(forFilmPath: shotBlendPath) {
+            matchedBridge = exact
+        } else if let mainMatch = await bridgeClient.findBridge(forFilmPath: film.mainBlendPath) {
+            matchedBridge = mainMatch
+        } else {
+            matchedBridge = await bridgeClient.findBridge(forFilmPath: nil)
+        }
+
+        if let bridge = matchedBridge {
+            do {
+                let lookRes = try await bridgeClient.look(
+                    bridge: bridge,
+                    camera: shot.camera,
+                    frame: resolvedFrame,
+                    width: resolvedWidth,
+                    path: outURL.path
+                )
+                if lookRes.ok && FileManager.default.fileExists(atPath: lookRes.path) {
+                    return BridgeLookResult(
+                        ok: true,
+                        path: lookRes.path,
+                        shotId: shot.id,
+                        shotName: shot.name,
+                        camera: shot.camera,
+                        frame: resolvedFrame,
+                        width: resolvedWidth,
+                        source: "bridge"
+                    )
+                }
+                bridgeFailureReason = lookRes.error ?? "Bridge look did not produce an image."
+            } catch {
+                bridgeFailureReason = error.localizedDescription
+            }
+        }
+
+        // 2. Fallback: single-frame EEVEE preview render via background Blender.
+        do {
+            let renderedPath = try await renderSingleLookFrame(
+                film: film,
+                shot: shot,
+                blendPath: shotBlendPath,
+                frame: resolvedFrame,
+                width: resolvedWidth,
+                destinationURL: outURL
+            )
+            return BridgeLookResult(
+                ok: true,
+                path: renderedPath,
+                shotId: shot.id,
+                shotName: shot.name,
+                camera: shot.camera,
+                frame: resolvedFrame,
+                width: resolvedWidth,
+                source: "fallback_render"
+            )
+        } catch {
+            let reason: String
+            if let bridgeFailureReason {
+                reason = "Blender Bridge look failed (\(bridgeFailureReason)) and fallback render failed (\(error.localizedDescription))."
+            } else {
+                reason = "No Blender bridge connected and fallback look render failed (\(error.localizedDescription))."
+            }
+            throw HubServiceError.bridgeUnavailable(reason)
+        }
+    }
+
+    public func bridgeSave(filmIdentifier: String? = nil) async throws -> BridgeSaveResult {
+        let bridge = try await resolveBridge(forFilmIdentifier: filmIdentifier)
+        return try await bridgeClient.save(bridge: bridge)
+    }
+
+    private func resolveBridge(forFilmIdentifier filmIdentifier: String?) async throws -> BridgeRegistration {
+        if let filmIdentifier, !filmIdentifier.isEmpty {
+            let targetPath: String
+            if let film = resolveFilm(filmIdentifier) {
+                targetPath = film.mainBlendPath
+            } else {
+                targetPath = filmIdentifier
+            }
+            if let bridge = await bridgeClient.findBridge(forFilmPath: targetPath) {
+                return bridge
+            }
+            throw HubServiceError.bridgeUnavailable(
+                "No Blender bridge connected for '\(filmIdentifier)'. Open the film in Blender with Shot Review Bridge enabled."
+            )
+        }
+
+        if let sole = await bridgeClient.findBridge(forFilmPath: nil) {
+            return sole
+        }
+
+        let allBridges = await bridgeClient.listBridges()
+        if allBridges.isEmpty {
+            throw HubServiceError.bridgeUnavailable(
+                "No Blender bridge connected. Open the film in Blender with Shot Review Bridge enabled."
+            )
+        }
+        throw HubServiceError.validationError(
+            "Multiple Blender windows are connected (\(allBridges.count)). Specify 'film' to pick which one."
+        )
+    }
+
+    private func resolveShot(
+        identifier: String,
+        filmIdentifier: String?
+    ) throws -> (Film, Shot) {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw HubServiceError.shotIdentifierNotFound(identifier)
+        }
+
+        let candidateFilms: [Film]
+        if let filmIdentifier, !filmIdentifier.isEmpty {
+            guard let film = resolveFilm(filmIdentifier) else {
+                throw HubServiceError.filmIdentifierNotFound(filmIdentifier)
+            }
+            candidateFilms = [film]
+        } else {
+            candidateFilms = films
+        }
+
+        if let uuid = UUID(uuidString: trimmed) {
+            for film in candidateFilms {
+                if let shot = film.shots.first(where: { $0.id == uuid }) {
+                    return (film, shot)
+                }
+            }
+        }
+
+        let lower = trimmed.lowercased()
+        for film in candidateFilms {
+            if let shot = film.shots.first(where: { $0.name.lowercased() == lower }) {
+                return (film, shot)
+            }
+        }
+
+        throw HubServiceError.shotIdentifierNotFound(identifier)
+    }
+
+    private func renderSingleLookFrame(
+        film: Film,
+        shot: Shot,
+        blendPath: String,
+        frame: Int,
+        width: Int,
+        destinationURL: URL
+    ) async throws -> String {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: blendPath) else {
+            throw RenderQueueError.blendFileNotFound(blendPath)
+        }
+        guard let scriptURL = renderScriptURLOverride ?? AppPaths.scriptURL(named: "render_shot.py") else {
+            throw RenderQueueError.renderScriptNotFound
+        }
+
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("shotreview-look-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let baseWidth = max(1, film.resolution.width)
+        let percent = max(10, min(100, Int((Double(width) / Double(baseWidth) * 100.0).rounded())))
+
+        let job = RenderJob(
+            filmId: film.id,
+            shotId: shot.id,
+            shotName: shot.name,
+            kind: .preview,
+            revision: film.revision,
+            status: .running,
+            priority: .normal,
+            totalFrames: 1
+        )
+        let config = RenderExecutionConfig(
+            mode: .preview,
+            scene: shot.scene,
+            camera: shot.camera,
+            frameStart: frame,
+            frameEnd: frame,
+            outputDir: tmpDir.path,
+            engine: .eevee,
+            percent: percent,
+            samples: min(16, film.previewSettings.samples),
+            overrideSamples: nil
+        )
+        let logURL = tmpDir.appendingPathComponent("look.log")
+        let req = RenderExecutionRequest(
+            job: job,
+            film: film,
+            shot: shot,
+            blendPath: blendPath,
+            blenderPath: settings.blenderPath,
+            scriptURL: scriptURL,
+            useFactoryStartup: !film.renderWithUserAddons,
+            priority: .normal,
+            config: config,
+            logURL: logURL
+        )
+
+        try await renderExecutor.execute(
+            request: req,
+            onStarted: { _ in },
+            onOutputLine: { _ in }
+        )
+
+        let expectedPNG = tmpDir.appendingPathComponent(String(format: "%04d.png", max(0, frame)))
+        let producedPNG: URL
+        if fm.fileExists(atPath: expectedPNG.path) {
+            producedPNG = expectedPNG
+        } else if let first = (try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil))?
+            .first(where: { $0.pathExtension.lowercased() == "png" }) {
+            producedPNG = first
+        } else {
+            throw RenderQueueError.noFramesProduced(tmpDir.path)
+        }
+
+        let data = try Data(contentsOf: producedPNG)
+        try AtomicStore.writeAtomic(data: data, to: destinationURL)
+        return destinationURL.path
     }
 
     // MARK: - Film Operations
@@ -1612,24 +2065,8 @@ public actor HubService {
             }
 
             if request.method == "GET", segments == ["api", "status"] {
-                let summaries = films.map { film in
-                    FilmSummary(
-                        id: film.id,
-                        name: film.name,
-                        mainBlendPath: film.mainBlendPath,
-                        shotCount: film.shots.count,
-                        openNoteCount: openNoteCount(for: film.id)
-                    )
-                }
-                let queueSummary = await renderQueue.queueSummary()
-                return .json(
-                    value: HubStatusResponse(
-                        port: discovery?.port ?? 0,
-                        bridges: store.loadBridges(),
-                        films: summaries,
-                        queue: queueSummary
-                    )
-                )
+                let currentStatus = await status()
+                return .json(value: currentStatus)
             }
 
             if request.method == "GET", segments == ["api", "films"] {
@@ -1884,6 +2321,45 @@ public actor HubService {
                 return .json(value: response)
             }
 
+            if request.method == "GET", segments == ["api", "bridge", "scene"] {
+                let filmParam = request.queryItems["film"]
+                let detail = request.queryItems["detail"]?.isEmpty == false
+                    ? request.queryItems["detail"]!
+                    : "summary"
+                let sceneInfo = try await bridgeScene(filmIdentifier: filmParam, detail: detail)
+                return .json(value: sceneInfo)
+            }
+
+            if request.method == "POST", segments == ["api", "bridge", "exec"] {
+                let body = try decodeBody(BridgeExecRequest.self, from: request.body)
+                let execResult = try await bridgeExec(
+                    code: body.code,
+                    label: body.label,
+                    noteId: body.note,
+                    filmIdentifier: body.film
+                )
+                return .json(value: execResult)
+            }
+
+            if request.method == "POST", segments == ["api", "bridge", "look"] {
+                let body = try decodeBody(BridgeLookRequest.self, from: request.body)
+                let lookResult = try await bridgeLook(
+                    shotIdentifier: body.shot,
+                    frame: body.frame,
+                    width: body.width,
+                    filmIdentifier: body.film
+                )
+                return .json(value: lookResult)
+            }
+
+            if request.method == "POST", segments == ["api", "bridge", "save"] {
+                let body: BridgeSaveRequest = request.body.isEmpty
+                    ? BridgeSaveRequest()
+                    : try decodeBody(BridgeSaveRequest.self, from: request.body)
+                let saveResult = try await bridgeSave(filmIdentifier: body.film)
+                return .json(value: saveResult)
+            }
+
             if request.method == "POST", segments == ["api", "open"] {
                 let body = try decodeBody(OpenFilmRequest.self, from: request.body)
                 let film = try await openFilm(at: body.path, focusUI: true)
@@ -1903,11 +2379,15 @@ public actor HubService {
             return .error(status: 404, message: "Not found: \(request.method) \(request.path)")
         } catch let error as HubServiceError {
             switch error {
-            case .filmNotFound, .shotNotFound, .noteNotFound, .questionNotFound:
+            case .filmNotFound, .filmIdentifierNotFound, .shotNotFound, .shotIdentifierNotFound, .noteNotFound, .questionNotFound:
                 return .error(status: 404, message: error.localizedDescription)
             case .invalidBlendPath, .invalidSplitFrame, .validationError:
                 return .error(status: 400, message: error.localizedDescription)
+            case .bridgeUnavailable:
+                return .error(status: 503, message: error.localizedDescription)
             }
+        } catch let error as BridgeClientError {
+            return .error(status: 502, message: error.localizedDescription)
         } catch let error as RenderQueueError {
             switch error {
             case .jobNotFound:
