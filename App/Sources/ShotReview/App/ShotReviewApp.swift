@@ -61,6 +61,13 @@ struct ShotReviewApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    viewModel.selection = .settings
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Open Film…") {
                     viewModel.openFilmPanel()
@@ -379,7 +386,7 @@ private struct DetailRouterView: View {
                 onAssembleFilm: { viewModel.assembleFinalFilm(for: $0) }
             )
         case .settings:
-            SettingsOverviewView(viewModel: viewModel)
+            SettingsView(viewModel: viewModel)
         }
     }
 }
@@ -520,6 +527,15 @@ private struct FilmDetailView: View {
                 }
                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
+            }
+
+            if !FileManager.default.fileExists(atPath: film.mainBlendPath) {
+                MissingBlendBannerView(
+                    path: film.mainBlendPath,
+                    onRelink: {
+                        viewModel.relinkFilmPanel(for: film)
+                    }
+                )
             }
 
             if !film.pendingSharedDatablocks.isEmpty {
@@ -687,58 +703,37 @@ private struct FilmDetailView: View {
     }
 }
 
-// MARK: - Settings Overview
+// MARK: - Missing Film Relink Banner
 
-private struct SettingsOverviewView: View {
-    let viewModel: AppViewModel
+private struct MissingBlendBannerView: View {
+    let path: String
+    let onRelink: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s16) {
-            Text("Settings")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(Brand.Colors.text)
+        HStack(spacing: Brand.Space.s12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.red)
 
-            VStack(alignment: .leading, spacing: Brand.Space.s12) {
-                HStack {
-                    Text("Local Hub")
-                        .font(.headline)
-                        .foregroundStyle(Brand.Colors.text)
-                    Spacer()
-                    if let discovery = viewModel.hubDiscovery {
-                        Text("127.0.0.1:\(discovery.port)")
-                            .font(Brand.Font.mono(12))
-                            .foregroundStyle(Brand.Colors.accent)
-                            .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, Brand.Space.s4)
-                            .brandBadge(fill: Brand.Colors.accentSoft)
-                    } else {
-                        Text("Starting…")
-                            .font(.caption)
-                            .foregroundStyle(Brand.Colors.text3)
-                    }
-                }
-
-                Divider()
-                    .overlay(Brand.Colors.line)
-
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text("Blender Executable")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Text(viewModel.settings.blenderPath)
-                        .font(Brand.Font.mono(12))
-                        .foregroundStyle(Brand.Colors.text)
-                        .padding(Brand.Space.s8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .brandField()
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Main .blend file not found")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Brand.Colors.text)
+                Text(path)
+                    .font(Brand.Font.mono(11))
+                    .foregroundStyle(Brand.Colors.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(Brand.Space.s16)
-            .brandPanel()
 
             Spacer()
+
+            Button("Relink…", action: onRelink)
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
         }
-        .padding(Brand.Space.s24)
+        .padding(.horizontal, Brand.Space.s12)
+        .padding(.vertical, Brand.Space.s8)
+        .brandPanel(fill: Brand.Colors.raised)
     }
 }
 

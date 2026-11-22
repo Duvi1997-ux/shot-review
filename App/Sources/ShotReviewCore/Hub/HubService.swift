@@ -101,6 +101,14 @@ public struct AddBlendRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct RelinkFilmRequest: Codable, Equatable, Sendable {
+    public let path: String
+
+    public init(path: String) {
+        self.path = path
+    }
+}
+
 public struct QueuePreviewRequest: Codable, Equatable, Sendable {
     public var shots: [String]?
 
@@ -259,7 +267,7 @@ public actor HubService {
         let timeoutTask: Task<Void, Never>
     }
 
-    public let paths: AppPaths
+    nonisolated public let paths: AppPaths
     public let renderQueue: RenderQueue
     private let store: FilmStore
     private let detector: any ShotDetecting
@@ -1658,6 +1666,90 @@ public actor HubService {
         return film
     }
 
+    /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7).
+    /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, migrates `.shotreview/<stem>/`
+    /// when possible, and re-saves `film.json`, `notes.json`, and `channel.json` preserving all shots and notes.
+    @discardableResult
+    public func relinkFilm(filmId: UUID, newBlendPath: String) throws -> Film {
+        guard let index = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+
+        let newURL = URL(fileURLWithPath: newBlendPath).standardizedFileURL
+        let newPath = newURL.path
+        guard newURL.pathExtension.lowercased() == "blend",
+              FileManager.default.fileExists(atPath: newPath)
+        else {
+            throw HubServiceError.invalidBlendPath(newPath)
+        }
+
+        var film = films[index]
+        let oldMainBlendPath = film.mainBlendPath
+        let oldFolder = film.folder
+        let oldMainRel = FilmStore.relativeBlendPath(oldMainBlendPath, relativeToFolder: oldFolder)
+        let oldDataDir = AppPaths.filmDataDir(forMainBlendPath: oldMainBlendPath).standardizedFileURL
+
+        let newFolder = newURL.deletingLastPathComponent().path
+        let newName = newURL.deletingPathExtension().lastPathComponent
+        let newMainRel = FilmStore.relativeBlendPath(newPath, relativeToFolder: newFolder)
+        let newDataDir = AppPaths.filmDataDir(forMainBlendPath: newPath).standardizedFileURL
+
+        // Migrate existing `.shotreview/<oldStem>/` data folder (previews, finals, notes images, snapshots) if distinct.
+        let fm = FileManager.default
+        if oldDataDir != newDataDir,
+           fm.fileExists(atPath: oldDataDir.path),
+           !fm.fileExists(atPath: newDataDir.path) {
+            try fm.createDirectory(at: newDataDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do {
+                try fm.moveItem(at: oldDataDir, to: newDataDir)
+            } catch {
+                logger.log(
+                    "Could not move film data directory during relink (\(oldDataDir.path) -> \(newDataDir.path)): \(error.localizedDescription)",
+                    category: "hub"
+                )
+            }
+        }
+
+        // Update shots referencing the old main `.blend` file while keeping all UUIDs, names, and revisions intact.
+        for shotIdx in film.shots.indices {
+            if film.shots[shotIdx].blendFile == oldMainRel || film.shots[shotIdx].blendFile == oldMainBlendPath {
+                film.shots[shotIdx].blendFile = newMainRel
+            }
+        }
+
+        film.mainBlendPath = newPath
+        film.folder = newFolder
+        film.name = newName
+        film.updatedAt = Date()
+
+        let currentNotes = notesByFilm[film.id] ?? []
+        let currentChannel = channelsByFilm[film.id] ?? ChannelState()
+
+        try store.saveFilm(film)
+        try store.saveNotes(currentNotes, mainBlendPath: film.mainBlendPath)
+        try store.saveChannel(currentChannel, mainBlendPath: film.mainBlendPath)
+
+        films[index] = film
+        var entries = store.loadFilmLibrary().filter {
+            $0.id != film.id && $0.mainBlendPath != oldMainBlendPath && $0.mainBlendPath != film.mainBlendPath
+        }
+        entries.insert(
+            FilmLibraryEntry(
+                id: film.id,
+                name: film.name,
+                mainBlendPath: film.mainBlendPath,
+                lastOpenedAt: film.updatedAt
+            ),
+            at: 0
+        )
+        try store.saveFilmLibrary(entries)
+
+        logger.log("Relinked film '\(film.name)' -> \(film.mainBlendPath)")
+        broadcast(.filmUpdated(film))
+        broadcast(.filmsChanged(films))
+        return film
+    }
+
     public func addExtraBlend(filmId: UUID, rawPath: String) async throws -> Film {
         guard let index = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
@@ -2410,6 +2502,16 @@ public actor HubService {
                         claudeState: claudeState(for: film.id)
                     )
                 )
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "relink" {
+                let rawFilmId = segments[2]
+                guard let filmId = UUID(uuidString: rawFilmId) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = try decodeBody(RelinkFilmRequest.self, from: request.body)
+                let updated = try relinkFilm(filmId: filmId, newBlendPath: body.path)
+                return .json(value: updated)
             }
 
             if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "add-blend" {

@@ -1,0 +1,91 @@
+# Shot Review
+
+Native macOS app for reviewing Blender 3D product films together with Claude Code — watch stitched previews frame-accurately, draw notes directly on frames, send batches to Claude to fix live in your open Blender with one-step undo, compare before/after fixes, and deliver ProRes 422 HQ finals for Final Cut Pro.
+
+## How the Loop Works
+
+1. **Open a film** (`.blend` file; drop onto the window or press `⌘O`). Shot Review automatically detects shots (sequencer edit scenes, camera-bound markers, multi-scene shots, or plain-marker oners) and queues fast background EEVEE previews.
+2. **Watch & draw notes** — scrub frame-accurately at exact rational frame rates (`24 / 1.001` = 23.976 fps), pause on any frame, annotate with Pin, Arrow, Box, Ellipse, or Pen, and type your feedback.
+3. **Send to Claude (`⌘↩`)** — composites your drawing onto the exact PNG frame and delivers the batch to a waiting Claude Code chat via the bundled `shotreview-mcp` MCP server.
+4. **Live edits in your open Blender** — Claude inspects the scene and edits it live via the **Shot Review Bridge** extension (every step is one labeled `⌘Z` undo step; renders never block your open Blender).
+5. **Re-render only what changed & Check Fixes (`⌘⌥F`)** — Shot Review snapshots your live scene, re-renders only touched shots, and lets you inspect Before/After side-by-side or with a wipe slider before approving or reopening.
+6. **Render Final (`⌘⇧R`)** — renders only changed shots one at a time in background Cycles (16-bit AgX-baked PNGs, pause/resume safe), encodes ProRes 422 HQ per shot and stitched full film, and delivers non-overwriting `_vNNN.mov` files into `renders/`.
+
+## Architecture
+
+- **`Shot Review.app`** (`App/Sources/ShotReview` + `ShotReviewCore`): Native Swift 6 / SwiftUI macOS app containing the local Hub (`127.0.0.1:7790–7799`, bearer-token authenticated), background Render Queue, AVFoundation rational-fps Video Encoder, and native review UI.
+- **`shotreview-mcp`** (`App/Sources/shotreview-mcp`): Embedded stdio MCP server (`Shot Review.app/Contents/MacOS/shotreview-mcp`) exposing 14 tools (`shot_status`, `shot_open`, `shot_film`, `shot_wait`, `shot_notes`, `shot_note_update`, `shot_ask`, `blender_scene`, `blender_exec`, `blender_look`, `blender_save`, `shot_preview`, `shot_render`, `shot_job`) plus a shell fallback (`shotreview-mcp call <tool> '<json>'`).
+- **Shot Review Bridge** (`BlenderAddon/shot_review_bridge/`): Stdlib-only Blender 4.2+/5.2 extension running a local main-thread-dispatched HTTP server (`127.0.0.1:9520–9529`), strictly disabled in `bpy.app.background` mode, with one-step undo and safety guards against file-replacing calls.
+- **Claude Skill** (`Skill/shot-review/SKILL.md`): Bundled review workflow instructions installed into `~/.claude/skills/shot-review/`.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `⌘O` | Open Film (`.blend`) |
+| `⌘,` | Settings |
+| `Space` | Play / Pause |
+| `←` / `→` | Step back / forward 1 frame |
+| `⇧←` / `⇧→` | Step back / forward 10 frames |
+| `↑` / `↓` | Previous / Next shot |
+| `N` | New note at current frame |
+| `1` – `5` | Drawing tools (Pin, Arrow, Box, Ellipse, Pen) |
+| `Esc` | Cancel current draft drawing |
+| `Return` | Add draft note |
+| `⌘Return` | Send notes to Claude |
+| `⌘R` | Re-render preview of current shot |
+| `⌘⇧R` | Render Final… |
+| `⌘⌥F` | Check Fixes (Before / After) |
+
+## Building & Installing
+
+### Build Release `.app` bundle
+
+```bash
+./Tools/build_app.sh --release
+codesign --verify --deep --strict "build/Shot Review.app"
+```
+
+### One-Time Morning Setup
+
+Run once outside any sandbox to update the `app-brand` registry, install `/Applications/Shot Review.app`, generate `TestFilm/TestFilm.blend`, and run read-only checks on mounted real films:
+
+```bash
+./Tools/morning_setup.sh
+```
+
+Then open **`/Applications/Shot Review.app`**, press **`⌘,`** to open **Settings → Claude & Blender Setup**, and click the three buttons:
+1. **Connect** — registers `shot-review` in `~/.claude.json` (creates a timestamped backup and verifies after 5 seconds).
+2. **Install** — copies `SKILL.md` into `~/.claude/skills/shot-review/`.
+3. **Install** — installs the **Shot Review Bridge** extension into Blender.
+
+Start a new Claude Code chat so Claude picks up the newly registered MCP server.
+
+## Testing
+
+### Full verification suite (sandbox-safe)
+
+```bash
+python3 Tools/test_e2e.py
+```
+
+This runs:
+- SwiftPM unit & integration tests (`App/Tests/ShotReviewCoreTests`)
+- `Tools/test_mcp.py` (real `shotreview-mcp` stdio JSON-RPC + inline image + shell mode)
+- `Tools/test_bridge.py` (manifest/zip strict validation + background guard + all 7 bridge endpoints)
+- Bundle integrity & `codesign --verify --deep --strict` on `build/Shot Review.app`
+
+### Live Blender end-to-end verification
+
+```bash
+python3 Tools/test_e2e.py --live
+```
+
+Also runs real isolated Blender (`BLENDER_USER_RESOURCES="$PWD/.blender-test"`) to build `TestFilm/TestFilm.blend`, run shot detection, render preview & final frames, and verify live GUI bridge editing and one-step undo.
+
+## Data Layout & Safety
+
+- **App data**: `~/Library/Application Support/Shot Review/` (`hub.json` mode `0600`, `bridges/`, `films.json`, `jobs.json`, `settings.json`, 7-day rotating `logs/`).
+- **Per-film data**: `<film folder>/.shotreview/<mainStem>/` (`film.json`, `notes.json`, `channel.json`, `snapshots/`, `previews/`, `finals/`, `notes/`).
+- **Deliveries**: `<film folder>/renders/` (never overwritten; auto-incremented `_vNNN.mov`).
+- **Safety**: Localhost (`127.0.0.1`) only, constant-time bearer token auth, zero telemetry, never mutates `.blend` files on disk behind your back, and Storage Clean-Up only moves safely superseded items to the macOS Trash after confirmation.

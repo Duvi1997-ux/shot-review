@@ -16,12 +16,15 @@ enum SidebarDestination: Hashable {
 final class AppViewModel {
     let hub: HubService
     let playerController = PlayerController()
+    let notificationManager = NotificationManager()
 
     var films: [Film] = []
     var notesByFilm: [UUID: [Note]] = [:]
     var channelsByFilm: [UUID: ChannelState] = [:]
     var claudeStateByFilm: [UUID: ClaudeConnectionState] = [:]
     var jobs: [RenderJob] = []
+    var connectedBridges: [BridgeRegistration] = []
+    var storageReports: [FilmStorageReport] = []
     var waitingOnFinalDescription: String?
     var selection: SidebarDestination? = .library
     var settings: AppSettings = AppSettings()
@@ -45,6 +48,10 @@ final class AppViewModel {
 
     private var eventTask: Task<Void, Never>?
     private var hasStarted = false
+    private var didSeedNotificationBaselines = false
+    private var knownCompletedJobIds: Set<UUID> = []
+    private var knownFixedNoteIdsByFilm: [UUID: Set<UUID>] = [:]
+    private var knownQuestionIdsByFilm: [UUID: Set<UUID>] = [:]
 
     init(hub: HubService = HubService()) {
         self.hub = hub
@@ -92,6 +99,7 @@ final class AppViewModel {
     func startIfNeeded() {
         guard !hasStarted else { return }
         hasStarted = true
+        notificationManager.requestAuthorizationIfNeeded()
 
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -108,10 +116,14 @@ final class AppViewModel {
                 self.hubDiscovery = discovery
                 let loadedFilms = await hub.getFilms()
                 self.films = loadedFilms
-                await self.refreshNotesAndChannels(for: loadedFilms)
+                await self.refreshNotesAndChannels(for: loadedFilms, seedBaselinesOnly: true)
                 self.settings = await hub.getSettings()
-                self.jobs = await hub.getJobs()
+                let loadedJobs = await hub.getJobs()
+                self.jobs = loadedJobs
+                self.knownCompletedJobIds = Set(loadedJobs.filter { $0.status == .completed }.map(\.id))
+                self.didSeedNotificationBaselines = true
                 self.waitingOnFinalDescription = await hub.waitingOnFinalDescription()
+                self.connectedBridges = await hub.status().bridges
                 if case .library = self.selection, let first = loadedFilms.first {
                     self.selection = .film(first.id)
                     self.playerController.sync(film: first)
@@ -122,11 +134,19 @@ final class AppViewModel {
         }
     }
 
-    private func refreshNotesAndChannels(for films: [Film]) async {
+    private func refreshNotesAndChannels(for films: [Film], seedBaselinesOnly: Bool = false) async {
         for film in films {
-            notesByFilm[film.id] = await hub.getNotes(filmId: film.id)
-            channelsByFilm[film.id] = await hub.getChannel(filmId: film.id)
+            let loadedNotes = await hub.getNotes(filmId: film.id)
+            let loadedChannel = await hub.getChannel(filmId: film.id)
+            notesByFilm[film.id] = loadedNotes
+            channelsByFilm[film.id] = loadedChannel
             claudeStateByFilm[film.id] = await hub.claudeConnectionState(for: film.id)
+            if seedBaselinesOnly || knownFixedNoteIdsByFilm[film.id] == nil {
+                knownFixedNoteIdsByFilm[film.id] = Set(loadedNotes.filter { $0.status == .fixed }.map(\.id))
+            }
+            if seedBaselinesOnly || knownQuestionIdsByFilm[film.id] == nil {
+                knownQuestionIdsByFilm[film.id] = Set(loadedChannel.questions.map(\.id))
+            }
         }
     }
 
@@ -183,16 +203,59 @@ final class AppViewModel {
         case .jobsChanged(let updatedJobs, let waiting):
             self.jobs = updatedJobs
             self.waitingOnFinalDescription = waiting
+            if didSeedNotificationBaselines {
+                for job in updatedJobs where job.status == .completed {
+                    if knownCompletedJobIds.insert(job.id).inserted {
+                        let filmName = films.first(where: { $0.id == job.filmId })?.name ?? "Film"
+                        switch job.kind {
+                        case .preview:
+                            notificationManager.notifyPreviewReady(filmName: filmName, shotName: job.shotName)
+                        case .final:
+                            notificationManager.notifyFinalRenderDone(filmName: filmName, shotName: job.shotName)
+                        }
+                    }
+                }
+            }
         case .notesChanged(let filmId):
             Task { [weak self] in
                 guard let self else { return }
-                self.notesByFilm[filmId] = await self.hub.getNotes(filmId: filmId)
+                let updatedNotes = await self.hub.getNotes(filmId: filmId)
+                self.notesByFilm[filmId] = updatedNotes
+
+                let currentFixedIds = Set(updatedNotes.filter { $0.status == .fixed }.map(\.id))
+                if self.didSeedNotificationBaselines,
+                   let priorFixed = self.knownFixedNoteIdsByFilm[filmId] {
+                    let newlyFixed = currentFixedIds.subtracting(priorFixed)
+                    if !newlyFixed.isEmpty {
+                        let filmName = self.films.first(where: { $0.id == filmId })?.name ?? "Film"
+                        self.notificationManager.notifyNotesFixed(
+                            filmId: filmId,
+                            filmName: filmName,
+                            count: newlyFixed.count
+                        )
+                    }
+                }
+                self.knownFixedNoteIdsByFilm[filmId] = currentFixedIds
             }
         case .channelChanged(let filmId):
             Task { [weak self] in
                 guard let self else { return }
-                self.channelsByFilm[filmId] = await self.hub.getChannel(filmId: filmId)
+                let updatedChannel = await self.hub.getChannel(filmId: filmId)
+                self.channelsByFilm[filmId] = updatedChannel
                 self.claudeStateByFilm[filmId] = await self.hub.claudeConnectionState(for: filmId)
+
+                let allQuestionIds = Set(updatedChannel.questions.map(\.id))
+                if self.didSeedNotificationBaselines,
+                   let priorQuestions = self.knownQuestionIdsByFilm[filmId] {
+                    let newQuestions = updatedChannel.questions.filter {
+                        $0.answeredAt == nil && !priorQuestions.contains($0.id)
+                    }
+                    let filmName = self.films.first(where: { $0.id == filmId })?.name ?? "Film"
+                    for q in newQuestions {
+                        self.notificationManager.notifyQuestionAsked(filmName: filmName, questionText: q.question)
+                    }
+                }
+                self.knownQuestionIdsByFilm[filmId] = allQuestionIds
             }
         case .claudeStateChanged(let filmId, _):
             Task { [weak self] in
@@ -696,6 +759,88 @@ final class AppViewModel {
             let folderURL = URL(fileURLWithPath: film.folder, isDirectory: true)
             NSWorkspace.shared.activateFileViewerSelecting([folderURL])
         }
+    }
+
+    func revealLogsFolder() {
+        let dir = hub.paths.logsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([dir])
+    }
+
+    // MARK: - Film Relink, Settings, Storage & Diagnostics
+
+    func relinkFilmPanel(for film: Film) {
+        let panel = NSOpenPanel()
+        panel.title = "Relink \(film.name)"
+        panel.message = "Select the moved or renamed .blend file for \(film.name)."
+        panel.prompt = "Relink"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if FileManager.default.fileExists(atPath: film.folder) {
+            panel.directoryURL = URL(fileURLWithPath: film.folder, isDirectory: true)
+        }
+        if let blendType = UTType(filenameExtension: "blend") {
+            panel.allowedContentTypes = [blendType]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            relinkFilm(filmId: film.id, to: url)
+        }
+    }
+
+    func relinkFilm(filmId: UUID, to url: URL) {
+        guard url.isFileURL, url.pathExtension.lowercased() == "blend" else {
+            errorMessage = "Please choose a .blend file."
+            return
+        }
+        Task {
+            do {
+                let updated = try await hub.relinkFilm(filmId: filmId, newBlendPath: url.path)
+                self.playerController.sync(film: updated)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func updateSettings(_ patch: PatchSettingsRequest) {
+        Task {
+            do {
+                let updated = try await hub.updateSettings(patch)
+                self.settings = updated
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func refreshBridges() {
+        Task {
+            let status = await hub.status()
+            self.connectedBridges = status.bridges
+        }
+    }
+
+    func refreshStorageReports() {
+        let currentFilms = films
+        let currentNotes = notesByFilm
+        Task {
+            let reports = await Task.detached(priority: .utility) {
+                let manager = CleanupManager()
+                return currentFilms.map { film in
+                    manager.analyze(film: film, notes: currentNotes[film.id] ?? [])
+                }
+            }.value
+            self.storageReports = reports
+        }
+    }
+
+    func cleanupFilmItems(_ items: [CleanupItem]) async -> CleanupResult {
+        let result = await Task.detached(priority: .userInitiated) {
+            CleanupManager().executeCleanup(items: items)
+        }.value
+        refreshStorageReports()
+        return result
     }
 
     // MARK: - Drag/Drop & URL Handling
