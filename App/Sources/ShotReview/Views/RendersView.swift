@@ -10,6 +10,8 @@ struct RendersView: View {
     let onResumeJob: (UUID) -> Void
     let onCancelJob: (UUID) -> Void
     let onRevealJobOutput: (RenderJob) -> Void
+    let onRevealPath: (String) -> Void
+    let onAssembleFilm: (UUID) -> Void
 
     @State private var inspectedLogJob: RenderJob?
 
@@ -30,8 +32,15 @@ struct RendersView: View {
             .sorted { ($0.finishedAt ?? $0.createdAt) > ($1.finishedAt ?? $1.createdAt) }
     }
 
+    private var deliveredFilms: [Film] {
+        films.filter { film in
+            guard let path = film.lastFinalFilmExportPath else { return false }
+            return !path.isEmpty
+        }
+    }
+
     var body: some View {
-        if jobs.isEmpty {
+        if jobs.isEmpty && deliveredFilms.isEmpty {
             VStack(spacing: Brand.Space.s12) {
                 Image(systemName: "rectangle.stack")
                     .font(.system(size: 36, weight: .regular))
@@ -119,6 +128,31 @@ struct RendersView: View {
                         }
                     }
 
+                    // Assembled Final Film Exports
+                    if !deliveredFilms.isEmpty {
+                        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+                            Text("Assembled Final Films")
+                                .font(.headline)
+                                .foregroundStyle(Brand.Colors.text)
+
+                            VStack(spacing: Brand.Space.s8) {
+                                ForEach(deliveredFilms) { film in
+                                    if let exportPath = film.lastFinalFilmExportPath {
+                                        AssembledFilmDeliveryRow(
+                                            film: film,
+                                            exportPath: exportPath,
+                                            canReassemble: allEnabledShotsHaveFinalRev(film),
+                                            onReveal: { onRevealPath(exportPath) },
+                                            onReassemble: { onAssembleFilm(film.id) }
+                                        )
+                                    }
+                                }
+                            }
+                            .padding(Brand.Space.s12)
+                            .brandPanel()
+                        }
+                    }
+
                     // History List
                     if !historyJobs.isEmpty {
                         VStack(alignment: .leading, spacing: Brand.Space.s8) {
@@ -133,7 +167,7 @@ struct RendersView: View {
                                         filmName: filmName(for: job.filmId),
                                         onViewLog: { inspectedLogJob = job },
                                         onReveal: { onRevealJobOutput(job) },
-                                        onRetry: { onResumeJob(job.id) }
+                                        onResumeOrRetry: { onResumeJob(job.id) }
                                     )
                                 }
                             }
@@ -158,6 +192,12 @@ struct RendersView: View {
 
     private func filmName(for filmId: UUID) -> String {
         films.first(where: { $0.id == filmId })?.name ?? "Film"
+    }
+
+    private func allEnabledShotsHaveFinalRev(_ film: Film) -> Bool {
+        let enabled = film.enabledShots
+        guard !enabled.isEmpty else { return false }
+        return enabled.allSatisfy { $0.finalRev != nil }
     }
 }
 
@@ -295,9 +335,11 @@ private struct QueuedRenderJobRow: View {
             Spacer()
 
             if job.status == .paused {
-                Button("Resume", action: onResume)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .controlSize(.small)
+                Button(action: onResume) {
+                    Label("Resume", systemImage: "play.fill")
+                }
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
             }
 
             Button(action: onReveal) {
@@ -321,12 +363,84 @@ private struct QueuedRenderJobRow: View {
     }
 }
 
+private struct AssembledFilmDeliveryRow: View {
+    let film: Film
+    let exportPath: String
+    let canReassemble: Bool
+    let onReveal: () -> Void
+    let onReassemble: () -> Void
+
+    private var exportFilename: String {
+        URL(fileURLWithPath: exportPath).lastPathComponent
+    }
+
+    var body: some View {
+        HStack(spacing: Brand.Space.s12) {
+            Image(systemName: "film.stack.fill")
+                .foregroundStyle(Brand.Colors.accent)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: Brand.Space.s8) {
+                    Text(film.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Brand.Colors.text)
+
+                    Text("ProRes 422 HQ")
+                        .font(Brand.Font.mono(11, weight: .medium))
+                        .foregroundStyle(Brand.Colors.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .brandBadge(fill: Brand.Colors.accentSoft)
+
+                    Text("\(film.enabledShots.count) shots · \(film.totalFrames)f")
+                        .font(Brand.Font.mono(11))
+                        .foregroundStyle(Brand.Colors.text2)
+                }
+
+                Text(exportPath)
+                    .font(Brand.Font.mono(11))
+                    .foregroundStyle(Brand.Colors.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(exportPath)
+            }
+
+            Spacer()
+
+            if canReassemble {
+                Button("Re-assemble", action: onReassemble)
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .controlSize(.small)
+                    .help("Assemble a new _vNNN.mov of all enabled final shots")
+            }
+
+            Button(action: onReveal) {
+                Label("Reveal in Finder", systemImage: "folder")
+            }
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+            .help("Reveal \(exportFilename) in Finder")
+        }
+        .padding(.horizontal, Brand.Space.s12)
+        .padding(.vertical, Brand.Space.s8)
+        .brandField()
+    }
+}
+
 private struct HistoryRenderJobRow: View {
     let job: RenderJob
     let filmName: String
     let onViewLog: () -> Void
     let onReveal: () -> Void
-    let onRetry: () -> Void
+    let onResumeOrRetry: () -> Void
+
+    private var deliveredPath: String? {
+        guard job.kind == .final, job.status == .completed,
+              let path = job.finalExportPath, !path.isEmpty else {
+            return nil
+        }
+        return path
+    }
 
     var body: some View {
         HStack(spacing: Brand.Space.s12) {
@@ -347,6 +461,20 @@ private struct HistoryRenderJobRow: View {
                         .font(.caption)
                         .foregroundStyle(Color.red)
                         .lineLimit(2)
+                } else if let deliveredPath {
+                    Text("\(filmName) · \(job.totalFrames) frames\(durationSuffix)")
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                    Text(deliveredPath)
+                        .font(Brand.Font.mono(11))
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(deliveredPath)
+                } else if job.status == .cancelled && job.kind == .final {
+                    Text("\(filmName) · \(job.completedFrames)/\(job.totalFrames) frames completed")
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
                 } else {
                     Text("\(filmName) · \(job.totalFrames) frames\(durationSuffix)")
                         .font(.caption)
@@ -356,10 +484,26 @@ private struct HistoryRenderJobRow: View {
 
             Spacer()
 
-            if job.status == .failed || job.status == .cancelled {
-                Button("Retry", action: onRetry)
+            if job.status == .cancelled && job.kind == .final {
+                Button(action: onResumeOrRetry) {
+                    Label("Resume", systemImage: "play.fill")
+                }
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
+                .help("Resume final render skipping already finished frames")
+            } else if job.status == .failed || job.status == .cancelled {
+                Button("Retry", action: onResumeOrRetry)
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                     .controlSize(.small)
+            }
+
+            if deliveredPath != nil {
+                Button(action: onReveal) {
+                    Label("Reveal in Finder", systemImage: "folder")
+                }
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
+                .help("Reveal delivered ProRes .mov in Finder")
             }
 
             Button(action: onViewLog) {
@@ -369,12 +513,14 @@ private struct HistoryRenderJobRow: View {
             .buttonStyle(BrandCircleIconButtonStyle(size: 26))
             .help("View render log")
 
-            Button(action: onReveal) {
-                Image(systemName: "folder")
-                    .font(.caption)
+            if deliveredPath == nil {
+                Button(action: onReveal) {
+                    Image(systemName: "folder")
+                        .font(.caption)
+                }
+                .buttonStyle(BrandCircleIconButtonStyle(size: 26))
+                .help("Reveal output in Finder")
             }
-            .buttonStyle(BrandCircleIconButtonStyle(size: 26))
-            .help("Reveal output in Finder")
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)

@@ -207,11 +207,97 @@ public struct AppPaths: Sendable {
     }
 
     public static func rendersDir(forMainBlendPath mainBlendPath: String, customRendersFolder: String? = nil) -> URL {
-        if let customRendersFolder, !customRendersFolder.isEmpty {
-            return URL(fileURLWithPath: customRendersFolder, isDirectory: true)
+        if let custom = customRendersFolder?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
         }
         let blendURL = URL(fileURLWithPath: mainBlendPath).standardizedFileURL
         return blendURL.deletingLastPathComponent().appendingPathComponent("renders", isDirectory: true)
+    }
+
+    /// Resolves the per-film final delivery folder: `film.rendersFolder` if non-empty, else `<film.folder>/renders`.
+    public static func rendersDir(for film: Film) -> URL {
+        if let custom = film.rendersFolder?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return URL(fileURLWithPath: film.folder, isDirectory: true)
+            .appendingPathComponent("renders", isDirectory: true)
+    }
+
+    /// Sanitizes an arbitrary film or shot label for safe use in a delivery filename component.
+    /// Preserves alphanumerics, `-`, and `_`, collapsing unsafe characters and whitespace into `_`.
+    public static func sanitizedFilenameComponent(_ raw: String) -> String {
+        var result = ""
+        var lastWasUnderscore = false
+        for scalar in raw.unicodeScalars {
+            let isAllowed = CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
+            if isAllowed {
+                if scalar == "_" {
+                    if !lastWasUnderscore {
+                        result.append("_")
+                        lastWasUnderscore = true
+                    }
+                } else {
+                    result.unicodeScalars.append(scalar)
+                    lastWasUnderscore = false
+                }
+            } else if !lastWasUnderscore {
+                result.append("_")
+                lastWasUnderscore = true
+            }
+        }
+        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return trimmed.isEmpty ? "item" : trimmed
+    }
+
+    /// Sanitized main `.blend` filename stem used as prefix for final delivery `.mov` files.
+    public static func filmFilenameStem(forMainBlendPath mainBlendPath: String) -> String {
+        let stem = URL(fileURLWithPath: mainBlendPath)
+            .standardizedFileURL
+            .deletingPathExtension()
+            .lastPathComponent
+        return sanitizedFilenameComponent(stem)
+    }
+
+    public static func filmFilenameStem(for film: Film) -> String {
+        filmFilenameStem(forMainBlendPath: film.mainBlendPath)
+    }
+
+    /// Computes the next non-overwriting versioned delivery URL `<rendersDir>/<prefix>_vNNN.mov`.
+    /// Scans `rendersDir` for existing `<prefix>_v(\d{3,})\.mov` files and returns `maxVersion + 1` (starting at `1`),
+    /// zero-padded to at least 3 digits. Never returns a path that already exists on disk.
+    public static func nextDeliveryURL(in rendersDir: URL, prefix: String) -> URL {
+        let safePrefix = sanitizedFilenameComponent(prefix)
+        let fm = FileManager.default
+        let pattern = "^\(NSRegularExpression.escapedPattern(for: safePrefix))_v(\\d{3,})\\.mov$"
+        let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+
+        var maxVersion = 0
+        if let items = try? fm.contentsOfDirectory(
+            at: rendersDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in items {
+                let name = url.lastPathComponent
+                let nsRange = NSRange(name.startIndex..<name.endIndex, in: name)
+                if let match = regex?.firstMatch(in: name, options: [], range: nsRange),
+                   match.numberOfRanges >= 2,
+                   let versionRange = Range(match.range(at: 1), in: name),
+                   let version = Int(name[versionRange]) {
+                    maxVersion = max(maxVersion, version)
+                }
+            }
+        }
+
+        var nextVersion = maxVersion + 1
+        while true {
+            let filename = String(format: "%@_v%03d.mov", safePrefix, nextVersion)
+            let candidate = rendersDir.appendingPathComponent(filename)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            nextVersion += 1
+        }
     }
 
     // MARK: - Bundled / Repo Script Locator

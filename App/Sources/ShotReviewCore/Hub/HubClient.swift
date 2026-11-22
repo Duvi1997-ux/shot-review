@@ -104,6 +104,21 @@ public struct HubClient: Sendable {
         )
     }
 
+    public func updateFilmSettings(filmId: UUID, patch: PatchFilmSettingsRequest) async throws -> Film {
+        try await send(
+            method: "PATCH",
+            path: "/api/films/\(filmId.uuidString)/settings",
+            body: patch
+        )
+    }
+
+    public func assembleFinalFilm(filmId: UUID) async throws -> AssembleFinalFilmResponse {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/assemble-final"
+        )
+    }
+
     public func listJobs() async throws -> [RenderJob] {
         try await send(method: "GET", path: "/api/jobs")
     }

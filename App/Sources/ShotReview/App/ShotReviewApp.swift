@@ -374,7 +374,9 @@ private struct DetailRouterView: View {
                 onPauseJob: { viewModel.pauseJob(id: $0) },
                 onResumeJob: { viewModel.resumeJob(id: $0) },
                 onCancelJob: { viewModel.cancelJob(id: $0) },
-                onRevealJobOutput: { viewModel.revealJobOutput($0) }
+                onRevealJobOutput: { viewModel.revealJobOutput($0) },
+                onRevealPath: { viewModel.revealPathInFinder($0) },
+                onAssembleFilm: { viewModel.assembleFinalFilm(for: $0) }
             )
         case .settings:
             SettingsOverviewView(viewModel: viewModel)
@@ -392,8 +394,10 @@ private struct FilmDetailView: View {
         film.enabledShots.filter { $0.dirtyPreview || $0.previewRev == nil }.count
     }
 
-    private var dirtyFinalCount: Int {
-        film.enabledShots.filter { $0.dirtyFinal || $0.finalRev == nil }.count
+    private var allEnabledShotsHaveFinals: Bool {
+        let enabled = film.enabledShots
+        guard !enabled.isEmpty else { return false }
+        return enabled.allSatisfy { $0.finalRev != nil }
     }
 
     private var filmNotes: [Note] {
@@ -483,6 +487,21 @@ private struct FilmDetailView: View {
                         viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
                     } label: {
                         Label("Re-render All Previews", systemImage: "arrow.clockwise")
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.assembleFinalFilm(for: film.id)
+                    } label: {
+                        Label("Assemble Final Film (ProRes)", systemImage: "film.stack")
+                    }
+                    .disabled(!allEnabledShotsHaveFinals || viewModel.isBusy)
+
+                    Button {
+                        viewModel.revealRendersFolder(for: film)
+                    } label: {
+                        Label("Reveal Renders Folder", systemImage: "folder")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -624,18 +643,17 @@ private struct FilmDetailView: View {
             viewModel.playerController.sync(film: film)
         }
         .sheet(isPresented: $viewModel.showingRenderFinalSheet) {
-            RenderFinalConfirmationSheet(
+            RenderFinalSheetView(
                 film: film,
-                dirtyCount: dirtyFinalCount,
-                enabledCount: film.enabledShots.count,
                 onCancel: { viewModel.showingRenderFinalSheet = false },
-                onRenderChanged: {
+                onConfirm: { renderAll, customRendersFolder, renderWithUserAddons in
                     viewModel.showingRenderFinalSheet = false
-                    viewModel.queueFinals(for: film.id, all: false)
-                },
-                onRenderAll: {
-                    viewModel.showingRenderFinalSheet = false
-                    viewModel.queueFinals(for: film.id, all: true)
+                    viewModel.confirmFinalRender(
+                        for: film.id,
+                        all: renderAll,
+                        customRendersFolder: customRendersFolder,
+                        renderWithUserAddons: renderWithUserAddons
+                    )
                 }
             )
         }
@@ -666,54 +684,6 @@ private struct FilmDetailView: View {
                 onDismiss: { viewModel.showingCheckFixesSheet = false }
             )
         }
-    }
-}
-
-// MARK: - Render Final Confirmation Sheet
-
-private struct RenderFinalConfirmationSheet: View {
-    let film: Film
-    let dirtyCount: Int
-    let enabledCount: Int
-    let onCancel: () -> Void
-    let onRenderChanged: () -> Void
-    let onRenderAll: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s16) {
-            Text("Render Final — \(film.name)")
-                .font(.headline)
-                .foregroundStyle(Brand.Colors.text)
-
-            Text(
-                dirtyCount > 0
-                    ? "\(dirtyCount) of \(enabledCount) enabled shot(s) changed or have no final render yet. Finals run one at a time in the background using the file's full-quality render settings."
-                    : "All \(enabledCount) enabled shots already have up-to-date final renders. You can re-render all shots if needed."
-            )
-            .font(.callout)
-            .foregroundStyle(Brand.Colors.text2)
-
-            HStack {
-                Button("Cancel", action: onCancel)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .keyboardShortcut(.cancelAction)
-
-                Spacer()
-
-                Button("Render All (\(enabledCount))", action: onRenderAll)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .disabled(enabledCount == 0)
-
-                if dirtyCount > 0 {
-                    Button("Render Changed (\(dirtyCount))", action: onRenderChanged)
-                        .buttonStyle(BrandGlassPrimaryButtonStyle())
-                        .keyboardShortcut(.defaultAction)
-                }
-            }
-        }
-        .padding(Brand.Space.s24)
-        .frame(width: 440)
-        .background(Brand.Colors.surface)
     }
 }
 

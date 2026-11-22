@@ -166,6 +166,39 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct PatchFilmSettingsRequest: Codable, Equatable, Sendable {
+    public var rendersFolder: String?
+    public var clearRendersFolder: Bool?
+    public var previewSettings: PreviewSettings?
+    public var renderWithUserAddons: Bool?
+
+    public init(
+        rendersFolder: String? = nil,
+        clearRendersFolder: Bool? = nil,
+        previewSettings: PreviewSettings? = nil,
+        renderWithUserAddons: Bool? = nil
+    ) {
+        self.rendersFolder = rendersFolder
+        self.clearRendersFolder = clearRendersFolder
+        self.previewSettings = previewSettings
+        self.renderWithUserAddons = renderWithUserAddons
+    }
+}
+
+public struct AssembleFinalFilmResponse: Codable, Equatable, Sendable {
+    public let filmId: UUID
+    public let outputPath: String
+    public let shotCount: Int
+    public let totalFrames: Int
+
+    public init(filmId: UUID, outputPath: String, shotCount: Int, totalFrames: Int) {
+        self.filmId = filmId
+        self.outputPath = outputPath
+        self.shotCount = shotCount
+        self.totalFrames = totalFrames
+    }
+}
+
 public struct FilmDetailResponse: Codable, Equatable, Sendable {
     public let film: Film
     public let noteCounts: [String: Int]
@@ -355,14 +388,8 @@ public actor HubService {
             onJobsUpdated: { [weak self] updatedJobs, waiting in
                 await self?.handleRenderQueueUpdated(jobs: updatedJobs, waitingOnFinal: waiting)
             },
-            onShotRendered: { [weak self] filmId, shotId, kind, revision, outputMovPath in
-                await self?.handleShotRendered(
-                    filmId: filmId,
-                    shotId: shotId,
-                    kind: kind,
-                    revision: revision,
-                    outputMovPath: outputMovPath
-                )
+            onShotRendered: { [weak self] event in
+                await self?.handleShotRendered(event)
             }
         )
     }
@@ -1805,6 +1832,121 @@ public actor HubService {
         return settings
     }
 
+    @discardableResult
+    public func updateFilmSettings(
+        filmId: UUID,
+        rendersFolder: String? = nil,
+        clearRendersFolder: Bool = false,
+        previewSettings: PreviewSettings? = nil,
+        renderWithUserAddons: Bool? = nil
+    ) throws -> Film {
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var film = films[filmIndex]
+
+        if clearRendersFolder {
+            film.rendersFolder = nil
+        } else if let rawRendersFolder = rendersFolder {
+            let trimmed = rawRendersFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                film.rendersFolder = nil
+            } else {
+                film.rendersFolder = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+            }
+        }
+        if let previewSettings {
+            film.previewSettings = previewSettings
+        }
+        if let renderWithUserAddons {
+            film.renderWithUserAddons = renderWithUserAddons
+        }
+
+        film.updatedAt = Date()
+        try store.saveFilm(film)
+        films[filmIndex] = film
+        broadcast(.filmUpdated(film))
+        broadcast(.filmsChanged(films))
+        logger.log("Updated film settings for '\(film.name)' (rendersFolder=\(film.rendersFolder ?? "default"), userAddons=\(film.renderWithUserAddons))")
+        return film
+    }
+
+    /// Assembles all enabled shots' final ProRes 422 HQ `shot.mov` files back to back into the next
+    /// non-overwriting `_vNNN.mov` inside the film's `renders/` folder, recording `lastFinalFilmExportPath`.
+    @discardableResult
+    public func assembleFinalFilm(filmId: UUID) async throws -> AssembleFinalFilmResponse {
+        guard let initialFilm = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+
+        let enabledShots = initialFilm.enabledShots
+        guard !enabledShots.isEmpty else {
+            throw HubServiceError.validationError("Film '\(initialFilm.name)' has no enabled shots to assemble.")
+        }
+
+        let fm = FileManager.default
+        var shotMovies: [URL] = []
+        var missingNames: [String] = []
+        for shot in enabledShots {
+            guard let rev = shot.finalRev else {
+                missingNames.append(shot.name)
+                continue
+            }
+            let movURL = AppPaths.shotMovieURL(
+                forMainBlendPath: initialFilm.mainBlendPath,
+                shotId: shot.id,
+                kind: .final,
+                revision: rev
+            )
+            if fm.fileExists(atPath: movURL.path) {
+                shotMovies.append(movURL)
+            } else {
+                missingNames.append(shot.name)
+            }
+        }
+
+        if !missingNames.isEmpty {
+            throw HubServiceError.validationError(
+                "Missing final render for shot(s): \(missingNames.joined(separator: ", "))."
+            )
+        }
+
+        let rendersDir = AppPaths.rendersDir(for: initialFilm)
+        try fm.createDirectory(at: rendersDir, withIntermediateDirectories: true)
+        let filmStem = AppPaths.filmFilenameStem(for: initialFilm)
+        let outputURL = AppPaths.nextDeliveryURL(in: rendersDir, prefix: "\(filmStem)_film")
+
+        try await VideoEncoder.exportStitchedFilm(
+            shotMovies: shotMovies,
+            outputURL: outputURL,
+            frameRate: initialFilm.frameRate,
+            codec: .proRes422HQ
+        )
+
+        // Re-fetch film index after awaiting video export for actor-reentrancy safety.
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var updatedFilm = films[filmIndex]
+        updatedFilm.lastFinalFilmExportPath = outputURL.path
+        updatedFilm.updatedAt = Date()
+        try store.saveFilm(updatedFilm)
+        films[filmIndex] = updatedFilm
+        broadcast(.filmUpdated(updatedFilm))
+        broadcast(.filmsChanged(films))
+        logger.log(
+            "Assembled final film '\(updatedFilm.name)' (\(enabledShots.count) shots) -> \(outputURL.lastPathComponent)",
+            category: "render"
+        )
+
+        return AssembleFinalFilmResponse(
+            filmId: filmId,
+            outputPath: outputURL.path,
+            shotCount: enabledShots.count,
+            totalFrames: updatedFilm.totalFrames
+        )
+    }
+
     // MARK: - Render Queue Operations
 
     public func getJobs() async -> [RenderJob] {
@@ -1976,13 +2118,12 @@ public actor HubService {
         shotIdentifiers: [String]? = nil,
         all: Bool = false
     ) async throws -> [RenderJob] {
-        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+        guard let initialFilm = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
 
-        var film = films[filmIndex]
         let targetShots = selectTargetShots(
-            in: film,
+            in: initialFilm,
             identifiers: shotIdentifiers,
             includeAllEnabled: all,
             kind: .final
@@ -1991,7 +2132,21 @@ public actor HubService {
             return []
         }
 
-        let maxExistingRev = targetShots.compactMap(\.finalRev).max() ?? 0
+        let existingFinalJobs = await renderQueue.getJobs().filter { $0.filmId == filmId && $0.kind == .final }
+
+        // Re-fetch film after awaiting renderQueue for actor-reentrancy safety.
+        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var film = films[filmIndex]
+
+        let targetShotIds = Set(targetShots.map(\.id))
+        let maxShotFinalRev = targetShots.compactMap(\.finalRev).max() ?? 0
+        let maxNonQueuedJobRev = existingFinalJobs
+            .filter { targetShotIds.contains($0.shotId) && $0.status != .queued }
+            .map(\.revision)
+            .max() ?? 0
+        let maxExistingRev = max(maxShotFinalRev, maxNonQueuedJobRev)
         let targetRev: Int
         if film.revision <= maxExistingRev {
             film.revision = maxExistingRev + 1
@@ -2088,26 +2243,20 @@ public actor HubService {
         broadcast(.jobsChanged(updatedJobs, waitingOnFinal: waiting))
     }
 
-    private func handleShotRendered(
-        filmId: UUID,
-        shotId: UUID,
-        kind: RenderJobKind,
-        revision: Int,
-        outputMovPath: String
-    ) {
-        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }),
-              let shotIndex = films[filmIndex].shots.firstIndex(where: { $0.id == shotId })
+    private func handleShotRendered(_ event: ShotRenderedEvent) async {
+        guard let filmIndex = films.firstIndex(where: { $0.id == event.filmId }),
+              let shotIndex = films[filmIndex].shots.firstIndex(where: { $0.id == event.shotId })
         else {
             return
         }
 
         var film = films[filmIndex]
-        switch kind {
+        switch event.kind {
         case .preview:
-            film.shots[shotIndex].previewRev = revision
+            film.shots[shotIndex].previewRev = event.revision
             film.shots[shotIndex].dirtyPreview = false
         case .final:
-            film.shots[shotIndex].finalRev = revision
+            film.shots[shotIndex].finalRev = event.revision
             film.shots[shotIndex].dirtyFinal = false
         }
         if !film.shots[shotIndex].dirtyPreview && !film.shots[shotIndex].dirtyFinal {
@@ -2118,9 +2267,40 @@ public actor HubService {
         do {
             try store.saveFilm(film)
             films[filmIndex] = film
+            broadcast(.filmUpdated(film))
             broadcast(.filmsChanged(films))
         } catch {
             logger.log("Failed saving film.json after render for \(film.name): \(error.localizedDescription)", category: "render")
+            return
+        }
+
+        // Automatically assemble the stitched full film once all enabled shots have final movies
+        // and no other final jobs for this film are queued, running, or paused (SPEC §9).
+        if event.kind == .final && !event.hasOtherPendingFinals && allEnabledShotsHaveFinalMovies(in: film) {
+            do {
+                _ = try await assembleFinalFilm(filmId: film.id)
+            } catch {
+                logger.log(
+                    "Automatic final film assembly failed for '\(film.name)': \(error.localizedDescription)",
+                    category: "render"
+                )
+            }
+        }
+    }
+
+    private func allEnabledShotsHaveFinalMovies(in film: Film) -> Bool {
+        let enabled = film.enabledShots
+        guard !enabled.isEmpty else { return false }
+        let fm = FileManager.default
+        return enabled.allSatisfy { shot in
+            guard let rev = shot.finalRev else { return false }
+            let movURL = AppPaths.shotMovieURL(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: shot.id,
+                kind: .final,
+                revision: rev
+            )
+            return fm.fileExists(atPath: movURL.path)
         }
     }
 
@@ -2295,6 +2475,31 @@ public actor HubService {
                     all: body.all ?? false
                 )
                 return .json(value: queued)
+            }
+
+            if request.method == "PATCH", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "settings" {
+                let rawFilmId = segments[2]
+                guard let filmId = UUID(uuidString: rawFilmId) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let patch = try decodeBody(PatchFilmSettingsRequest.self, from: request.body)
+                let updated = try updateFilmSettings(
+                    filmId: filmId,
+                    rendersFolder: patch.rendersFolder,
+                    clearRendersFolder: patch.clearRendersFolder ?? false,
+                    previewSettings: patch.previewSettings,
+                    renderWithUserAddons: patch.renderWithUserAddons
+                )
+                return .json(value: updated)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "assemble-final" {
+                let rawFilmId = segments[2]
+                guard let filmId = UUID(uuidString: rawFilmId) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let result = try await assembleFinalFilm(filmId: filmId)
+                return .json(value: result)
             }
 
             if request.method == "GET", segments == ["api", "jobs"] {

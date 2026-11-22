@@ -221,6 +221,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var revision: Int
     public var shots: [Shot]
     public var pendingSharedDatablocks: [String]
+    public var lastFinalFilmExportPath: String?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -239,6 +240,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         revision: Int = 1,
         shots: [Shot] = [],
         pendingSharedDatablocks: [String] = [],
+        lastFinalFilmExportPath: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -256,6 +258,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.revision = revision
         self.shots = shots
         self.pendingSharedDatablocks = pendingSharedDatablocks
+        self.lastFinalFilmExportPath = lastFinalFilmExportPath
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -275,6 +278,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         case revision
         case shots
         case pendingSharedDatablocks
+        case lastFinalFilmExportPath
         case createdAt
         case updatedAt
     }
@@ -295,6 +299,7 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
         self.shots = try c.decodeIfPresent([Shot].self, forKey: .shots) ?? []
         self.pendingSharedDatablocks = try c.decodeIfPresent([String].self, forKey: .pendingSharedDatablocks) ?? []
+        self.lastFinalFilmExportPath = try c.decodeIfPresent(String.self, forKey: .lastFinalFilmExportPath)
         self.createdAt = try c.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }

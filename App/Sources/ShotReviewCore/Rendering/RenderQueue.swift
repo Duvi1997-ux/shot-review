@@ -358,17 +358,45 @@ public struct BlenderRenderExecutor: RenderExecutor, Sendable {
 
 // MARK: - Render Queue Actor
 
+public struct ShotRenderedEvent: Sendable {
+    public let filmId: UUID
+    public let shotId: UUID
+    public let kind: RenderJobKind
+    public let revision: Int
+    public let outputMovPath: String
+    public let finalExportPath: String?
+    public let hasOtherPendingFinals: Bool
+
+    public init(
+        filmId: UUID,
+        shotId: UUID,
+        kind: RenderJobKind,
+        revision: Int,
+        outputMovPath: String,
+        finalExportPath: String? = nil,
+        hasOtherPendingFinals: Bool = false
+    ) {
+        self.filmId = filmId
+        self.shotId = shotId
+        self.kind = kind
+        self.revision = revision
+        self.outputMovPath = outputMovPath
+        self.finalExportPath = finalExportPath
+        self.hasOtherPendingFinals = hasOtherPendingFinals
+    }
+}
+
 public struct RenderQueueCallbacks: Sendable {
     public let resolveFilm: @Sendable (UUID) async -> Film?
     public let resolveSettings: @Sendable () async -> AppSettings
     public let onJobsUpdated: @Sendable ([RenderJob], String?) async -> Void
-    public let onShotRendered: @Sendable (UUID, UUID, RenderJobKind, Int, String) async -> Void
+    public let onShotRendered: @Sendable (ShotRenderedEvent) async -> Void
 
     public init(
         resolveFilm: @escaping @Sendable (UUID) async -> Film?,
         resolveSettings: @escaping @Sendable () async -> AppSettings,
         onJobsUpdated: @escaping @Sendable ([RenderJob], String?) async -> Void,
-        onShotRendered: @escaping @Sendable (UUID, UUID, RenderJobKind, Int, String) async -> Void
+        onShotRendered: @escaping @Sendable (ShotRenderedEvent) async -> Void
     ) {
         self.resolveFilm = resolveFilm
         self.resolveSettings = resolveSettings
@@ -759,7 +787,17 @@ public actor RenderQueue {
             }
         }
 
-        let existingPNGCount = Self.completedPNGURLs(in: outputDir).count
+        if job.kind == .final {
+            let removedPlaceholders = Self.removeZeroBytePlaceholderPNGs(in: outputDir)
+            if removedPlaceholders > 0 {
+                logger.log(
+                    "Removed \(removedPlaceholders) zero-byte placeholder PNG(s) before resuming \(shot.name)",
+                    category: "render"
+                )
+            }
+        }
+
+        let existingPNGCount = job.kind == .final ? Self.completedPNGURLs(in: outputDir).count : 0
         let now = Date()
 
         runningJobId = id
@@ -767,7 +805,7 @@ public actor RenderQueue {
         stopIntent = nil
         activeParser = BlenderProgressParser(
             totalFrames: shot.frameCount,
-            initiallyCompletedFrames: job.kind == .final ? existingPNGCount : 0,
+            initiallyCompletedFrames: existingPNGCount,
             startedAt: now
         )
         lastProgressBroadcastAt = .distantPast
@@ -778,7 +816,7 @@ public actor RenderQueue {
             jobs[currentIdx].finishedAt = nil
             jobs[currentIdx].errorMessage = nil
             jobs[currentIdx].totalFrames = shot.frameCount
-            jobs[currentIdx].completedFrames = job.kind == .final ? existingPNGCount : 0
+            jobs[currentIdx].completedFrames = existingPNGCount
             jobs[currentIdx].logPath = logURL.path
         }
         persistJobs()
@@ -854,19 +892,54 @@ public actor RenderQueue {
                 return
             }
 
+            var finalExportPath: String?
+            if job.kind == .final {
+                let latestFilm = await callbacks.resolveFilm(job.filmId) ?? film
+                let latestShotName = latestFilm.shots.first(where: { $0.id == shot.id })?.name ?? shot.name
+                let rendersDir = AppPaths.rendersDir(for: latestFilm)
+                try FileManager.default.createDirectory(at: rendersDir, withIntermediateDirectories: true)
+                let filmStem = AppPaths.filmFilenameStem(for: latestFilm)
+                let safeShotName = AppPaths.sanitizedFilenameComponent(latestShotName)
+                let deliveryURL = AppPaths.nextDeliveryURL(in: rendersDir, prefix: "\(filmStem)_\(safeShotName)")
+                try FileManager.default.copyItem(at: movURL, to: deliveryURL)
+                finalExportPath = deliveryURL.path
+                logger.log("Delivered final shot \(latestShotName) -> \(deliveryURL.lastPathComponent)", category: "render")
+            }
+
+            let hasOtherPendingFinals = jobs.contains { other in
+                other.id != id &&
+                other.filmId == film.id &&
+                other.kind == .final &&
+                (other.status == .queued || other.status == .running || other.status == .paused)
+            }
+
+            await callbacks.onShotRendered(
+                ShotRenderedEvent(
+                    filmId: film.id,
+                    shotId: shot.id,
+                    kind: job.kind,
+                    revision: job.revision,
+                    outputMovPath: movURL.path,
+                    finalExportPath: finalExportPath,
+                    hasOtherPendingFinals: hasOtherPendingFinals
+                )
+            )
+
             if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[currentIdx].status = .completed
                 jobs[currentIdx].completedFrames = max(jobs[currentIdx].totalFrames, pngURLs.count)
                 jobs[currentIdx].etaSeconds = 0
                 jobs[currentIdx].finishedAt = Date()
                 jobs[currentIdx].outputMovPath = movURL.path
+                if let finalExportPath {
+                    jobs[currentIdx].finalExportPath = finalExportPath
+                }
             }
 
             clearRunningState()
             persistJobs()
             notifyJobsUpdated()
 
-            await callbacks.onShotRendered(film.id, shot.id, job.kind, job.revision, movURL.path)
             logger.log("Completed \(job.kind.rawValue) render for \(shot.name) -> \(movURL.lastPathComponent)", category: "render")
         } catch {
             if let intent = stopIntent {
@@ -917,12 +990,16 @@ public actor RenderQueue {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             switch intent {
             case .pause:
-                jobs[idx].status = .paused
+                if jobs[idx].status == .running || jobs[idx].status == .paused {
+                    jobs[idx].status = .paused
+                }
                 jobs[idx].etaSeconds = nil
             case .cancel:
-                jobs[idx].status = .cancelled
+                if jobs[idx].status == .running || jobs[idx].status == .cancelled {
+                    jobs[idx].status = .cancelled
+                    jobs[idx].finishedAt = jobs[idx].finishedAt ?? Date()
+                }
                 jobs[idx].etaSeconds = nil
-                jobs[idx].finishedAt = Date()
             }
         }
         clearRunningState()
@@ -960,6 +1037,31 @@ public actor RenderQueue {
         Task {
             await callbacks.onJobsUpdated(snapshotJobs, waiting)
         }
+    }
+
+    /// Removes any 0-byte Blender placeholder PNGs left behind by an interrupted render so resumed
+    /// renders re-render interrupted frames cleanly while preserving all completed frames.
+    @discardableResult
+    public static func removeZeroBytePlaceholderPNGs(in directory: URL) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var removedCount = 0
+        for url in items where url.pathExtension.lowercased() == "png" {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size == 0 {
+                if (try? fm.removeItem(at: url)) != nil {
+                    removedCount += 1
+                }
+            }
+        }
+        return removedCount
     }
 
     /// Returns all non-empty PNG files in `directory` sorted naturally by filename (`0001.png` ...).

@@ -544,6 +544,33 @@ final class AppViewModel {
         }
     }
 
+    func confirmFinalRender(
+        for filmId: UUID,
+        all: Bool,
+        customRendersFolder: String?,
+        renderWithUserAddons: Bool
+    ) {
+        Task {
+            do {
+                _ = try await hub.updateFilmSettings(
+                    filmId: filmId,
+                    rendersFolder: customRendersFolder,
+                    clearRendersFolder: customRendersFolder == nil,
+                    renderWithUserAddons: renderWithUserAddons
+                )
+                _ = try await hub.queueFinals(filmId: filmId, all: all)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func assembleFinalFilm(for filmId: UUID) {
+        runAsync(message: "Assembling final ProRes film…") { [hub] in
+            _ = try await hub.assembleFinalFilm(filmId: filmId)
+        }
+    }
+
     func pauseRunningFinal() {
         Task {
             do {
@@ -622,6 +649,10 @@ final class AppViewModel {
 
     func revealJobOutput(_ job: RenderJob) {
         let fm = FileManager.default
+        if let exportPath = job.finalExportPath, !exportPath.isEmpty, fm.fileExists(atPath: exportPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exportPath)])
+            return
+        }
         if let movPath = job.outputMovPath, fm.fileExists(atPath: movPath) {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: movPath)])
             return
@@ -640,6 +671,30 @@ final class AppViewModel {
         }
         if let logPath = job.logPath, fm.fileExists(atPath: logPath) {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+        }
+    }
+
+    func revealPathInFinder(_ path: String) {
+        let fm = FileManager.default
+        let url = URL(fileURLWithPath: path)
+        if fm.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            return
+        }
+        let parent = url.deletingLastPathComponent()
+        if fm.fileExists(atPath: parent.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([parent])
+        }
+    }
+
+    func revealRendersFolder(for film: Film) {
+        let fm = FileManager.default
+        let dir = AppPaths.rendersDir(for: film)
+        if fm.fileExists(atPath: dir.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        } else {
+            let folderURL = URL(fileURLWithPath: film.folder, isDirectory: true)
+            NSWorkspace.shared.activateFileViewerSelecting([folderURL])
         }
     }
 
