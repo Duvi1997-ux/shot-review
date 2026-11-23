@@ -9,6 +9,36 @@ private struct M8StubDetector: ShotDetecting {
     func detect(blendPath: String, blenderPath: String) async throws -> DetectedFilmInfo { info }
 }
 
+/// Watches `file`'s folder and, the first time `file` contains `savedMarker`, writes `originalBytes`
+/// back over it (like Claude Code rewriting ~/.claude.json). Runs on its own dispatch queue.
+private final class ClobberAfterSave: @unchecked Sendable {
+    private let source: DispatchSourceFileSystemObject
+    private let lock = NSLock()
+    private var clobbered = false
+
+    var didClobber: Bool { lock.withLock { clobbered } }
+
+    init(file: URL, savedMarker: String, originalBytes: Data) throws {
+        let folderFD = open(file.deletingLastPathComponent().path, O_EVTONLY)
+        guard folderFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // An atomic save is a rename into the folder, which is a write on the folder itself.
+        source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: folderFD, eventMask: .write, queue: DispatchQueue(label: "m8-clobber-after-save")
+        )
+        source.setEventHandler { [self] in
+            guard !didClobber,
+                  let text = try? String(contentsOf: file, encoding: .utf8),
+                  text.contains(savedMarker) else { return }
+            try? originalBytes.write(to: file, options: .atomic)
+            lock.withLock { clobbered = true }
+        }
+        source.setCancelHandler { close(folderFD) }
+        source.resume()
+    }
+
+    func cancel() { source.cancel() }
+}
+
 private func makeTempDir(_ prefix: String) throws -> URL {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
@@ -112,15 +142,16 @@ func testInstallMCPServerDetectsOverwriteConflict() async throws {
 
     let setup = ClaudeSetup(env: env)
 
-    // Simulate Claude Code overwriting ~/.claude.json mid-verification.
-    let clobberTask = Task {
-        try? await Task.sleep(for: .milliseconds(80))
-        try? originalBytes.write(to: claudeJSON, options: .atomic)
-    }
+    // Simulate Claude Code overwriting ~/.claude.json mid-verification: as soon as Shot Review's save
+    // lands, put the original bytes back. This is driven by the save itself on a dispatch queue, not by a
+    // Task.sleep: parallel tests can keep the Swift concurrency pool busy for hundreds of milliseconds,
+    // so a sleeping task could wake after the 0.25 s verify window and the test would flake.
+    let clobber = try ClobberAfterSave(file: claudeJSON, savedMarker: "\"shot-review\"", originalBytes: originalBytes)
+    defer { clobber.cancel() }
 
     let result = await setup.installMCPServer()
-    await clobberTask.value
 
+    #expect(clobber.didClobber)
     #expect(result.status.state == .warning)
     let fallback = try #require(result.fallbackJSON)
     #expect(fallback.contains("\"shot-review\""))

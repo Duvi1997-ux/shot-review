@@ -11,16 +11,17 @@ private struct VVNoDetector: ShotDetecting {
 }
 
 /// Colour movies are built once per frame count and copied into each test's own folders.
+/// Each build is shared as a task so parallel tests re-entering the actor wait for it instead of each building one.
 private actor VVMovieCache {
     static let shared = VVMovieCache()
-    private var urls: [Int: URL] = [:]
+    private var builds: [Int: Task<URL, any Error>] = [:]
     func movie(frames: Int) async throws -> URL {
-        if let url = urls[frames] { return url }
+        if let build = builds[frames] { return try await build.value }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VideoVersionsTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let made = try await VideoTestFixtures.makeColorMovie(frames: frames, fps: 24, fpsBase: 1.001, in: dir)
-        urls[frames] = made
-        return made
+        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: frames, fps: 24, fpsBase: 1.001, in: dir) }
+        builds[frames] = task
+        return try await task.value
     }
 }
 

@@ -9,16 +9,17 @@ private struct VMNoDetector: ShotDetecting {
 }
 
 /// A 12-frame colour movie is built once and copied into each test's own folder.
+/// The build is shared as a task so parallel tests re-entering the actor wait for it instead of each building one.
 private actor VMMovieCache {
     static let shared = VMMovieCache()
-    private var url: URL?
+    private var build: Task<URL, any Error>?
     func movie() async throws -> URL {
-        if let url { return url }
+        if let build { return try await build.value }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VideoMCPTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let made = try await VideoTestFixtures.makeColorMovie(frames: 12, fps: 24, fpsBase: 1.001, in: dir)
-        url = made
-        return made
+        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: 12, fps: 24, fpsBase: 1.001, in: dir) }
+        build = task
+        return try await task.value
     }
 }
 

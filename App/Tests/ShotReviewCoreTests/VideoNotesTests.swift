@@ -11,16 +11,18 @@ private struct VNNoDetector: ShotDetecting {
 }
 
 /// A 430-frame colour movie is built once and copied into each test's own folder.
+/// The build is shared as a task: tests run in parallel and the actor is re-entered while the first
+/// build is still encoding, so caching only the finished URL would let every test build its own copy.
 private actor VNMovieCache {
     static let shared = VNMovieCache()
-    private var url: URL?
+    private var build: Task<URL, any Error>?
     func movie() async throws -> URL {
-        if let url { return url }
+        if let build { return try await build.value }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VideoNotesTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let made = try await VideoTestFixtures.makeColorMovie(frames: 430, fps: 24, fpsBase: 1.001, in: dir)
-        url = made
-        return made
+        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: 430, fps: 24, fpsBase: 1.001, in: dir) }
+        build = task
+        return try await task.value
     }
 }
 
