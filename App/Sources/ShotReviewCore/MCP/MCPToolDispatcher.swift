@@ -64,14 +64,18 @@ public struct MCPToolDispatcher: Sendable {
         ),
         MCPToolDefinition(
             name: "shot_open",
-            description: "Add or open a film by its main .blend file path, detect shots, focus it in Shot Review, and queue previews for shots that do not have one yet. Returns film id, shots, and queued preview jobs.",
+            description: "Add or open a film by its main .blend file path, detect shots, focus it in Shot Review, and queue previews for shots that do not have one yet. Returns film id, shots, and queued preview jobs. For an exported film video, pass the video path and the frame map; set map.previous to the previous version's video. A video returns { filmId, kind: \"video\", segments, warnings, mappingVerified } and queues nothing.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "path": .object([
                         "type": .string("string"),
-                        "description": .string("Absolute path to the film's main .blend file."),
-                    ])
+                        "description": .string("Absolute path to the film's main .blend file, or to an exported film video (.mp4, .mov, .m4v)."),
+                    ]),
+                    "map": .object([
+                        "type": .string("object"),
+                        "description": .string("Video only: the frame map, same shape as the <video>.shotmap.json sidecar: { version, previous?, segments: [{ name, videoStart, videoEnd, sources: [{ label?, blend, scene?, camera?, blendStart, region? }] }] }. Video frames are 1-based. Shot Review writes the sidecar next to the video."),
+                    ]),
                 ]),
                 "required": .array([.string("path")]),
                 "additionalProperties": .bool(false),
@@ -259,13 +263,24 @@ public struct MCPToolDispatcher: Sendable {
         ),
         MCPToolDefinition(
             name: "blender_look",
-            description: "Capture a quick look from a shot's camera at a frame (live viewport render via Blender Bridge, falling back to a one-frame EEVEE render) and return the image inline.",
+            description: "Capture a quick look from a shot's camera at a frame (live viewport render via Blender Bridge, falling back to a one-frame EEVEE render) and return the image inline. For an exported film video, pass 'source' (a note's source) instead of 'shot': it looks only through a Blender that already has that .blend open, never falls back to a render, and never opens a file.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "shot": .object([
                         "type": .string("string"),
-                        "description": .string("Shot UUID or shot name."),
+                        "description": .string("Shot UUID or shot name. Give this or 'source'."),
+                    ]),
+                    "source": .object([
+                        "type": .string("object"),
+                        "description": .string("A video note's source: the .blend (must be open in Blender), optional scene and camera, and the Blender frame."),
+                        "properties": .object([
+                            "blend": .object(["type": .string("string"), "description": .string("Absolute path of the source .blend.")]),
+                            "scene": .object(["type": .string("string")]),
+                            "camera": .object(["type": .string("string")]),
+                            "frame": .object(["type": .string("integer"), "description": .string("Blender frame.")]),
+                        ]),
+                        "required": .array([.string("blend"), .string("frame")]),
                     ]),
                     "frame": .object([
                         "type": .string("integer"),
@@ -282,7 +297,6 @@ public struct MCPToolDispatcher: Sendable {
                         "description": .string("Optional film UUID, main .blend path, or name."),
                     ]),
                 ]),
-                "required": .array([.string("shot")]),
                 "additionalProperties": .bool(false),
             ])
         ),
@@ -419,7 +433,35 @@ public struct MCPToolDispatcher: Sendable {
         guard let path = args["path"]?.stringValue, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .error("Missing required string parameter 'path'.")
         }
-        let film = try await transport.openFilm(path: path)
+        var map: VideoMap?
+        if VideoProbe.isVideoPath(path), let rawMap = args["map"], rawMap != .null {
+            do {
+                map = try VideoMapValidator.parse(try JSONEncoder().encode(rawMap))
+            } catch {
+                return .error("The map was refused: \(error)")
+            }
+        }
+        let opened = try await transport.openFilm(path: path, map: map)
+        let film = opened.film
+
+        if film.isVideo {
+            struct VideoOpenPayload: Encodable {
+                let filmId: UUID
+                let kind: String
+                let segments: [VideoMapSegment]
+                let warnings: [VideoMapWarning]
+                let mappingVerified: Bool
+            }
+            return try encodeSuccess(
+                VideoOpenPayload(
+                    filmId: film.id,
+                    kind: "video",
+                    segments: film.video?.map?.segments ?? [],
+                    warnings: opened.warnings,
+                    mappingVerified: film.video?.mappingVerified ?? false
+                )
+            )
+        }
 
         let shotsMissingPreview = film.enabledShots
             .filter { $0.previewRev == nil }
@@ -684,16 +726,33 @@ public struct MCPToolDispatcher: Sendable {
     }
 
     private func handleBlenderLook(_ args: [String: JSONValue]) async throws -> MCPToolCallResult {
-        guard let shot = args["shot"]?.stringValue, !shot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .error("Missing required string parameter 'shot'.")
-        }
-        let frame = args["frame"]?.intValue
         let width = args["width"]?.intValue
-        let film = args["film"]?.stringValue
+        let request: BridgeLookRequest
+        if let rawSource = args["source"]?.objectValue {
+            guard let blend = rawSource["blend"]?.stringValue, !blend.isEmpty,
+                  let sourceFrame = rawSource["frame"]?.intValue
+            else {
+                return .error("'source' needs a 'blend' path and an integer 'frame'.")
+            }
+            request = BridgeLookRequest(
+                source: BridgeLookSource(
+                    blend: blend,
+                    scene: rawSource["scene"]?.stringValue,
+                    camera: rawSource["camera"]?.stringValue,
+                    frame: sourceFrame
+                ),
+                width: width
+            )
+        } else {
+            guard let shot = args["shot"]?.stringValue, !shot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .error("Pass either 'shot' or 'source'.")
+            }
+            request = BridgeLookRequest(
+                shot: shot, frame: args["frame"]?.intValue, width: width, film: args["film"]?.stringValue
+            )
+        }
 
-        let result = try await transport.bridgeLook(
-            BridgeLookRequest(shot: shot, frame: frame, width: width, film: film)
-        )
+        let result = try await transport.bridgeLook(request)
 
         var images: [(data: Data, mimeType: String)] = []
         if result.ok, !result.path.isEmpty, FileManager.default.fileExists(atPath: result.path) {

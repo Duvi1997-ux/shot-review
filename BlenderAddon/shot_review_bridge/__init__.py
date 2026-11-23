@@ -55,7 +55,7 @@ else:  # loaded as a single file (no package): load the sibling by path
 # Constants
 # ---------------------------------------------------------------------------
 
-BRIDGE_VERSION = "1.2.0"  # keep in step with blender_manifest.toml and ShotReviewInfo.bridgeVersion
+BRIDGE_VERSION = "1.3.0"  # keep in step with blender_manifest.toml and ShotReviewInfo.bridgeVersion
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT_RANGE = range(9520, 9530)  # 9520..9529 inclusive
 PUMP_INTERVAL_SECONDS = 0.05
@@ -2023,6 +2023,33 @@ def _handle_look(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     if scene is None:
         return 500, {"ok": False, "path": target, "error": "No active Blender scene."}
 
+    # An optional `scene` makes the look from that scene: the window's scene is switched for the look
+    # and put back in the finally block (like the frame and camera).
+    switched_window = None
+    orig_window_scene = None
+    target_scene_name = payload.get("scene")
+    if isinstance(target_scene_name, str) and target_scene_name.strip():
+        wanted_scene = bpy.data.scenes.get(target_scene_name.strip())
+        if wanted_scene is None:
+            return 404, {
+                "ok": False,
+                "path": target,
+                "source": "bridge",
+                "error": f"Scene '{target_scene_name.strip()}' not found.",
+            }
+        if wanted_scene is not scene:
+            switched_window = _find_override_kwargs(prefer_view3d=True).get("window")
+            if switched_window is None:
+                return 500, {
+                    "ok": False,
+                    "path": target,
+                    "source": "bridge",
+                    "error": "No Blender window to switch the scene in.",
+                }
+            orig_window_scene = switched_window.scene
+            switched_window.scene = wanted_scene
+            scene = wanted_scene
+
     render = scene.render
     img_settings = render.image_settings
 
@@ -2051,6 +2078,8 @@ def _handle_look(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     resolved_camera_name = orig_camera.name if orig_camera is not None else None
 
     override_kwargs = _find_override_kwargs(prefer_view3d=True)
+    if switched_window is not None:
+        override_kwargs["scene"] = scene
     view3d_region3d = None
     orig_view_perspective = None
     # Viewport Render draws whatever overlays the 3D view shows (grid, other
@@ -2213,6 +2242,12 @@ def _handle_look(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ):
             try:
                 restore()
+            except Exception:
+                pass
+        # Last: the scene shown in the window goes back to the one Duvan had.
+        if switched_window is not None:
+            try:
+                switched_window.scene = orig_window_scene
             except Exception:
                 pass
 

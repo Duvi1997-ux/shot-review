@@ -43,7 +43,12 @@ public struct HubClient: Sendable {
     }
 
     public func openFilm(path: String) async throws -> Film {
-        try await send(method: "POST", path: "/api/films/open", body: OpenFilmRequest(path: path))
+        try await openFilm(path: path, map: nil).film
+    }
+
+    /// Opens a `.blend` film or an exported film video (with its frame map, when Claude has one).
+    public func openFilm(path: String, map: VideoMap?) async throws -> OpenVideoResult {
+        try await send(method: "POST", path: "/api/films/open", body: OpenFilmRequest(path: path, map: map))
     }
 
     public func getFilm(id: UUID) async throws -> FilmDetailResponse {

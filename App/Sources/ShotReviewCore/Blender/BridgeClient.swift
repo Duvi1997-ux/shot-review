@@ -34,7 +34,7 @@ public protocol BridgeCommunicating: SnapshotProviding {
     /// Runs code and lets the bridge report which of `shots` the edit touched.
     func exec(bridge: BridgeRegistration, code: String, label: String, shots: [BridgeShotRef]) async throws -> BridgeExecResult
     func snapshot(bridge: BridgeRegistration, path: String) async throws -> BridgeSnapshotResult
-    func look(bridge: BridgeRegistration, camera: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult
+    func look(bridge: BridgeRegistration, camera: String?, scene: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult
     func save(bridge: BridgeRegistration) async throws -> BridgeSaveResult
     func shots(bridge: BridgeRegistration) async throws -> DetectedFilmInfo
 }
@@ -208,12 +208,14 @@ public actor BridgeClient: BridgeCommunicating {
     public func look(
         bridge: BridgeRegistration,
         camera: String?,
+        scene: String?,
         frame: Int,
         width: Int,
         path: String
     ) async throws -> BridgeLookResult {
         struct Payload: Encodable {
             let camera: String?
+            let scene: String?
             let frame: Int
             let width: Int
             let path: String
@@ -222,7 +224,7 @@ public actor BridgeClient: BridgeCommunicating {
             bridge: bridge,
             method: "POST",
             path: "/look",
-            body: Payload(camera: camera, frame: frame, width: width, path: path),
+            body: Payload(camera: camera, scene: scene, frame: frame, width: width, path: path),
             timeout: 120
         )
     }

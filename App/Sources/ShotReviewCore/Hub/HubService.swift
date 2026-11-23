@@ -87,9 +87,12 @@ public struct HubStatusResponse: Codable, Equatable, Sendable {
 
 public struct OpenFilmRequest: Codable, Equatable, Sendable {
     public let path: String
+    /// The frame map for an exported film video (ignored for a `.blend`).
+    public let map: VideoMap?
 
-    public init(path: String) {
+    public init(path: String, map: VideoMap? = nil) {
         self.path = path
+        self.map = map
     }
 }
 
@@ -1515,9 +1518,16 @@ public actor HubService {
             }
         }
 
-        let bridge = try await resolveBridge(
-            forFilmIdentifier: targetFilm?.mainBlendPath ?? filmIdentifier
-        )
+        let bridge: BridgeRegistration
+        if let videoFilm = targetFilm, videoFilm.isVideo {
+            // A video has no .blend of its own: the edit goes to the Blender that has the note's source open.
+            bridge = try await bridgeForVideoNote(noteId: noteId, in: videoFilm)
+            targetFilm = nil
+        } else {
+            bridge = try await resolveBridge(
+                forFilmIdentifier: targetFilm?.mainBlendPath ?? filmIdentifier
+            )
+        }
 
         if targetFilm == nil, !bridge.filepath.isEmpty {
             targetFilm = resolveFilm(bridge.filepath)
@@ -1596,7 +1606,7 @@ public actor HubService {
 
         // Append changed datablocks to the note when `noteId` is supplied.
         if let noteId, !result.changedDatablocks.isEmpty {
-            if let located = try? locateNote(filmId: targetFilm?.id, noteId: noteId) {
+            if let located = try? locateNote(filmId: nil, noteId: noteId) {
                 let noteFilm = films[located.filmIndex]
                 var notes = notesByFilm[noteFilm.id] ?? []
                 if notes.indices.contains(located.noteIndex) {
@@ -1626,6 +1636,58 @@ public actor HubService {
             URL(fileURLWithPath: FilmStore.absoluteBlendPath($0.blendFile, inFolder: film.folder))
                 .standardizedFileURL.path == target
         }
+    }
+
+    /// The bridge that has one of a video note's source `.blend` files open.
+    private func bridgeForVideoNote(noteId: UUID?, in film: Film) async throws -> BridgeRegistration {
+        let hint = "This is a video. Pass the note's source .blend path as 'film'."
+        guard let noteId, let located = try? locateNote(filmId: film.id, noteId: noteId) else {
+            throw HubServiceError.validationError(hint)
+        }
+        let sources = (notesByFilm[film.id] ?? [])[located.noteIndex].videoSources ?? []
+        guard !sources.isEmpty else { throw HubServiceError.validationError(hint) }
+        let bridges = await bridgeClient.listBridges()
+        for source in sources {
+            let blendPath = FilmStore.absoluteBlendPath(source.blend, inFolder: film.folder)
+            if let bridge = BridgeClient.match(in: bridges, forFilmPath: blendPath) { return bridge }
+        }
+        let name = URL(fileURLWithPath: sources[0].blend).lastPathComponent
+        throw HubServiceError.bridgeUnavailable("\(name) isn't open in Blender. Ask Duvan to open it, then try again.")
+    }
+
+    /// A quick look from a video's source `.blend`. Only a Blender that already has that file open can
+    /// answer: there is no fallback render, and Duvan's Blender is never asked to open anything.
+    public func bridgeLook(source: BridgeLookSource, width: Int? = nil) async throws -> BridgeLookResult {
+        let blendName = URL(fileURLWithPath: source.blend).lastPathComponent
+        let notOpen = HubServiceError.bridgeUnavailable("\(blendName) isn't open in Blender. Ask Duvan to open it, then look again.")
+        let bridges = await bridgeClient.listBridges()
+        guard source.blend.hasPrefix("/"), let bridge = BridgeClient.match(in: bridges, forFilmPath: source.blend) else {
+            throw notOpen
+        }
+        let resolvedWidth = max(160, min(3840, width ?? 1280))
+        let looksDir = AppPaths.looksDir(forMainBlendPath: source.blend)
+        try FileManager.default.createDirectory(at: looksDir, withIntermediateDirectories: true)
+        let outURL = AppPaths.lookPNGURL(
+            forMainBlendPath: source.blend,
+            shotName: source.scene ?? source.camera ?? "source",
+            frame: source.frame
+        )
+        let lookRes: BridgeLookResult
+        do {
+            lookRes = try await bridgeClient.look(
+                bridge: bridge, camera: source.camera, scene: source.scene,
+                frame: source.frame, width: resolvedWidth, path: outURL.path
+            )
+        } catch {
+            throw HubServiceError.bridgeUnavailable("Blender Bridge look failed (\(error.localizedDescription)).")
+        }
+        guard lookRes.ok, FileManager.default.fileExists(atPath: lookRes.path) else {
+            throw HubServiceError.bridgeUnavailable(lookRes.error ?? "Bridge look did not produce an image.")
+        }
+        return BridgeLookResult(
+            ok: true, path: lookRes.path, camera: lookRes.camera ?? source.camera,
+            frame: source.frame, width: resolvedWidth, source: "bridge"
+        )
     }
 
     public func bridgeLook(
@@ -1661,6 +1723,7 @@ public actor HubService {
                 let lookRes = try await bridgeClient.look(
                     bridge: bridge,
                     camera: shot.camera,
+                    scene: nil,
                     frame: resolvedFrame,
                     width: resolvedWidth,
                     path: outURL.path
@@ -1723,6 +1786,9 @@ public actor HubService {
         if let filmIdentifier, !filmIdentifier.isEmpty {
             let targetPath: String
             if let film = resolveFilm(filmIdentifier) {
+                if film.isVideo {
+                    throw HubServiceError.validationError("This is a video. Pass the note's source .blend path as 'film'.")
+                }
                 targetPath = film.mainBlendPath
             } else {
                 targetPath = filmIdentifier
@@ -3365,8 +3431,11 @@ public actor HubService {
 
             if request.method == "POST", segments == ["api", "films", "open"] {
                 let body = try decodeBody(OpenFilmRequest.self, from: request.body)
+                if VideoProbe.isVideoPath(body.path) {
+                    return .json(value: try await openVideo(at: body.path, map: body.map, focusUI: true))
+                }
                 let film = try await openFilm(at: body.path, focusUI: true)
-                return .json(value: film)
+                return .json(value: OpenVideoResult(film: film, warnings: []))
             }
 
             if request.method == "GET", segments.count == 3, segments[0] == "api", segments[1] == "films" {
@@ -3724,8 +3793,14 @@ public actor HubService {
 
             if request.method == "POST", segments == ["api", "bridge", "look"] {
                 let body = try decodeBody(BridgeLookRequest.self, from: request.body)
+                if let source = body.source {
+                    return .json(value: try await bridgeLook(source: source, width: body.width))
+                }
+                guard let shot = body.shot, !shot.isEmpty else {
+                    return .error(status: 400, message: "Pass either 'shot' or 'source'.")
+                }
                 let lookResult = try await bridgeLook(
-                    shotIdentifier: body.shot,
+                    shotIdentifier: shot,
                     frame: body.frame,
                     width: body.width,
                     filmIdentifier: body.film

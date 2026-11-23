@@ -25,7 +25,7 @@ public enum HubTransportError: Error, LocalizedError, Sendable {
 public protocol HubTransport: Sendable {
     func status() async throws -> HubStatusResponse
     func listFilms() async throws -> [Film]
-    func openFilm(path: String) async throws -> Film
+    func openFilm(path: String, map: VideoMap?) async throws -> OpenVideoResult
     func getFilm(id: UUID) async throws -> FilmDetailResponse
     func resolveFilm(_ identifier: String) async throws -> Film
     func listNotes(filmId: UUID, status: NoteStatus?) async throws -> [Note]
@@ -196,8 +196,8 @@ public struct HTTPHubTransport: HubTransport, Sendable {
         try await withHub { try await client.listFilms() }
     }
 
-    public func openFilm(path: String) async throws -> Film {
-        try await withHub { try await client.openFilm(path: path) }
+    public func openFilm(path: String, map: VideoMap?) async throws -> OpenVideoResult {
+        try await withHub { try await client.openFilm(path: path, map: map) }
     }
 
     public func getFilm(id: UUID) async throws -> FilmDetailResponse {
@@ -283,8 +283,11 @@ public struct InProcessHubTransport: HubTransport, Sendable {
         await hub.getFilms()
     }
 
-    public func openFilm(path: String) async throws -> Film {
-        try await hub.openFilm(at: path, focusUI: true)
+    public func openFilm(path: String, map: VideoMap?) async throws -> OpenVideoResult {
+        if VideoProbe.isVideoPath(path) {
+            return try await hub.openVideo(at: path, map: map, focusUI: true)
+        }
+        return OpenVideoResult(film: try await hub.openFilm(at: path, focusUI: true), warnings: [])
     }
 
     public func getFilm(id: UUID) async throws -> FilmDetailResponse {
@@ -356,8 +359,14 @@ public struct InProcessHubTransport: HubTransport, Sendable {
     }
 
     public func bridgeLook(_ request: BridgeLookRequest) async throws -> BridgeLookResult {
-        try await hub.bridgeLook(
-            shotIdentifier: request.shot,
+        if let source = request.source {
+            return try await hub.bridgeLook(source: source, width: request.width)
+        }
+        guard let shot = request.shot, !shot.isEmpty else {
+            throw HubServiceError.validationError("Pass either 'shot' or 'source'.")
+        }
+        return try await hub.bridgeLook(
+            shotIdentifier: shot,
             frame: request.frame,
             width: request.width,
             filmIdentifier: request.film

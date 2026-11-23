@@ -100,7 +100,7 @@ private actor LRBridge: BridgeCommunicating {
         return BridgeSnapshotResult(ok: true, path: path)
     }
 
-    func look(bridge: BridgeRegistration, camera: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
+    func look(bridge: BridgeRegistration, camera: String?, scene: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
         BridgeLookResult(ok: true, path: path)
     }
 

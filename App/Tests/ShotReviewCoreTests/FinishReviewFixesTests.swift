@@ -104,7 +104,7 @@ private actor FRBridge: BridgeCommunicating {
         BridgeSnapshotResult(ok: false, path: path)
     }
 
-    func look(bridge: BridgeRegistration, camera: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
+    func look(bridge: BridgeRegistration, camera: String?, scene: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
         BridgeLookResult(ok: true, path: path)
     }
 
@@ -140,7 +140,7 @@ private struct HeldReplyTransport: HubTransport {
 
     func status() async throws -> HubStatusResponse { try await inner.status() }
     func listFilms() async throws -> [Film] { try await inner.listFilms() }
-    func openFilm(path: String) async throws -> Film { try await inner.openFilm(path: path) }
+    func openFilm(path: String, map: VideoMap?) async throws -> OpenVideoResult { try await inner.openFilm(path: path, map: map) }
     func getFilm(id: UUID) async throws -> FilmDetailResponse { try await inner.getFilm(id: id) }
     func resolveFilm(_ identifier: String) async throws -> Film { try await inner.resolveFilm(identifier) }
     func listNotes(filmId: UUID, status: NoteStatus?) async throws -> [Note] { try await inner.listNotes(filmId: filmId, status: status) }

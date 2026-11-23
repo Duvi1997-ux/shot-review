@@ -474,6 +474,7 @@ class _MockScreen:
 class _MockWindow:
     def __init__(self, screen: _MockScreen) -> None:
         self.screen = screen
+        self.scene: Any = None
 
 
 def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.blend") -> tuple[Any, Any, dict[str, Any]]:
@@ -514,6 +515,7 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
     view3d_area = _MockArea("VIEW_3D")
     screen = _MockScreen([_MockArea("PROPERTIES"), view3d_area])
     window = _MockWindow(screen)
+    window.scene = scene
 
     class _MockHandlers:
         def __init__(self) -> None:
@@ -581,9 +583,17 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
 
     class _MockContext:
         def __init__(self) -> None:
-            self.scene = scene
             self.window_manager = _MockWindowManager()
             self.view_layer = _MockViewLayer()
+
+        # Like Blender: the context scene is the one shown in the window.
+        @property
+        def scene(self) -> Any:
+            return window.scene
+
+        @scene.setter
+        def scene(self, value: Any) -> None:
+            window.scene = value
 
         @contextlib.contextmanager
         def temp_override(self, **kwargs: Any):
@@ -860,7 +870,7 @@ def test_manifest_and_zip() -> None:
 
     assert manifest["schema_version"] == "1.0.0"
     assert manifest["id"] == "shot_review_bridge"
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.3.0"
     init_text = INIT_PATH.read_text(encoding="utf-8")
     assert f'BRIDGE_VERSION = "{manifest["version"]}"' in init_text, "BRIDGE_VERSION must match the manifest"
     assert manifest["name"] == "Shot Review Bridge"
@@ -1256,6 +1266,7 @@ result = {"new_z": cam.location[2]}
             regression_b7_change_tracking(mod, mock_bpy, request, token2, recorder)
             regression_b12_session_guard(mod, mock_bpy, request, token2, recorder, work_dir)
             regression_b9_b14_look(mod, mock_bpy, request, token2, recorder, work_dir)
+            regression_look_scene(mock_bpy, request, token2, recorder, work_dir)
             regression_s3_http_limits(mod, token2)
 
             # 12) unregister() cleans up bridges/<pid>.json and shuts down server
@@ -1562,6 +1573,39 @@ def regression_b9_b14_look(mod: Any, mock_bpy: Any, request: Any, token: str, re
     img.media_type = "IMAGE"
     img.color_mode = "RGBA"
     print("    ✓ B9 /look with a video output, B14 camera set after frame_set (test: regression_b9_b14_look)")
+
+
+def regression_look_scene(mock_bpy: Any, request: Any, token: str, recorder: dict[str, Any], work_dir: Path) -> None:
+    """Bridge 1.3.0: /look with `scene` looks from that scene and puts the window's scene back."""
+    first = mock_bpy.context.scene
+    cam_b = _MockObject("Cam_other", "CAMERA", _MockCameraData("Cam_other", 50.0), (1, 1, 1))
+    second = _MockScene("Scene.002", frame_start=1, frame_end=40, camera=cam_b)
+    second.objects.append(cam_b)
+    mock_bpy.data.objects.append(cam_b)
+    mock_bpy.data.scenes.append(second)
+    look_path = str(work_dir / "looks" / "scene2_f12.png")
+    try:
+        frame_before = second.frame_current
+        status, res = request(
+            "POST", "/look", token=token,
+            body={"scene": "Scene.002", "camera": "Cam_other", "frame": 12, "width": 640, "path": look_path},
+        )
+        assert status == 200 and res["ok"] is True, res
+        gl = recorder["opengl_calls"][-1]
+        assert gl["camera"] == "Cam_other" and gl["frame"] == 12, gl
+        assert Path(look_path).read_bytes() == TINY_PNG
+        # The active scene is back, and the second scene kept its own frame and camera.
+        assert mock_bpy.context.scene is first
+        assert second.frame_current == frame_before and second.camera is cam_b
+
+        status, res = request("POST", "/look", token=token, body={"scene": "NoSuchScene", "path": look_path})
+        assert status == 404 and res["ok"] is False and "NoSuchScene" in res["error"], res
+        assert mock_bpy.context.scene is first
+    finally:
+        mock_bpy.data.scenes.remove(second)
+        mock_bpy.data.objects.remove(cam_b)
+        mock_bpy.context.scene = first
+    print("    ✓ /look with a scene switches the window scene for the look and restores it (test: regression_look_scene)")
 
 
 def regression_s3_http_limits(mod: Any, token: str) -> None:

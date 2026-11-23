@@ -91,7 +91,7 @@ private actor M4MockBridge: BridgeCommunicating {
         return BridgeSnapshotResult(ok: true, path: path)
     }
 
-    func look(bridge: BridgeRegistration, camera: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
+    func look(bridge: BridgeRegistration, camera: String?, scene: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult {
         lastLookRequest = (camera, frame, width, path)
         let url = URL(fileURLWithPath: path)
         try writeTestPNG(width: lookDimensions.width, height: lookDimensions.height, rgb: (220, 140, 60), to: url)

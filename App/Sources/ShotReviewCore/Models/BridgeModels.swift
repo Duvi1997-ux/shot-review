@@ -173,14 +173,33 @@ public struct BridgeSnapshotResult: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Where a `blender_look` for an exported video should look: a `.blend` that must already be open in
+/// Blender, with an optional scene and camera, at a Blender frame.
+public struct BridgeLookSource: Codable, Equatable, Hashable, Sendable {
+    public var blend: String
+    public var scene: String?
+    public var camera: String?
+    public var frame: Int
+
+    public init(blend: String, scene: String? = nil, camera: String? = nil, frame: Int) {
+        self.blend = blend
+        self.scene = scene
+        self.camera = camera
+        self.frame = frame
+    }
+}
+
 public struct BridgeLookRequest: Codable, Equatable, Hashable, Sendable {
-    public var shot: String
+    /// A shot of a `.blend` film. Exactly one of `shot` and `source` is given.
+    public var shot: String?
+    public var source: BridgeLookSource?
     public var frame: Int?
     public var width: Int?
     public var film: String?
 
-    public init(shot: String, frame: Int? = nil, width: Int? = nil, film: String? = nil) {
+    public init(shot: String? = nil, source: BridgeLookSource? = nil, frame: Int? = nil, width: Int? = nil, film: String? = nil) {
         self.shot = shot
+        self.source = source
         self.frame = frame
         self.width = width
         self.film = film

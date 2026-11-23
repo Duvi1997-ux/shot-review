@@ -283,6 +283,69 @@ def seed_sandbox_film(data_dir: Path, film_dir: Path, blend_path: Path) -> tuple
     return film_id, sh010_id
 
 
+def run_video_open_test(binary: Path, repo_root: Path) -> None:
+    """`shot_open` with an exported film video and an inline map: kind video, sidecar written."""
+    ffmpeg = shutil.which("ffmpeg") or next(
+        (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if Path(p).exists()), None
+    )
+    if ffmpeg is None:
+        print("    [skip] shot_open for a video: ffmpeg not found (needed to make a tiny test movie)")
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="shotreview-mcp-video-"))
+    try:
+        film_dir = tmp_dir / "Films"
+        film_dir.mkdir(parents=True)
+        video = film_dir / "Voltik_test_v1.mp4"
+        made = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48:r=24",
+             "-frames:v", "12", "-pix_fmt", "yuv420p", str(video)],
+            capture_output=True, text=True, check=False,
+        )
+        assert made.returncode == 0 and video.exists(), f"ffmpeg failed: {made.stderr}"
+        blends = []
+        for name in ("S4L.blend", "ONER_final.blend"):
+            (film_dir / name).write_bytes(b"")
+            blends.append(str(film_dir / name))
+
+        env = os.environ.copy()
+        env["SHOTREVIEW_DATA_DIR"] = str(tmp_dir / "AppSupport")
+        env["SHOTREVIEW_SCRIPTS_DIR"] = str(repo_root / "Tools")
+        env["SHOTREVIEW_NO_AUTOLAUNCH"] = "1"
+        env["TMPDIR"] = "/tmp"
+
+        movie_map = {
+            "version": 1,
+            "segments": [
+                {"name": "S4L", "videoStart": 1, "videoEnd": 6,
+                 "sources": [{"blend": blends[0], "scene": "Scene", "blendStart": 1}]},
+                {"name": "ONER", "videoStart": 7, "videoEnd": 12,
+                 "sources": [{"blend": blends[1], "blendStart": 400}]},
+            ],
+        }
+        client = MCPStdioClient([str(binary), "--in-process-hub"], env=env)
+        try:
+            run_protocol_handshake(client)
+            res = client.call_tool("shot_open", {"path": str(video), "map": movie_map})
+            payload = json.loads(res["content"][0]["text"])
+            assert payload["kind"] == "video", payload
+            assert len(payload["segments"]) == 2, payload
+            assert payload["mappingVerified"] is True, payload
+            assert payload.get("queuedPreviewJobs") is None, payload
+            sidecar = film_dir / "Voltik_test_v1.shotmap.json"
+            assert sidecar.exists(), "shot_open did not write the .shotmap.json sidecar"
+            assert json.loads(sidecar.read_text())["segments"][1]["name"] == "ONER"
+
+            bad = client.request("tools/call", {"name": "shot_open", "arguments": {
+                "path": str(video), "map": {"version": 1, "segments": []}}})
+            assert bad["result"].get("isError") is True, bad
+        finally:
+            client.close()
+        print("    [ok] shot_open for a video (kind video, 2 segments, sidecar written, bad map refused)")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def run_sandbox_tests(binary: Path, repo_root: Path, with_blender: bool = False) -> None:
     print("==> Running sandboxed --in-process-hub MCP tests...")
 
@@ -291,6 +354,8 @@ def run_sandbox_tests(binary: Path, repo_root: Path, with_blender: bool = False)
     assert ver.returncode == 0, f"--version failed: {ver.stderr}"
     assert ver.stdout.strip() == "shotreview-mcp 1.0.0", f"Unexpected version output: {ver.stdout!r}"
     print("    [ok] --version")
+
+    run_video_open_test(binary, repo_root)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="shotreview-mcp-test-"))
     try:

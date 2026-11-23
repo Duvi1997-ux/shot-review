@@ -282,7 +282,7 @@ struct ShotReviewCoreTests {
         let openBody = try encoder.encode(OpenFilmRequest(path: mainBlendURL.path))
         let openResp = await hub.handleHTTPRequest(makeReq(method: "POST", path: "/api/films/open", body: openBody))
         #expect(openResp.statusCode == 200)
-        let opened = try decoder.decode(Film.self, from: openResp.body)
+        let opened = try decoder.decode(OpenVideoResult.self, from: openResp.body).film
         #expect(opened.name == "TestFilm")
         #expect(opened.fps == 24)
         #expect(opened.fpsBase == 1.001)
