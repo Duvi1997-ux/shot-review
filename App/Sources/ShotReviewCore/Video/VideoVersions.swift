@@ -1,0 +1,129 @@
+import CoreGraphics
+import Foundation
+
+/// A note written on an older version of a video, as it appears on the newer version: the same note
+/// (it stays in its owner's notes.json), the frame of the newer video that shows the same picture.
+public struct CarriedNote: Equatable, Sendable {
+    public let note: Note
+    public let ownerFilmId: UUID
+    public let displayVideoFrame: Int
+    /// "v1": the trailing `_v<N>` of the owner's file name, else the owner's name.
+    public let fromLabel: String
+
+    public init(note: Note, ownerFilmId: UUID, displayVideoFrame: Int, fromLabel: String) {
+        self.note = note
+        self.ownerFilmId = ownerFilmId
+        self.displayVideoFrame = displayVideoFrame
+        self.fromLabel = fromLabel
+    }
+}
+
+public enum VideoVersions {
+    /// Statuses that still matter on the next version: Claude's fix to check, or work not finished.
+    /// Approved, won't-fix, noted and draft notes stay behind.
+    static let carriedStatuses: Set<NoteStatus> = [.fixed, .sent, .working, .question, .reopened]
+
+    /// The trailing `_v<N>` of a file stem: its base and "v<N>".
+    static func versionSplit(_ stem: String) -> (base: String, label: String)? {
+        guard let range = stem.range(of: #"_v\d+$"#, options: .regularExpression) else { return nil }
+        let base = String(stem[..<range.lowerBound])
+        guard !base.isEmpty else { return nil }
+        return (base, String(stem[stem.index(after: range.lowerBound)...]))
+    }
+
+    static func stem(of film: Film) -> String {
+        URL(fileURLWithPath: film.mainBlendPath).deletingPathExtension().lastPathComponent
+    }
+
+    static func label(of film: Film) -> String {
+        versionSplit(stem(of: film))?.label ?? film.name
+    }
+
+    /// Videos linked by `previousFilmId` form one group, oldest first. Other films and unlinked videos
+    /// are left out or stay alone; group order follows the first member's place in `films`.
+    public static func groups(_ films: [Film]) -> [[Film]] {
+        let videos = films.filter(\.isVideo)
+        let byId = Dictionary(videos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        var parent: [UUID: UUID] = [:]
+        func root(_ id: UUID) -> UUID {
+            var current = id
+            while let next = parent[current], next != current { current = next }
+            return current
+        }
+        for film in videos {
+            guard let prev = film.video?.previousFilmId, byId[prev] != nil else { continue }
+            let a = root(film.id), b = root(prev)
+            if a != b { parent[a] = b }
+        }
+
+        func depth(_ film: Film) -> Int {
+            var seen: Set<UUID> = [film.id]
+            var count = 0
+            var current = film
+            while let prev = current.video?.previousFilmId, let next = byId[prev], seen.insert(next.id).inserted {
+                count += 1
+                current = next
+            }
+            return count
+        }
+
+        var order: [UUID] = []
+        var members: [UUID: [Film]] = [:]
+        for film in videos {
+            let r = root(film.id)
+            if members[r] == nil { order.append(r) }
+            members[r, default: []].append(film)
+        }
+        return order.map { id in
+            (members[id] ?? []).enumerated().sorted { l, r in
+                let dl = depth(l.element), dr = depth(r.element)
+                return dl != dr ? dl < dr : l.offset < r.offset
+            }.map(\.element)
+        }
+    }
+
+    /// "Voltik_test · v1, v2" for linked versions; a lone video keeps its own name.
+    public static func displayName(_ group: [Film]) -> String {
+        guard let first = group.first else { return "" }
+        guard group.count > 1 else { return first.name }
+        let base = versionSplit(stem(of: first))?.base ?? first.name
+        return "\(base) · \(group.map(label(of:)).joined(separator: ", "))"
+    }
+
+    /// The video frame of `film` that shows what `note` showed: the frame the note was carried to, else
+    /// the same picture found through the note's sources in `film`'s map, else the same frame number
+    /// (kept inside the video).
+    public static func matchingFrame(for note: Note, in film: Film) -> Int {
+        if note.shownOnFilmId == film.id, let frame = note.shownOnVideoFrame { return frame }
+        if let map = film.video?.map {
+            for source in note.videoSources ?? [] {
+                if let frame = VideoSourceResolver.videoFrame(for: source, in: map) { return frame }
+            }
+        }
+        let count = film.video?.info.frameCount ?? 0
+        return count > 0 ? min(max(1, note.blendFrame), count) : max(1, note.blendFrame)
+    }
+}
+
+public enum VideoFixComparison {
+    /// Before: the exact frame of the owner's video the note was written on. After: the matching frame of
+    /// the newer version (nil when there is none). A missing or unreadable video throws, never a stand-in.
+    public static func images(note: Note, owner: Film, shownOn: Film?) async throws -> (before: CGImage, after: CGImage?) {
+        let before = try await frame(of: owner, videoFrame: note.blendFrame)
+        guard let shownOn else { return (before, nil) }
+        let after = try await frame(of: shownOn, videoFrame: VideoVersions.matchingFrame(for: note, in: shownOn))
+        return (before, after)
+    }
+
+    private static func frame(of film: Film, videoFrame: Int) async throws -> CGImage {
+        let url = URL(fileURLWithPath: film.mainBlendPath)
+        guard let info = film.video?.info,
+              FileManager.default.fileExists(atPath: url.path),
+              let image = try? await VideoProbe.frameImage(url, videoFrame: videoFrame, info: info)
+        else {
+            throw NoteImageCompositorError.videoUnavailable(url)
+        }
+        return image
+    }
+}

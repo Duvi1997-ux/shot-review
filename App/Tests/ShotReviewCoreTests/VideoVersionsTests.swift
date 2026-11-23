@@ -1,0 +1,279 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+@testable import ShotReviewCore
+import Testing
+
+private struct VVNoDetector: ShotDetecting {
+    func detect(blendPath: String, blenderPath: String) async throws -> DetectedFilmInfo {
+        throw HubServiceError.validationError("detector called for \(blendPath)")
+    }
+}
+
+/// Colour movies are built once per frame count and copied into each test's own folders.
+private actor VVMovieCache {
+    static let shared = VVMovieCache()
+    private var urls: [Int: URL] = [:]
+    func movie(frames: Int) async throws -> URL {
+        if let url = urls[frames] { return url }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VideoVersionsTests-shared-\(UUID().uuidString)", isDirectory: true)
+        let made = try await VideoTestFixtures.makeColorMovie(frames: frames, fps: 24, fpsBase: 1.001, in: dir)
+        urls[frames] = made
+        return made
+    }
+}
+
+/// v1 lives in `Films/test_v1/`, v2 in `Films/test_v2/`. Frame n of either movie has red n * 20.
+private struct VVFixture {
+    let root: URL
+    let hub: HubService
+    let v1: URL
+    let v2: URL
+    let oner: URL
+    let other: URL
+
+    static let previousPath = "../test_v1/Voltik_test_v1.mov"
+
+    static func make(v1Frames: Int = 10, v2Frames: Int = 10) async throws -> VVFixture {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VideoVersionsTests-\(UUID().uuidString)", isDirectory: true)
+        let films = root.appendingPathComponent("Films", isDirectory: true)
+        let dir1 = films.appendingPathComponent("test_v1", isDirectory: true)
+        let dir2 = films.appendingPathComponent("test_v2", isDirectory: true)
+        for dir in [dir1, dir2] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let v1 = dir1.appendingPathComponent("Voltik_test_v1.mov")
+        let v2 = dir2.appendingPathComponent("Voltik_test_v2.mov")
+        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: v1Frames), to: v1)
+        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: v2Frames), to: v2)
+        let oner = films.appendingPathComponent("ONER_final.blend")
+        let other = films.appendingPathComponent("OTHER.blend")
+        try Data().write(to: oner)
+        try Data().write(to: other)
+        let hub = HubService(
+            paths: AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: VVNoDetector(),
+            portRange: 0...0,
+            trashItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        await hub.loadStateWithoutHTTP(startRenderProcessing: false)
+        return VVFixture(root: root, hub: hub, v1: v1, v2: v2, oner: oner, other: other)
+    }
+
+    /// ONER is the whole video; blend frame = video frame.
+    func map1(previous: String? = nil) -> VideoMap {
+        VideoMap(previous: previous, segments: [
+            VideoMapSegment(name: "ONER", videoStart: 1, videoEnd: 10, sources: [VideoMapSource(blend: oner.path, blendStart: 1)]),
+        ])
+    }
+
+    /// In v2 ONER moved two frames later: blend frame 3 is video frame 5.
+    func map2(previous: String? = VVFixture.previousPath) -> VideoMap {
+        VideoMap(previous: previous, segments: [
+            VideoMapSegment(name: "A", videoStart: 1, videoEnd: 4, sources: [VideoMapSource(blend: other.path, blendStart: 1)]),
+            VideoMapSegment(name: "ONER", videoStart: 5, videoEnd: 10, sources: [VideoMapSource(blend: oner.path, blendStart: 3)]),
+        ])
+    }
+
+    /// A v2 map that no longer has ONER at all.
+    func mapWithoutOner() -> VideoMap {
+        VideoMap(previous: VVFixture.previousPath, segments: [
+            VideoMapSegment(name: "A", videoStart: 1, videoEnd: 6, sources: [VideoMapSource(blend: other.path, blendStart: 1)]),
+        ])
+    }
+
+    func openV1(map: VideoMap? = nil) async throws -> Film {
+        try await hub.openVideo(at: v1.path, map: map ?? map1()).film
+    }
+
+    func openV2(map: VideoMap? = nil) async throws -> OpenVideoResult {
+        try await hub.openVideo(at: v2.path, map: map ?? map2())
+    }
+
+    /// A note on v1's ONER at `frame`, in `status`.
+    @discardableResult
+    func note(_ film: Film, frame: Int = 3, status: NoteStatus, text: String = "fix") async throws -> Note {
+        let shot = film.shots.first { $0.name == "ONER" }!
+        let note = try await hub.createNote(filmId: film.id, shotId: shot.id, blendFrame: frame, filmFrame: frame, text: text)
+        guard status != .draft else { return note }
+        let reply = (status == .fixed || status == .approved) ? "done" : nil
+        return try await hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: status, reply: reply))
+    }
+}
+
+private func loadImage(_ path: String) throws -> CGImage {
+    let source = try #require(CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil))
+    return try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+}
+
+private func frameShown(_ image: CGImage) -> Int {
+    VideoTestFixtures.frameNumber(fromRed: VideoTestFixtures.centreRed(of: image))
+}
+
+@Suite("Video versions")
+struct VideoVersionsTests {
+    @Test func testPreviousLinksVersions() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let result = try await f.openV2()
+        #expect(result.film.video?.previousFilmId == v1.id)
+        #expect(!result.warnings.contains { $0.code == "previousIgnored" })
+        #expect(await f.hub.getFilm(id: result.film.id)?.video?.previousFilmId == v1.id)
+    }
+
+    @Test func testPreviousToUnknownVideoIsIgnored() async throws {
+        let f = try await VVFixture.make()
+        // v1 exists on disk but was never opened: it has no Shot Review data, so it is not linked.
+        let result = try await f.openV2()
+        #expect(result.film.video?.previousFilmId == nil)
+        #expect(result.warnings.contains { $0.code == "previousIgnored" })
+        #expect(result.film.video?.mappingVerified == false)
+    }
+
+    @Test func testCarriedNotesUseMatchingFrame() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        let carried = await f.hub.carriedNotes(for: v2.id)
+        #expect(carried.map(\.note.id) == [note.id])
+        #expect(carried.first?.displayVideoFrame == 5)
+        #expect(carried.first?.ownerFilmId == v1.id)
+        #expect(carried.first?.fromLabel == "v1")
+        #expect(await f.hub.carriedNotes(for: v1.id).isEmpty)
+    }
+
+    @Test func testCarriedNotesFallBackToSameVideoFrame() async throws {
+        let f = try await VVFixture.make(v2Frames: 6)
+        let v1 = try await f.openV1()
+        let early = try await f.note(v1, frame: 3, status: .fixed)
+        let late = try await f.note(v1, frame: 9, status: .fixed)
+        let v2 = try await f.openV2(map: f.mapWithoutOner()).film
+        let carried = await f.hub.carriedNotes(for: v2.id)
+        let byId = Dictionary(uniqueKeysWithValues: carried.map { ($0.note.id, $0.displayVideoFrame) })
+        #expect(byId[early.id] == 3)
+        #expect(byId[late.id] == 6, "frame 9 is past the 6-frame v2 and stays inside it")
+    }
+
+    @Test func testApprovedNotesAreNotCarried() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        var kept: Set<UUID> = []
+        for status in [NoteStatus.fixed, .sent, .working, .question, .reopened] {
+            kept.insert(try await f.note(v1, status: status).id)
+        }
+        for status in [NoteStatus.approved, .wontfix, .noted, .draft] {
+            try await f.note(v1, status: status)
+        }
+        let v2 = try await f.openV2().film
+        let carried = await f.hub.carriedNotes(for: v2.id)
+        #expect(Set(carried.map(\.note.id)) == kept)
+        #expect(carried.count == 5)
+    }
+
+    @Test func testReopenOnNewerVersionRecordsFrame() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        let reopened = try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id, reply: "still too dark")
+        #expect(reopened.id == note.id)
+        #expect(reopened.status == .reopened)
+        #expect(reopened.shownOnFilmId == v2.id)
+        #expect(reopened.shownOnVideoFrame == 5)
+        // Still the owner's note, and nothing was copied to v2.
+        let stored = try #require(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id })
+        #expect(stored.status == .reopened && stored.shownOnVideoFrame == 5)
+        #expect(stored.replies.last?.text == "still too dark")
+        #expect(await f.hub.getNotes(filmId: v2.id).isEmpty)
+        // A note that is not carried here cannot be reopened.
+        await #expect(throws: HubServiceError.self) {
+            _ = try await f.hub.reopenCarriedNote(noteId: UUID(), onFilmId: v2.id)
+        }
+    }
+
+    @Test func testSendOnNewerVersionIncludesCarried() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+
+        let response = try await f.hub.sendNotes(filmId: v2.id)
+        #expect(response.sentNotes.map(\.id) == [note.id])
+        let images = try #require(response.imagePaths[note.id.uuidString])
+        #expect(frameShown(try loadImage(images.cleanPath)) == 5, "v2's frame 5, not v1's frame 3")
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .sent)
+
+        // Claude's shot_wait on v2 receives it, described by v2.
+        let wait = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(wait.notes.map(\.id) == [note.id])
+        let context = try #require(wait.videoContext?[note.id.uuidString])
+        #expect(context.videoPath == f.v2.path)
+        #expect(context.videoFrame == 5)
+        #expect(context.sources.first?.blendFrame == 3)
+        #expect(wait.noteImagePaths[note.id.uuidString]?.cleanPath == images.cleanPath)
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .working)
+
+        // Nothing is sent twice.
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.isEmpty)
+    }
+
+    @Test func testPreviousPointingToSelfIsIgnored() async throws {
+        let f = try await VVFixture.make()
+        let result = try await f.openV2(map: f.map2(previous: "Voltik_test_v2.mov"))
+        #expect(result.film.video?.previousFilmId == nil)
+        #expect(result.warnings.contains { $0.code == "previousIgnored" })
+
+        // A loop: v2 follows v1, so v1 may not follow v2 back.
+        let v1 = try await f.openV1()
+        let v2 = try await f.openV2().film
+        #expect(v2.video?.previousFilmId == v1.id)
+        let back = try await f.openV1(map: f.map1(previous: "../test_v2/Voltik_test_v2.mov"))
+        #expect(back.video?.previousFilmId == nil)
+        #expect(await f.hub.getFilm(id: v1.id)?.video?.warnings.contains { $0.code == "previousIgnored" } == true)
+        #expect(await f.hub.carriedNotes(for: v1.id).isEmpty)
+    }
+
+    @Test func testGroupsAndDisplayName() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let v2 = try await f.openV2().film
+        let lone = f.root.appendingPathComponent("Films/Lone.mov")
+        try FileManager.default.copyItem(at: f.v1, to: lone)
+        let loneFilm = try await f.hub.openVideo(at: lone.path, map: nil).film
+
+        let films = await f.hub.getFilms()
+        // Passed newest first: the group still lists oldest first.
+        let groups = VideoVersions.groups([loneFilm, v2, v1] .compactMap { film in films.first { $0.id == film.id } })
+        #expect(groups.count == 2)
+        #expect(groups[0].map(\.name) == ["Lone"])
+        #expect(groups[1].map(\.id) == [v1.id, v2.id])
+        #expect(VideoVersions.displayName(groups[1]) == "Voltik_test · v1, v2")
+        #expect(VideoVersions.displayName(groups[0]) == "Lone")
+    }
+
+    @Test func testFixComparisonBeforeOnly() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let comparison = try await VideoFixComparison.images(note: note, owner: v1, shownOn: nil)
+        #expect(frameShown(comparison.before) == 3)
+        #expect(comparison.after == nil)
+    }
+
+    @Test func testFixComparisonBeforeAndAfter() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        let comparison = try await VideoFixComparison.images(note: note, owner: v1, shownOn: v2)
+        #expect(frameShown(comparison.before) == 3)
+        #expect(frameShown(try #require(comparison.after)) == 5)
+
+        try FileManager.default.removeItem(at: f.v2)
+        await #expect(throws: NoteImageCompositorError.self) {
+            _ = try await VideoFixComparison.images(note: note, owner: v1, shownOn: v2)
+        }
+    }
+}
