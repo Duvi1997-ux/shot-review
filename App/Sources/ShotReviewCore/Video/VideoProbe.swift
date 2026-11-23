@@ -51,13 +51,15 @@ public enum VideoProbe {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoProbeError.noVideoTrack
         }
-        let (minDuration, nominalRate, naturalSize, transform, duration) = try await (
+        // The video track's own range, not the asset's: a longer audio track or an edit list must not add frames.
+        let (minDuration, nominalRate, naturalSize, transform, trackRange) = try await (
             track.load(.minFrameDuration),
             track.load(.nominalFrameRate),
             track.load(.naturalSize),
             track.load(.preferredTransform),
-            asset.load(.duration)
+            track.load(.timeRange)
         )
+        let duration = trackRange.duration
         let frameDuration = try resolveFrameDuration(minDuration: minDuration, nominalRate: nominalRate)
 
         let fps = max(1, Int((Double(frameDuration.timescale) / Double(frameDuration.value)).rounded()))
@@ -87,13 +89,19 @@ public enum VideoProbe {
         let rate = RationalFrameRate(fps: info.fps, fpsBase: info.fpsBase)
         let frameDuration = rate.frameDuration
 
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw VideoProbeError.noVideoTrack
+        }
+        let trackStart = try await track.load(.timeRange).start
+
+        let generator = AVAssetImageGenerator(asset: asset)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         generator.appliesPreferredTrackTransform = true
 
         // Aim half a frame into the frame so rounding can never land on its neighbour.
-        let start = CMTimeMultiply(frameDuration, multiplier: Int32(videoFrame - 1))
+        let start = CMTimeAdd(trackStart, CMTimeMultiply(frameDuration, multiplier: Int32(videoFrame - 1)))
         let time = CMTimeAdd(start, CMTimeMultiplyByRatio(frameDuration, multiplier: 1, divisor: 2))
         return try await generator.image(at: time).image
     }

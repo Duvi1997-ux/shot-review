@@ -51,4 +51,36 @@ enum VideoTestFixtures {
         }
         return Int(pixel[0])
     }
+
+    /// Like `makeColorMovie`, but the file also carries a silent audio track `audioSeconds` long, so the
+    /// asset's duration is longer than the video track's. Used to prove frame counts come from the video track.
+    static func makeColorMovieWithLongAudio(
+        frames: Int, fps: Int, fpsBase: Double, audioSeconds: Double, in dir: URL
+    ) async throws -> URL {
+        let video = try await makeColorMovie(frames: frames, fps: fps, fpsBase: fpsBase, in: dir)
+        let audioURL = dir.appendingPathComponent("silence_\(UUID().uuidString).caf")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let length = AVAudioFrameCount(audioSeconds * 44_100)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length)!
+        buffer.frameLength = length
+        try file.write(from: buffer)
+
+        let videoAsset = AVURLAsset(url: video)
+        let audioAsset = AVURLAsset(url: audioURL)
+        let composition = AVMutableComposition()
+        let sourceVideo = try await videoAsset.loadTracks(withMediaType: .video)[0]
+        let sourceAudio = try await audioAsset.loadTracks(withMediaType: .audio)[0]
+        let videoRange = try await sourceVideo.load(.timeRange)
+        let audioRange = try await sourceAudio.load(.timeRange)
+        try composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)!
+            .insertTimeRange(videoRange, of: sourceVideo, at: .zero)
+        try composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!
+            .insertTimeRange(audioRange, of: sourceAudio, at: .zero)
+
+        let out = dir.appendingPathComponent("with_audio_\(UUID().uuidString).mov")
+        let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough)!
+        try await session.export(to: out, as: .mov)
+        return out
+    }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 @testable import ShotReviewCore
 import Testing
@@ -25,17 +26,42 @@ struct VideoProbeTests {
         }
     }
 
-    @Test func frameImageIsExactFrame() async throws {
+    /// Decodes every frame and checks it is exactly frame n. H.264 shifts red by about +10, so a neighbouring
+    /// frame would read 10 away from the expected value after removing the shift (half a step): round to a frame.
+    private func expectExactFrames(fps: Int, fpsBase: Double) async throws {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = try await VideoTestFixtures.makeColorMovie(frames: 10, fps: 24, fpsBase: 1.001, in: dir)
+        let url = try await VideoTestFixtures.makeColorMovie(frames: 10, fps: fps, fpsBase: fpsBase, in: dir)
         let info = try await VideoProbe.probe(url)
+        var reds: [Int] = []
         for frame in 1...10 {
             let image = try await VideoProbe.frameImage(url, videoFrame: frame, info: info)
             let red = VideoTestFixtures.centreRed(of: image)
-            // H.264 colour conversion shifts red by about 10; frames are 20 apart, so within 12 is unambiguous.
-            #expect(abs(red - frame * 20) <= 12, "frame \(frame) red \(red)")
+            reds.append(red)
+            #expect(Int((Double(red - 10) / 20).rounded()) == frame, "frame \(frame) read red \(red)")
         }
+        #expect(zip(reds, reds.dropFirst()).allSatisfy { $0 < $1 }, "reads not strictly increasing: \(reds)")
+    }
+
+    @Test func frameImageIsExactFrame() async throws {
+        try await expectExactFrames(fps: 24, fpsBase: 1.001)
+    }
+
+    @Test func frameImageIsExactFrameAt30000Over1001() async throws {
+        try await expectExactFrames(fps: 30, fpsBase: 1.001)
+    }
+
+    @Test func frameCountComesFromVideoTrackNotAsset() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try await VideoTestFixtures.makeColorMovieWithLongAudio(
+            frames: 10, fps: 24, fpsBase: 1.001, audioSeconds: 3, in: dir)
+        let assetSeconds = try await AVURLAsset(url: url).load(.duration).seconds
+        #expect(assetSeconds > 2, "fixture audio should make the asset longer than the video")
+        let info = try await VideoProbe.probe(url)
+        #expect(info.frameCount == 10)
+        let last = try await VideoProbe.frameImage(url, videoFrame: 10, info: info)
+        #expect(VideoTestFixtures.centreRed(of: last) > 180)
     }
 
     @Test func frameImageOutOfRangeThrows() async throws {
