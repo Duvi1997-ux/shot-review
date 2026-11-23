@@ -159,6 +159,7 @@ struct VideoMCPTests {
             arguments: ["path": .string(f.movie.path), "map": .object(["version": .int(1), "segments": .array([])])]
         )
         #expect(result.isError == true)
+        #expect(f.errorMessage(result).contains("no segments"))
         #expect(!FileManager.default.fileExists(atPath: f.sidecar.path))
         let status = await f.hub.status()
         #expect(status.films.isEmpty)

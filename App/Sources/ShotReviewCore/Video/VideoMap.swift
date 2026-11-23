@@ -104,6 +104,17 @@ public enum VideoMapError: Error, Equatable {
     case sourceMissingBlend(String)
 }
 
+extension VideoMapError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidJSON(let detail): "the map is not valid JSON of the expected shape (\(detail))"
+        case .noSegments: "the map has no segments"
+        case .segmentRangeInverted(let name): "segment \"\(name)\" starts after it ends"
+        case .sourceMissingBlend(let name): "a source in segment \"\(name)\" has no blend path"
+        }
+    }
+}
+
 /// A soft problem with a map: the video still opens, marked "mapping unverified".
 /// Codes: overlap, pastEnd, gap, relativeBlend, missingBlend, multiSourceWithoutRegion,
 /// missingBlendStart, frameCountMismatch, unreadableSidecar, previousIgnored.

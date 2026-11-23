@@ -1601,6 +1601,14 @@ def regression_look_scene(mock_bpy: Any, request: Any, token: str, recorder: dic
         status, res = request("POST", "/look", token=token, body={"scene": "NoSuchScene", "path": look_path})
         assert status == 404 and res["ok"] is False and "NoSuchScene" in res["error"], res
         assert mock_bpy.context.scene is first
+
+        # A look that fails after the switch (non-finite width/frame) still restores the scene.
+        for bad in ({"width": float("inf")}, {"frame": float("nan")}):
+            status, res = request(
+                "POST", "/look", token=token, body={"scene": "Scene.002", "path": look_path, **bad}
+            )
+            assert status == 500 and res["ok"] is False, (bad, status, res)
+            assert mock_bpy.context.scene is first, bad
     finally:
         mock_bpy.data.scenes.remove(second)
         mock_bpy.data.objects.remove(cam_b)

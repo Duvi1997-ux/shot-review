@@ -438,7 +438,7 @@ public struct MCPToolDispatcher: Sendable {
             do {
                 map = try VideoMapValidator.parse(try JSONEncoder().encode(rawMap))
             } catch {
-                return .error("The map was refused: \(error)")
+                return .error("The map was refused: \((error as? LocalizedError)?.errorDescription ?? String(describing: error))")
             }
         }
         let opened = try await transport.openFilm(path: path, map: map)

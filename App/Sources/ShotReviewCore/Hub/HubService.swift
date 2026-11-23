@@ -2124,7 +2124,7 @@ public actor HubService {
                 warnings = result.warnings
             } catch {
                 if inlineGiven {
-                    throw HubServiceError.validationError("The map was refused: \(error)")
+                    throw HubServiceError.validationError("The map was refused: \(error.localizedDescription)")
                 }
                 extraWarnings.append(.init(code: "unreadableSidecar", message: "\(sidecarURL.lastPathComponent) is not a valid map: \(error)"))
             }

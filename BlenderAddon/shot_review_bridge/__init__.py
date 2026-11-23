@@ -2024,32 +2024,44 @@ def _handle_look(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return 500, {"ok": False, "path": target, "error": "No active Blender scene."}
 
     # An optional `scene` makes the look from that scene: the window's scene is switched for the look
-    # and put back in the finally block (like the frame and camera).
-    switched_window = None
-    orig_window_scene = None
+    # and always put back, whatever happens inside the look.
     target_scene_name = payload.get("scene")
-    if isinstance(target_scene_name, str) and target_scene_name.strip():
-        wanted_scene = bpy.data.scenes.get(target_scene_name.strip())
-        if wanted_scene is None:
-            return 404, {
-                "ok": False,
-                "path": target,
-                "source": "bridge",
-                "error": f"Scene '{target_scene_name.strip()}' not found.",
-            }
-        if wanted_scene is not scene:
-            switched_window = _find_override_kwargs(prefer_view3d=True).get("window")
-            if switched_window is None:
-                return 500, {
-                    "ok": False,
-                    "path": target,
-                    "source": "bridge",
-                    "error": "No Blender window to switch the scene in.",
-                }
-            orig_window_scene = switched_window.scene
-            switched_window.scene = wanted_scene
-            scene = wanted_scene
+    if not (isinstance(target_scene_name, str) and target_scene_name.strip()):
+        return _look_in_scene(payload, target, scene, None)
+    wanted_scene = bpy.data.scenes.get(target_scene_name.strip())
+    if wanted_scene is None:
+        return 404, {
+            "ok": False,
+            "path": target,
+            "source": "bridge",
+            "error": f"Scene '{target_scene_name.strip()}' not found.",
+        }
+    if wanted_scene is scene:
+        return _look_in_scene(payload, target, scene, None)
+    window = _find_override_kwargs(prefer_view3d=True).get("window")
+    if window is None:
+        return 500, {
+            "ok": False,
+            "path": target,
+            "source": "bridge",
+            "error": "No Blender window to switch the scene in.",
+        }
+    orig_window_scene = window.scene
+    window.scene = wanted_scene
+    try:
+        return _look_in_scene(payload, target, wanted_scene, window)
+    except Exception as exc:
+        return 500, {"ok": False, "path": target, "source": "bridge", "error": f"Viewport look failed: {exc}"}
+    finally:
+        try:
+            window.scene = orig_window_scene
+        except Exception:
+            pass
 
+
+def _look_in_scene(
+    payload: dict[str, Any], target: str, scene: Any, switched_window: Any
+) -> tuple[int, dict[str, Any]]:
     render = scene.render
     img_settings = render.image_settings
 
@@ -2242,12 +2254,6 @@ def _handle_look(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ):
             try:
                 restore()
-            except Exception:
-                pass
-        # Last: the scene shown in the window goes back to the one Duvan had.
-        if switched_window is not None:
-            try:
-                switched_window.scene = orig_window_scene
             except Exception:
                 pass
 
