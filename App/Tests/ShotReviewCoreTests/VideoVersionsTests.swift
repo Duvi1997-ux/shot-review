@@ -193,6 +193,27 @@ struct VideoVersionsTests {
         }
     }
 
+    @Test func reopenOnOwnVersionClearsShownOn() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        let onV2 = try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        #expect(onV2.shownOnFilmId == v2.id)
+        _ = try await f.hub.updateNote(
+            noteId: note.id, request: UpdateNoteRequest(status: .fixed, reply: "done again"))
+
+        let onV1 = try await f.hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: .reopened))
+        #expect(onV1.shownOnFilmId == nil)
+        #expect(onV1.shownOnVideoFrame == nil)
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.shownOnFilmId == nil)
+
+        let response = try await f.hub.sendNotes(filmId: v1.id)
+        #expect(response.sentNotes.map(\.id) == [note.id])
+        let images = try #require(response.imagePaths[note.id.uuidString])
+        #expect(frameShown(try loadImage(images.cleanPath)) == 3, "v1's own frame 3, not v2's frame 5")
+    }
+
     @Test func testSendOnNewerVersionIncludesCarried() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()

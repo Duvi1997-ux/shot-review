@@ -777,6 +777,10 @@ public actor HubService {
 
             case .reopened:
                 note.status = .reopened
+                // Reopened on its own version: it sends from here, not from a newer version it was once
+                // shown on (`reopenCarriedNote` sets these again right after, when it is the newer one).
+                note.shownOnFilmId = nil
+                note.shownOnVideoFrame = nil
                 if let reply = trimmedReply, !reply.isEmpty {
                     note.replies.append(NoteReply(from: .duvan, text: reply))
                 }
@@ -2105,17 +2109,31 @@ public actor HubService {
         if fm.fileExists(atPath: sidecarURL.path) {
             sidecarData = try? Data(contentsOf: sidecarURL)
         }
+        // The map this item already keeps in its film.json: used when the sidecar gives nothing usable.
+        let storedMap: VideoMap? = films.first(where: { $0.mainBlendPath == path })?.video?.map
+            ?? ((try? store.loadFilm(mainBlendPath: path)) ?? nil)?.video?.map
+        var usingStored = false
         if let inlineMap {
             chosen = inlineMap
         } else if fm.fileExists(atPath: sidecarURL.path) {
             if let sidecarData, let parsed = try? VideoMapValidator.parse(sidecarData) {
                 chosen = parsed
+            } else if let storedMap {
+                chosen = storedMap
+                usingStored = true
+                extraWarnings.append(.init(
+                    code: "unreadableSidecar",
+                    message: "\(sidecarURL.lastPathComponent) could not be read, so the map Shot Review already had was kept."
+                ))
             } else {
                 extraWarnings.append(.init(
                     code: "unreadableSidecar",
                     message: "\(sidecarURL.lastPathComponent) could not be read, so the video opened without a map."
                 ))
             }
+        } else if let storedMap {
+            chosen = storedMap
+            usingStored = true
         }
 
         var validatedMap: VideoMap?
@@ -2129,7 +2147,11 @@ public actor HubService {
                 if inlineGiven {
                     throw HubServiceError.validationError("The map was refused: \(error.localizedDescription)")
                 }
-                extraWarnings.append(.init(code: "unreadableSidecar", message: "\(sidecarURL.lastPathComponent) is not a valid map: \(error)"))
+                if usingStored {
+                    extraWarnings.append(.init(code: "storedMapInvalid", message: "The map Shot Review had stored no longer fits this video, so it opened without a map: \(error)"))
+                } else {
+                    extraWarnings.append(.init(code: "unreadableSidecar", message: "\(sidecarURL.lastPathComponent) is not a valid map: \(error)"))
+                }
             }
         }
         warnings += extraWarnings

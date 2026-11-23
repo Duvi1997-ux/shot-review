@@ -117,6 +117,37 @@ struct VideoLibraryTests {
         #expect(result.film.video?.mappingVerified == false)
     }
 
+    @Test func storedMapSurvivesMissingSidecar() async throws {
+        let f = try await VLFixture.make()
+        let m = f.map()
+        let first = try await f.hub.openVideo(at: f.movie.path, map: m).film
+        let note = try await f.hub.createNote(
+            filmId: first.id, shotId: first.shots[1].id, blendFrame: 2, filmFrame: 6, text: "keep me")
+        let sourcesBefore = try #require(await f.hub.getNotes(filmId: first.id).first { $0.id == note.id }).videoSources
+        try FileManager.default.removeItem(at: f.sidecar)
+
+        let again = try await f.hub.openVideo(at: f.movie.path, map: nil)
+        #expect(again.film.video?.map == m)
+        #expect(again.film.shots.map(\.id) == first.shots.map(\.id))
+        #expect(again.film.video?.mappingVerified == true)
+        let after = try #require(await f.hub.getNotes(filmId: first.id).first { $0.id == note.id })
+        #expect(after.videoSources == sourcesBefore)
+        #expect(sourcesBefore?.isEmpty == false)
+    }
+
+    @Test func storedMapSurvivesUnreadableSidecar() async throws {
+        let f = try await VLFixture.make()
+        let m = f.map()
+        let first = try await f.hub.openVideo(at: f.movie.path, map: m).film
+        try? FileManager.default.removeItem(at: f.sidecar)
+        try Data("{".utf8).write(to: f.sidecar)
+
+        let again = try await f.hub.openVideo(at: f.movie.path, map: nil)
+        #expect(again.film.video?.map == m)
+        #expect(again.film.shots.map(\.id) == first.shots.map(\.id))
+        #expect(again.warnings.contains { $0.code == "unreadableSidecar" })
+    }
+
     @Test func hardMapErrorRefusesInlineMap() async throws {
         let f = try await VLFixture.make()
         await #expect(throws: HubServiceError.self) {
