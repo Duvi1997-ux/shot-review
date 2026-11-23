@@ -631,8 +631,6 @@ private struct TransportBarView: View {
                 }
             }
 
-            Spacer()
-
             // Rational FPS & Resolution readout: shown whole, or only the rate, or not at all when the
             // frame readout needs the room (never truncated to "23.…").
             ViewThatFits(in: .horizontal) {
@@ -648,6 +646,8 @@ private struct TransportBarView: View {
             .font(Brand.Font.mono(11))
             .foregroundStyle(Brand.Colors.text2)
             .lineLimit(1)
+            // Takes whatever width is left (no Spacer, so no extra gap the readout could have used).
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }
@@ -662,7 +662,7 @@ private struct VideoFrameReadoutView: View {
 
     var body: some View {
         let map = film.video?.map
-        let source = VideoFrameReadout.source(map: map, videoFrame: videoFrame)
+        let parts = VideoFrameReadout.sourceParts(map: map, videoFrame: videoFrame)
         let full = VideoFrameReadout.text(map: map, videoFrame: videoFrame, fps: film.fps)
         HStack(spacing: Brand.Space.s8) {
             Text("f \(videoFrame) · \(VideoTimecode.string(videoFrame: videoFrame, fps: film.fps)) ·")
@@ -670,11 +670,26 @@ private struct VideoFrameReadoutView: View {
                 .foregroundStyle(Brand.Colors.text)
                 .fixedSize()
 
-            if let source {
-                // Whole when it fits; shortened in the middle only when the bar is really too narrow.
+            if !parts.isEmpty {
+                // Whole when it fits; then without the ".blend" extension; only then are the file names
+                // shortened. The Blender frame and camera labels (`f 605 (S4L / S4R)`) are what Duvan acts
+                // on, so they always stay whole.
                 ViewThatFits(in: .horizontal) {
-                    sourceBadge(Text(source).fixedSize())
-                    sourceBadge(Text(source).truncationMode(.middle))
+                    sourceBadge(Text(parts.map(\.text).joined(separator: " / ")).fixedSize())
+                    sourceBadge(Text(parts.map { "\(Self.stem($0.file)) \($0.detail)" }.joined(separator: " / ")).fixedSize())
+                    sourceBadge(
+                        HStack(spacing: 0) {
+                            ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                                if index > 0 {
+                                    Text(" / ").fixedSize()
+                                }
+                                Text(Self.stem(part.file))
+                                    .truncationMode(.middle)
+                                Text(" \(part.detail)")
+                                    .fixedSize()
+                            }
+                        }
+                    )
                 }
             } else {
                 Text("not mapped")
@@ -687,6 +702,11 @@ private struct VideoFrameReadoutView: View {
         .help(full)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(full)
+    }
+
+    /// `ONER_final` for `ONER_final.blend`.
+    private static func stem(_ file: String) -> String {
+        (file as NSString).deletingPathExtension
     }
 
     private func sourceBadge(_ text: some View) -> some View {

@@ -34,8 +34,6 @@ struct CarriedNoteBadge {
     /// "v1": the version the note was made on (and still lives in).
     let fromLabel: String
     let ownerFilm: Film?
-    /// It was reopened on this version, so this version's Send delivers it.
-    let sendsFromHere: Bool
 }
 
 struct NotesPanelView: View {
@@ -43,6 +41,8 @@ struct NotesPanelView: View {
     let notes: [Note]
     /// Notes carried over from the previous video version, by note id (empty for a .blend film).
     var carried: [UUID: CarriedNoteBadge] = [:]
+    /// Notes the next Send delivers (worked out by the view model, so the menu command agrees).
+    let pendingSendCount: Int
     let channel: ChannelState
     let selectedNoteId: UUID?
     let copiedFeedback: Bool
@@ -67,10 +67,6 @@ struct NotesPanelView: View {
 
     private var filteredNotes: [Note] {
         notes.filter { filterTab.matches($0.status) }
-    }
-
-    private var pendingSendCount: Int {
-        notes.filter { $0.isAwaitingSend && (carried[$0.id]?.sendsFromHere ?? true) }.count
     }
 
     private var fixedCount: Int {

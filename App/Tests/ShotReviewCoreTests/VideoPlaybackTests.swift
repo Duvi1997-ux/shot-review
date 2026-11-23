@@ -131,6 +131,21 @@ struct VideoPlaybackTests {
             == "f 502 · 00:00:20:21 · ONER_final.blend f 601 (S4L) / S4_right.blend f 11 (S4R)")
     }
 
+    @Test func readoutPartsKeepFrameAndLabelsApartFromTheFileName() {
+        #expect(VideoFrameReadout.sourceParts(map: readoutMap(), videoFrame: 505)
+            == [.init(file: "ONER_final.blend", detail: "f 604 (S4L / S4R)")])
+        var map = readoutMap()
+        map.segments[1].sources[1].blend = "/Volumes/WORK DRIVE/Voltik/S4_right.blend"
+        map.segments[1].sources[1].blendStart = 10
+        #expect(VideoFrameReadout.sourceParts(map: map, videoFrame: 502) == [
+            .init(file: "ONER_final.blend", detail: "f 601 (S4L)"),
+            .init(file: "S4_right.blend", detail: "f 11 (S4R)"),
+        ])
+        #expect(VideoFrameReadout.sourceParts(map: readoutMap(), videoFrame: 412)
+            == [.init(file: "ONER_final.blend", detail: "f 412")])
+        #expect(VideoFrameReadout.sourceParts(map: readoutMap(), videoFrame: 560).isEmpty)
+    }
+
     @Test func readoutOnUnmappedFrame() {
         #expect(VideoFrameReadout.text(map: readoutMap(), videoFrame: 560, fps: 24)
             == "f 560 · 00:00:23:07 · not mapped")

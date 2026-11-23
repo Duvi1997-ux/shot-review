@@ -157,14 +157,19 @@ final class AppViewModel {
         claudeStateByFilm[filmId] ?? .disconnected
     }
 
+    /// Open notes for the sidebar badge; a newer video version counts the open notes it carries too,
+    /// matching its Notes panel.
     func openNoteCount(for filmId: UUID) -> Int {
-        notes(for: filmId).filter(\.status.isOpen).count
+        displayNotes(for: filmId).filter(\.status.isOpen).count
     }
 
-    /// Notes the next Send delivers. Imported notes Duvan hasn't confirmed never count (S1). A
-    /// carried-over note counts only on the version it was reopened on, which is where it sends from.
+    /// Notes the next Send delivers, the same ones the hub's `sendNotes` picks. Imported notes Duvan
+    /// hasn't confirmed never count (S1). A note reopened on a newer video version counts only there,
+    /// which is where it sends from.
     func pendingSendCount(for filmId: UUID) -> Int {
-        notes(for: filmId).filter(\.isAwaitingSend).count
+        notes(for: filmId).filter {
+            $0.isAwaitingSend && !VideoVersions.isSentFromNewerVersion($0, ownerId: filmId, films: films)
+        }.count
             + (carriedByFilm[filmId] ?? []).filter { $0.note.isAwaitingSend && $0.note.shownOnFilmId == filmId }.count
     }
 

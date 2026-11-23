@@ -112,6 +112,16 @@ public enum VideoVersions {
         return (count > 0 ? min(max(1, note.blendFrame), count) : max(1, note.blendFrame), false)
     }
 
+    /// `note` (owned by `ownerId`) was reopened on a newer version that still carries it, so only that
+    /// version's Send delivers it (with its frame). A note shown on a version that is gone, or no longer
+    /// linked to the owner, sends from its own version instead of being held forever.
+    public static func isSentFromNewerVersion(_ note: Note, ownerId: UUID, films: [Film]) -> Bool {
+        guard let shownOn = note.shownOnFilmId, shownOn != ownerId,
+              let newer = films.first(where: { $0.id == shownOn })
+        else { return false }
+        return newer.video?.previousFilmId == ownerId
+    }
+
     public static func matchingFrame(for note: Note, in film: Film) -> Int {
         match(for: note, in: film).frame
     }

@@ -93,28 +93,42 @@ public enum VideoFrameReadout {
         return "\(head) · \(source(map: map, videoFrame: videoFrame) ?? "not mapped")"
     }
 
+    /// One file the frame comes from: `ONER_final.blend` and `f 600 (S4L / S4R)`. The player shortens only
+    /// the file name when space is short; the frame and labels are what Duvan acts on and stay whole.
+    public struct SourcePart: Equatable, Sendable {
+        public let file: String
+        public let detail: String
+
+        public var text: String { "\(file) \(detail)" }
+    }
+
     /// `ONER_final.blend f 412`; a split frame names its sources' labels, grouped by file and frame:
     /// `ONER_final.blend f 600 (S4L / S4R)`. Nil when the frame has no source.
     public static func source(map: VideoMap?, videoFrame: Int) -> String? {
-        guard let map else { return nil }
-        let sources = VideoSourceResolver.sources(in: map, videoFrame: videoFrame, drawing: [])
-        guard !sources.isEmpty else { return nil }
+        let parts = sourceParts(map: map, videoFrame: videoFrame)
+        return parts.isEmpty ? nil : parts.map(\.text).joined(separator: " / ")
+    }
 
-        var groups: [(key: String, labels: [String])] = []
+    /// The pieces of `source(map:videoFrame:)`, one per file and frame; empty when the frame has no source.
+    public static func sourceParts(map: VideoMap?, videoFrame: Int) -> [SourcePart] {
+        guard let map else { return [] }
+        let sources = VideoSourceResolver.sources(in: map, videoFrame: videoFrame, drawing: [])
+        guard !sources.isEmpty else { return [] }
+
+        var groups: [(file: String, frame: Int, labels: [String])] = []
         for source in sources {
-            let key = "\(URL(fileURLWithPath: source.blend).lastPathComponent) f \(source.blendFrame)"
+            let file = URL(fileURLWithPath: source.blend).lastPathComponent
             let label = source.label.flatMap { $0.isEmpty ? nil : $0 }
-            if let index = groups.firstIndex(where: { $0.key == key }) {
+            if let index = groups.firstIndex(where: { $0.file == file && $0.frame == source.blendFrame }) {
                 if let label { groups[index].labels.append(label) }
             } else {
-                groups.append((key, label.map { [$0] } ?? []))
+                groups.append((file, source.blendFrame, label.map { [$0] } ?? []))
             }
         }
         let showLabels = sources.count > 1
         return groups.map { group in
-            showLabels && !group.labels.isEmpty
-                ? "\(group.key) (\(group.labels.joined(separator: " / ")))"
-                : group.key
-        }.joined(separator: " / ")
+            let labels = showLabels && !group.labels.isEmpty ? " (\(group.labels.joined(separator: " / ")))" : ""
+            return SourcePart(file: group.file, detail: "f \(group.frame)\(labels)")
+        }
     }
 }

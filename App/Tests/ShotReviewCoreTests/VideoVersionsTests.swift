@@ -349,6 +349,38 @@ struct VideoVersionsTests {
         #expect(!v2Again.hasEvents && v2Again.notes.isEmpty)
     }
 
+    @Test func testCarriedNoteReopenedOnNewerVersionSendsOnlyFromThere() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let carried = try await f.note(v1, frame: 3, status: .fixed)
+        let ownDraft = try await f.note(v1, frame: 4, status: .draft, text: "v1's own")
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: carried.id, onFilmId: v2.id)
+
+        // v1's Send leaves the note reopened on v2 alone; v1's own draft still goes.
+        let fromV1 = try await f.hub.sendNotes(filmId: v1.id)
+        #expect(fromV1.sentNotes.map(\.id) == [ownDraft.id])
+        #expect(fromV1.imagePaths[carried.id.uuidString] == nil)
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == carried.id }?.status == .reopened)
+
+        // v2's Send delivers it, once.
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.map(\.id) == [carried.id])
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.isEmpty)
+        #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.isEmpty)
+    }
+
+    @Test func testNoteShownOnARemovedVersionSendsFromItsOwn() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let carried = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: carried.id, onFilmId: v2.id)
+        try await f.hub.removeFilm(filmId: v2.id)
+
+        // With v2 gone nothing else can send it: v1 does, instead of holding it forever.
+        #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.map(\.id) == [carried.id])
+    }
+
     @Test func testOnlyClosedNotesCanBeReopenedOnNewerVersion() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()

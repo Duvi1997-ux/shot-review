@@ -138,6 +138,13 @@ struct CheckFixesView: View {
         }
     }
 
+    /// A wipe needs two frames: a video note on its own version (no newer one yet) has only Before.
+    private var canWipe: Bool {
+        guard videoPictures != nil else { return true }
+        if case .ready(_, let after, _, _) = videoStage { return after != nil }
+        return false
+    }
+
     private func loadVideoPictures() async {
         guard let videoPictures, let note = currentNote else { return }
         videoStage = .loading
@@ -311,14 +318,17 @@ struct CheckFixesView: View {
             Spacer()
 
             if !fixedNotes.isEmpty {
-                Picker("Comparison Mode", selection: $viewMode) {
-                    ForEach(FixComparisonMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
+                // A video note with no newer version has only a Before frame: nothing to wipe.
+                if canWipe {
+                    Picker("Comparison Mode", selection: $viewMode) {
+                        ForEach(FixComparisonMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 190)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 190)
 
                 Button {
                     showDrawing.toggle()

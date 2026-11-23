@@ -405,13 +405,12 @@ private struct FilmDetailView: View {
         viewModel.displayNotes(for: film.id)
     }
 
-    /// "from v1" (and where they send from) for the carried-over notes, by note id.
+    /// "from v1" for the carried-over notes, by note id.
     private var carriedBadges: [UUID: CarriedNoteBadge] {
         viewModel.carriedNotesById(for: film.id).mapValues { carried in
             CarriedNoteBadge(
                 fromLabel: carried.fromLabel,
-                ownerFilm: viewModel.films.first { $0.id == carried.ownerFilmId },
-                sendsFromHere: carried.note.shownOnFilmId == film.id
+                ownerFilm: viewModel.films.first { $0.id == carried.ownerFilmId }
             )
         }
     }
@@ -572,6 +571,7 @@ private struct FilmDetailView: View {
                     film: film,
                     notes: displayedNotes,
                     carried: carriedBadges,
+                    pendingSendCount: viewModel.pendingSendCount(for: film.id),
                     channel: filmChannel,
                     selectedNoteId: viewModel.selectedNoteId,
                     copiedFeedback: viewModel.copiedMessageFeedback,

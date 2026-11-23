@@ -832,7 +832,10 @@ public actor HubService {
         }
 
         let currentNotes = notesByFilm[filmId] ?? []
-        let pendingNotes = currentNotes.filter(\.isAwaitingSend)
+        // A note of this film that Duvan reopened on a newer version is sent from there, with that frame.
+        let pendingNotes = currentNotes.filter {
+            $0.isAwaitingSend && !VideoVersions.isSentFromNewerVersion($0, ownerId: filmId, films: films)
+        }
         // On a newer version of a video, notes carried over from the previous one that Duvan reopened here.
         let carriedPending = carriedNotesShown(on: filmId).filter { $0.note.isAwaitingSend }
         guard !pendingNotes.isEmpty || !carriedPending.isEmpty else {
