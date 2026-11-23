@@ -219,8 +219,8 @@ struct VideoNotesTests {
         let images = try #require(response.imagePaths[note.id.uuidString])
         let clean = VideoTestFixtures.centreRed(of: try loadImage(images.cleanPath))
         let annotated = VideoTestFixtures.centreRed(of: try loadImage(images.annotatedPath))
-        #expect(abs(clean - 140) <= 12)
-        #expect(abs(annotated - 140) <= 12)
+        #expect(VideoTestFixtures.frameNumber(fromRed: clean) == 7, "clean read red \(clean)")
+        #expect(VideoTestFixtures.frameNumber(fromRed: annotated) == 7, "annotated read red \(annotated)")
     }
 
     @Test func testNoteShownOnNewerFilmUsesThatVideoFrame() async throws {
@@ -237,7 +237,28 @@ struct VideoNotesTests {
             note: note, film: film, shot: film.shots.first, videoFilm: newerFilm
         )
         let clean = VideoTestFixtures.centreRed(of: try loadImage(images.cleanPath))
-        #expect(abs(clean - 60) <= 10)
+        #expect(VideoTestFixtures.frameNumber(fromRed: clean) == 3, "clean read red \(clean)")
+
+        // The context describes the film the note is shown on, with the note's own sources.
+        let context = try #require(
+            VideoNoteContext.contexts(film: film, notes: [note], shownOn: { $0 == newerFilm.id ? newerFilm : nil })?[note.id.uuidString]
+        )
+        #expect(context.videoPath == newer.path)
+        #expect(context.videoFrame == 3)
+        #expect(context.timecode == "00:00:00:02")
+        #expect(context.sources == note.videoSources)
+    }
+
+    @Test func testMissingVideoFailsSendAndKeepsNoteUnsent() async throws {
+        let f = try await VNFixture.make()
+        let film = try await f.open()
+        let note = try await f.note(film, shot: "S4", frame: 7)
+        try FileManager.default.removeItem(at: f.movie)
+        await #expect(throws: NoteImageCompositorError.self) {
+            _ = try await f.hub.sendNotes(filmId: film.id)
+        }
+        let stored = try #require(await f.hub.getNotes(filmId: film.id).first { $0.id == note.id })
+        #expect(stored.status == .draft)
     }
 
     @Test func testCopyAsMessageForVideo() async throws {

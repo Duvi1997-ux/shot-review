@@ -565,6 +565,11 @@ public struct MCPToolDispatcher: Sendable {
             }
         }
 
+        var shownFilms: [UUID: Film] = [:]
+        for id in Set(notes.compactMap(\.shownOnFilmId)) {
+            if let shown = try? await transport.resolveFilm(id.uuidString) { shownFilms[id] = shown }
+        }
+
         struct ShotNotesPayload: Encodable {
             let filmId: UUID
             let notes: [Note]
@@ -578,7 +583,7 @@ public struct MCPToolDispatcher: Sendable {
                 filmId: film.id,
                 notes: notes,
                 noteImagePaths: imagePaths,
-                videoContext: VideoNoteContext.contexts(film: film, notes: notes)
+                videoContext: VideoNoteContext.contexts(film: film, notes: notes, shownOn: { shownFilms[$0] })
             ),
             images: images
         )

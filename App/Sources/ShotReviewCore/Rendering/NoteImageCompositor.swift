@@ -23,6 +23,7 @@ public enum NoteImageCompositorError: Error, LocalizedError, Sendable {
     case unreadableImage(URL)
     case graphicsContextFailed
     case encodingFailed(String)
+    case videoUnavailable(URL)
 
     public var errorDescription: String? {
         switch self {
@@ -32,6 +33,8 @@ public enum NoteImageCompositorError: Error, LocalizedError, Sendable {
             "Failed to create CoreGraphics bitmap context."
         case .encodingFailed(let reason):
             "Failed to encode note image: \(reason)"
+        case .videoUnavailable(let url):
+            "Could not read frames from \(url.lastPathComponent). Connect the drive that holds it (\(url.path)) and try again."
         }
     }
 }
@@ -548,16 +551,19 @@ public enum NoteImageCompositor {
     }
 
     /// The exact frame of the video the note was drawn on (or, for a carried-over note, of the newer
-    /// video it is shown on). A video that cannot be read gives the dark placeholder, never a preview PNG.
+    /// video it is shown on). Never a preview PNG and never a fake picture: a video that is missing or
+    /// unreadable throws, so sending fails visibly.
     private static func loadVideoBaseFrame(note: Note, film: Film, videoFilm: Film?) async throws -> ResolvedBaseFrame {
         let source = videoFilm ?? film
         let frame = (videoFilm != nil ? note.shownOnVideoFrame : nil) ?? note.blendFrame
-        if let info = source.video?.info,
-           FileManager.default.fileExists(atPath: source.mainBlendPath),
-           let image = try? await VideoProbe.frameImage(URL(fileURLWithPath: source.mainBlendPath), videoFrame: frame, info: info) {
-            return ResolvedBaseFrame(image: image, sourcePNGURL: nil)
+        let url = URL(fileURLWithPath: source.mainBlendPath)
+        guard let info = source.video?.info,
+              FileManager.default.fileExists(atPath: url.path),
+              let image = try? await VideoProbe.frameImage(url, videoFrame: frame, info: info)
+        else {
+            throw NoteImageCompositorError.videoUnavailable(url)
         }
-        return ResolvedBaseFrame(image: try makePlaceholderImage(resolution: source.resolution), sourcePNGURL: nil)
+        return ResolvedBaseFrame(image: image, sourcePNGURL: nil)
     }
 
     private static func loadBaseFrame(

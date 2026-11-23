@@ -1152,7 +1152,7 @@ public actor HubService {
             questions: questions,
             message: nil,
             deliveryId: deliveryId,
-            videoContext: film.flatMap { VideoNoteContext.contexts(film: $0, notes: deliveredNotes) }
+            videoContext: film.flatMap { VideoNoteContext.contexts(film: $0, notes: deliveredNotes, shownOn: { id in films.first { $0.id == id } }) }
         )
     }
 
@@ -2036,7 +2036,7 @@ public actor HubService {
         }
         if existingFilm != nil, Self.canonicalJSON(oldMap) != Self.canonicalJSON(validatedMap),
            let index = films.firstIndex(where: { $0.id == film.id }) {
-            remapNotesAfterMapChange(filmIndex: index, oldMap: oldMap, newMap: validatedMap)
+            try remapNotesAfterMapChange(filmIndex: index, oldMap: oldMap, newMap: validatedMap)
         }
 
         logger.log("Opened video '\(film.name)' (\(info.frameCount) frames, mapped=\(validatedMap != nil), \(warnings.count) warning(s))")
@@ -2050,7 +2050,7 @@ public actor HubService {
     /// The frame map of a video film changed. A note stays on its video frame (the picture Duvan marked
     /// has not moved), so what changes is where that frame comes from in Blender: unsent notes are
     /// re-resolved silently, sent ones keep what Claude was told and get a `mapNotice`.
-    func remapNotesAfterMapChange(filmIndex: Int, oldMap: VideoMap?, newMap: VideoMap?) {
+    func remapNotesAfterMapChange(filmIndex: Int, oldMap: VideoMap?, newMap: VideoMap?) throws {
         let film = films[filmIndex]
         guard film.isVideo, var notes = notesByFilm[film.id], !notes.isEmpty else { return }
         var changed = false
@@ -2074,7 +2074,7 @@ public actor HubService {
         }
         guard changed else { return }
         notesByFilm[film.id] = notes
-        try? persistNotes(notes, film: film)
+        try persistNotes(notes, film: film)
         broadcast(.notesChanged(filmId: film.id))
     }
 

@@ -52,6 +52,12 @@ enum VideoTestFixtures {
         return Int(pixel[0])
     }
 
+    /// The 1-based frame a decoded picture shows: red is n * 20 plus about 10 of H.264 shift, so
+    /// the nearest frame is exact and a neighbouring frame can never pass.
+    static func frameNumber(fromRed red: Int) -> Int {
+        Int((Double(red - 10) / 20).rounded())
+    }
+
     /// Like `makeColorMovie`, but the file also carries a silent audio track `audioSeconds` long, so the
     /// asset's duration is longer than the video track's. Used to prove frame counts come from the video track.
     static func makeColorMovieWithLongAudio(

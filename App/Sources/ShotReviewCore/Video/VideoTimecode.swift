@@ -52,22 +52,33 @@ public struct VideoNoteContext: Codable, Equatable, Sendable {
     }
 
     /// Keyed by note id string; nil for a `.blend` film.
-    public static func contexts(film: Film, notes: [Note]) -> [String: VideoNoteContext]? {
+    ///
+    /// A note shown on a newer film (`shownOnFilmId`) is described by that film: its video path, the
+    /// frame it is shown at and the timecode at its rate, so the context matches the image Claude gets.
+    /// The sources stay the note's own.
+    public static func contexts(
+        film: Film,
+        notes: [Note],
+        shownOn: (UUID) -> Film? = { _ in nil }
+    ) -> [String: VideoNoteContext]? {
         guard film.isVideo else { return nil }
         let shotNames = Dictionary(film.shots.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         var result: [String: VideoNoteContext] = [:]
         for note in notes {
             let sources = note.videoSources ?? []
+            let shown = note.shownOnFilmId.flatMap(shownOn)
+            let shownFilm = shown ?? film
+            let frame = (shown != nil ? note.shownOnVideoFrame : nil) ?? note.blendFrame
             result[note.id.uuidString] = VideoNoteContext(
-                videoPath: film.mainBlendPath,
-                videoFrame: note.blendFrame,
-                timecode: VideoTimecode.string(videoFrame: note.blendFrame, fps: film.fps),
+                videoPath: shownFilm.mainBlendPath,
+                videoFrame: frame,
+                timecode: VideoTimecode.string(videoFrame: frame, fps: shownFilm.fps),
                 segment: sources.first?.segment ?? shotNames[note.shotId] ?? "Unmapped",
                 sources: sources,
                 unmapped: sources.isEmpty,
-                mappingVerified: film.video?.mappingVerified ?? false,
+                mappingVerified: shownFilm.video?.mappingVerified ?? false,
                 mapNotice: note.mapNotice,
-                videoChanged: film.video?.changedSinceNotes ?? false
+                videoChanged: shownFilm.video?.changedSinceNotes ?? false
             )
         }
         return result
