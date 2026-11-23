@@ -206,4 +206,35 @@ struct VideoLibraryTests {
         #expect(decoded.video == nil)
         #expect(!decoded.isVideo)
     }
+
+    @Test func reopenAfterRestartDoesNotFlagChange() async throws {
+        let f = try await VLFixture.make()
+        _ = try await f.hub.openVideo(at: f.movie.path, map: nil)
+        let hub2 = VLFixture.makeHub(root: f.root, trash: f.trash)
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        let film = try await hub2.openVideo(at: f.movie.path, map: nil).film
+        #expect(film.video?.changedSinceNotes == false)
+    }
+
+    @Test func remountedDriveKeepsShotIdsAndNotes() async throws {
+        let f = try await VLFixture.make()
+        let first = try await f.hub.openVideo(at: f.movie.path, map: f.map()).film
+        let shot = try #require(first.shots.first)
+        let note = try await f.hub.createNote(filmId: first.id, shotId: shot.id, blendFrame: 2, filmFrame: 1, text: "keep")
+
+        let dir = f.movie.deletingLastPathComponent()
+        let away = f.root.appendingPathComponent("Away", isDirectory: true)
+        try FileManager.default.moveItem(at: dir, to: away)
+        let hub2 = VLFixture.makeHub(root: f.root, trash: f.trash)
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        let placeholder = try #require(await hub2.getFilms().first { $0.id == first.id })
+        #expect(placeholder.video?.missing == true)
+
+        try FileManager.default.moveItem(at: away, to: dir)
+        let again = try await hub2.openVideo(at: f.movie.path, map: nil).film
+        #expect(again.id == first.id)
+        #expect(again.shots.map(\.id) == first.shots.map(\.id))
+        #expect(again.video?.changedSinceNotes == false)
+        #expect(await hub2.getNotes(filmId: first.id).map(\.id) == [note.id])
+    }
 }

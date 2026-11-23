@@ -1979,7 +1979,9 @@ public actor HubService {
         var existingFilm = films.first { $0.mainBlendPath == path }
         var loadedFromDisk = false
         var foreignFilm = false
-        if existingFilm == nil, let diskFilm = try store.loadFilm(mainBlendPath: path) {
+        // A placeholder made while the drive was unmounted knows nothing: reload the saved film instead.
+        let isPlaceholder = existingFilm?.video?.missing == true && existingFilm?.shots.isEmpty == true
+        if existingFilm == nil || isPlaceholder, let diskFilm = try store.loadFilm(mainBlendPath: path) {
             let adopted = adoptLoadedFilm(diskFilm, mainBlendPath: path)
             existingFilm = adopted.film
             foreignFilm = adopted.foreign
@@ -1997,7 +1999,9 @@ public actor HubService {
             missing: false
         )
         if let oldInfo,
-           oldInfo.fileSize != info.fileSize || oldInfo.modifiedAt != info.modifiedAt || oldInfo.frameCount != info.frameCount {
+           oldInfo.fileSize != info.fileSize
+            // film.json stores whole seconds, so compare at that resolution.
+            || Int64(oldInfo.modifiedAt.timeIntervalSince1970.rounded(.down)) != Int64(info.modifiedAt.timeIntervalSince1970.rounded(.down)) || oldInfo.frameCount != info.frameCount {
             item.changedSinceNotes = true
         }
 
