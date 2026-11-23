@@ -5,7 +5,7 @@ import SwiftUI
 /// The app's menu commands. Settings… (⌘,) comes from the `Settings` scene and Undo/Redo from
 /// the standard Edit menu; Show/Hide Sidebar (⌃⌘S) from `SidebarCommands` (M5).
 ///
-/// Plain-key shortcuts (no ⌘): Space, arrows, n, 1-5, I, O and Esc. Their items are disabled
+/// Plain-key shortcuts (no ⌘): Space, arrows, n, Return, 1-5, I, O and Esc. Their items are disabled
 /// whenever `plainKeyShortcutsEnabled` is false (a sheet is up, another window is key, or a text
 /// field is being edited), so the key goes to that text field or sheet instead (M7).
 struct ShotReviewCommands: Commands {
@@ -114,6 +114,16 @@ struct ShotReviewCommands: Commands {
             }
             .keyboardShortcut("n", modifiers: [])
             .disabled(plainKeysOff)
+
+            // Draw, then Return: saves the note without clicking into the note field first. While the
+            // field is being edited this item is off and the field's own Return saves the note.
+            Button("Add Note") {
+                guard !isEditingTextField() else { return }
+                viewModel.playerController.pause()
+                viewModel.addDraftNote()
+            }
+            .keyboardShortcut(.return, modifiers: [])
+            .disabled(plainKeysOff || !viewModel.canAddDraftNote)
 
             Divider()
 

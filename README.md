@@ -36,12 +36,15 @@ Open a finished video (`.mp4`, `.mov`, `.m4v`) the same way, or let Claude open 
 | `↑` / `↓` | Previous / Next shot |
 | `N` | New note at current frame |
 | `1` – `5` | Drawing tools (Pin, Arrow, Box, Ellipse, Pen) |
-| `Esc` | Cancel current draft drawing |
-| `Return` | Add draft note |
+| `I` / `O` | Set frame range start / end at the playhead |
+| `Esc` | Cancel current draft drawing; in the note field, stop typing |
+| `Return` | Add draft note (the drawing, the text, or both) |
 | `⌘Return` | Send notes to Claude |
-| `⌘R` | Re-render preview of current shot |
-| `⌘⇧R` | Render Final… |
+| `⌘R` | Re-render preview of current shot (`.blend` films only) |
+| `⌘⇧R` | Render Final… (`.blend` films only) |
 | `⌘⌥F` | Check Fixes (Before / After) |
+
+The plain keys (Space, arrows, N, Return, 1–5, I, O, Esc) pause while you type in a text field; click outside the field, press Return or Esc to get them back.
 
 ## Building & Installing
 

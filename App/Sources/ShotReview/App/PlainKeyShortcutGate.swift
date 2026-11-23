@@ -12,10 +12,20 @@ final class PlainKeyShortcutGate {
     private weak var window: NSWindow?
     private var notificationTokens: [NSObjectProtocol] = []
     private var firstResponderObservation: NSKeyValueObservation?
+    private var mouseDownMonitor: Any?
     private let onChange: (Bool) -> Void
 
     init(onChange: @escaping (Bool) -> Void) {
         self.onChange = onChange
+        // A click anywhere in the main window that isn't on a text field ends typing, as in other Mac
+        // apps: the note field would otherwise keep the keyboard and Space, the arrows, N and 1-5 would
+        // stay off until Duvan found something that takes focus away.
+        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.endTypingIfClickedOutsideText(event)
+            }
+            return event
+        }
         let center = NotificationCenter.default
         let names: [Notification.Name] = [
             NSWindow.didBecomeKeyNotification,
@@ -37,6 +47,22 @@ final class PlainKeyShortcutGate {
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
+        if let mouseDownMonitor {
+            NSEvent.removeMonitor(mouseDownMonitor)
+        }
+    }
+
+    private func endTypingIfClickedOutsideText(_ event: NSEvent) {
+        guard let window, event.window === window, window.firstResponder is NSText,
+              let contentView = window.contentView
+        else { return }
+        let point = contentView.convert(event.locationInWindow, from: nil)
+        var view = contentView.hitTest(point)
+        while let current = view {
+            if current is NSText || current is NSTextField { return }
+            view = current.superview
+        }
+        window.makeFirstResponder(nil)
     }
 
     func attach(to window: NSWindow?) {

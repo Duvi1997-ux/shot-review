@@ -410,6 +410,12 @@ final class AppViewModel {
 
     // MARK: - Notes, Drawing & Send Actions
 
+    /// There is a drawing or text in the composer and a frame under the playhead to put it on.
+    var canAddDraftNote: Bool {
+        selectedFilm != nil && playerController.currentLocation != nil && !isSavingDraftNote
+            && (!draftShapes.isEmpty || !draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
     func focusNewNoteField() {
         guard selectedFilm != nil else { return }
         playerController.pause()

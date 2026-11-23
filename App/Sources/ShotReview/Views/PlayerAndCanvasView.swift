@@ -234,6 +234,10 @@ struct PlayerAndCanvasView: View {
                             playerController.pause()
                         }
                         onAddDraftNote()
+                        // Typing is done: give the keyboard back to Space, the arrows and the tools,
+                        // right away (the focus change alone reaches the shortcut gate a moment later).
+                        isNoteFieldFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
                     }
                 )
 
@@ -426,7 +430,12 @@ private struct DrawingAndComposerBarView: View {
                         onSubmitNote()
                     }
                 }
-                .help("Press Return to save draft note (Shift-click the timeline, or I and O, for a frame range)")
+                // Esc stops typing (the text stays), so the playback keys work again.
+                .onExitCommand {
+                    isNoteFieldFocused.wrappedValue = false
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+                .help("Press Return to save draft note, Esc to stop typing (Shift-click the timeline, or I and O, for a frame range)")
 
             Button(action: onSubmitNote) {
                 Image(systemName: "plus")

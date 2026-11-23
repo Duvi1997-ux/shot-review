@@ -292,6 +292,8 @@ struct NotesPanelView: View {
                             .frame(width: 28, height: 28)
                     }
                     .menuStyle(.borderlessButton)
+                    // The label is the chevron; the system's own menu arrow beside it made two.
+                    .menuIndicator(.hidden)
                     .frame(width: 30, height: 30)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .help("More send options")
