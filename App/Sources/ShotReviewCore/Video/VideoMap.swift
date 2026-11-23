@@ -38,6 +38,19 @@ public struct VideoMapSegment: Codable, Equatable, Hashable, Sendable {
         self.videoEnd = videoEnd
         self.sources = sources
     }
+
+    private enum CodingKeys: String, CodingKey { case name, videoStart, videoEnd, sources }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        videoStart = try c.decode(Int.self, forKey: .videoStart)
+        videoEnd = try c.decode(Int.self, forKey: .videoEnd)
+        var decoded = try c.decodeIfPresent([VideoMapSource].self, forKey: .sources) ?? []
+        // A source without `blendStart` maps 1:1 from the segment start (and is flagged for a warning).
+        for i in decoded.indices where decoded[i].blendStartMissing { decoded[i].blendStart = videoStart }
+        sources = decoded
+    }
 }
 
 public struct VideoMapSource: Codable, Equatable, Hashable, Sendable {
@@ -48,6 +61,8 @@ public struct VideoMapSource: Codable, Equatable, Hashable, Sendable {
     public var blendStart: Int
     /// Normalized `[x, y, width, height]` of the picture, origin top-left (same space as `NormalizedPoint`).
     public var region: [Double]?
+    /// `true` when the JSON had no `blendStart`; it then defaults to the segment's `videoStart`. Not encoded.
+    public var blendStartMissing: Bool = false
 
     public init(
         label: String? = nil,
@@ -74,7 +89,9 @@ public struct VideoMapSource: Codable, Equatable, Hashable, Sendable {
         blend = try c.decodeIfPresent(String.self, forKey: .blend) ?? ""
         scene = try c.decodeIfPresent(String.self, forKey: .scene)
         camera = try c.decodeIfPresent(String.self, forKey: .camera)
-        blendStart = try c.decodeIfPresent(Int.self, forKey: .blendStart) ?? 1
+        let start = try c.decodeIfPresent(Int.self, forKey: .blendStart)
+        blendStart = start ?? 1
+        blendStartMissing = start == nil
         region = try c.decodeIfPresent([Double].self, forKey: .region)
     }
 }
@@ -89,7 +106,7 @@ public enum VideoMapError: Error, Equatable {
 
 /// A soft problem with a map: the video still opens, marked "mapping unverified".
 /// Codes: overlap, pastEnd, gap, relativeBlend, missingBlend, multiSourceWithoutRegion,
-/// frameCountMismatch, unreadableSidecar, previousIgnored.
+/// missingBlendStart, frameCountMismatch, unreadableSidecar, previousIgnored.
 public struct VideoMapWarning: Codable, Equatable, Hashable, Sendable {
     public var code: String
     public var message: String
@@ -146,6 +163,10 @@ public enum VideoMapValidator {
                 warnings.append(.init(code: "multiSourceWithoutRegion", message: "\"\(segment.name)\" has several sources but not all have a region."))
             }
             for source in segment.sources {
+                if source.blendStartMissing {
+                    let who = source.label.map { "source \"\($0)\"" } ?? "source \(source.blend)"
+                    warnings.append(.init(code: "missingBlendStart", message: "\"\(segment.name)\" \(who) has no blendStart; assumed \(segment.videoStart)."))
+                }
                 if !source.blend.hasPrefix("/") {
                     warnings.append(.init(code: "relativeBlend", message: "\"\(source.blend)\" in \"\(segment.name)\" is not an absolute path."))
                 } else if !fileExists(source.blend) {

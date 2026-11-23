@@ -182,4 +182,20 @@ struct VideoMapTests {
         let other = VideoNoteSource(segment: "X", label: nil, blend: "/elsewhere/other.blend", scene: nil, camera: nil, blendFrame: 3)
         #expect(VideoSourceResolver.videoFrame(for: other, in: map) == nil)
     }
+
+    @Test func missingBlendStartWarns() throws {
+        let json = """
+        {"version":1,"segments":[
+          {"name":"S4 split","videoStart":540,"videoEnd":700,"sources":[
+            {"label":"S4L","blend":"/a/ONER.blend","region":[0,0,0.5,1]},
+            {"label":"S4R","blend":"/a/ONER.blend","blendStart":540,"region":[0.5,0,0.5,1]}]}]}
+        """
+        let map = try VideoMapValidator.parse(Data(json.utf8))
+        let result = try VideoMapValidator.validate(map, videoFrameCount: 700, fileExists: { _ in true })
+        let codes = result.warnings.map(\.code)
+        #expect(codes.contains("missingBlendStart"))
+        #expect(result.warnings.first { $0.code == "missingBlendStart" }?.message.contains("S4 split") == true)
+        let found = VideoSourceResolver.sources(in: result.map, videoFrame: 600, drawing: [])
+        #expect(found.map(\.blendFrame) == [600, 600])
+    }
 }
