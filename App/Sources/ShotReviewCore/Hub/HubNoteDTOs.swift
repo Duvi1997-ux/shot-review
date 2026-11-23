@@ -114,6 +114,8 @@ public struct WaitResponse: Codable, Equatable, Sendable {
     /// cancelled, or Claude Code went away), `POST /api/wait/requeue` with this id puts the events
     /// back in the inbox for the next wait.
     public let deliveryId: UUID?
+    /// Keyed by `note.id.uuidString`; nil when the film is a `.blend`.
+    public let videoContext: [String: VideoNoteContext]?
 
     public init(
         hasEvents: Bool,
@@ -124,7 +126,8 @@ public struct WaitResponse: Codable, Equatable, Sendable {
         questions: [ClaudeQuestion] = [],
         message: String? = nil,
         endReason: String? = nil,
-        deliveryId: UUID? = nil
+        deliveryId: UUID? = nil,
+        videoContext: [String: VideoNoteContext]? = nil
     ) {
         self.hasEvents = hasEvents
         self.filmId = filmId
@@ -135,6 +138,7 @@ public struct WaitResponse: Codable, Equatable, Sendable {
         self.message = message
         self.endReason = endReason
         self.deliveryId = deliveryId
+        self.videoContext = videoContext
     }
 
     public static let supersededMessage =

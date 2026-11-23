@@ -98,6 +98,16 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// `true` once `fixedInRev` was recorded from the preview render that shows the fix. Older
     /// builds stored the film revision at fix time instead, which is cleared on load (B8).
     public var fixedInRevRendered: Bool?
+    /// Video films only: where this note's frame comes from in Blender (`[]` = unmapped frame).
+    /// Resolved when the note is made and again while it is still unsent; nil on `.blend` films.
+    public var videoSources: [VideoNoteSource]?
+    /// Set on a sent note when a new frame map changed what its frame maps to, e.g.
+    /// "Map changed — source is now ONER_final.blend f 422".
+    public var mapNotice: String?
+    /// A note carried to a newer version of the video is shown on that film's video at
+    /// `shownOnVideoFrame` (the picture Duvan sees now), not on the film it was written on.
+    public var shownOnFilmId: UUID?
+    public var shownOnVideoFrame: Int?
 
     public init(
         id: UUID = UUID(),
@@ -116,7 +126,11 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         fixedAt: Date? = nil,
         changedDatablocks: [String]? = nil,
         imported: Bool? = nil,
-        fixedInRevRendered: Bool? = nil
+        fixedInRevRendered: Bool? = nil,
+        videoSources: [VideoNoteSource]? = nil,
+        mapNotice: String? = nil,
+        shownOnFilmId: UUID? = nil,
+        shownOnVideoFrame: Int? = nil
     ) {
         self.id = id
         self.shotId = shotId
@@ -135,6 +149,10 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.changedDatablocks = changedDatablocks
         self.imported = imported
         self.fixedInRevRendered = fixedInRevRendered
+        self.videoSources = videoSources
+        self.mapNotice = mapNotice
+        self.shownOnFilmId = shownOnFilmId
+        self.shownOnVideoFrame = shownOnVideoFrame
     }
 }
 

@@ -26,11 +26,19 @@ public enum NoteMessageFormatter {
         lines.append("")
         for note in sortedNotes {
             let shotName = shotNames[note.shotId] ?? "shot"
-            let frameText: String
+            let frameNumbers: String
             if let rangeEnd = note.rangeEnd, rangeEnd > note.blendFrame {
-                frameText = "f \(note.blendFrame)–\(rangeEnd)"
+                frameNumbers = "\(note.blendFrame)–\(rangeEnd)"
             } else {
-                frameText = "f \(note.blendFrame)"
+                frameNumbers = "\(note.blendFrame)"
+            }
+            var frameText = film.isVideo ? "video f \(frameNumbers)" : "f \(frameNumbers)"
+            if film.isVideo {
+                let sources = note.videoSources ?? []
+                let described = sources.isEmpty
+                    ? "unmapped"
+                    : sources.map { "\(($0.blend as NSString).lastPathComponent) f \($0.blendFrame)" }.joined(separator: ", ")
+                frameText += " (\(described))"
             }
             let body = note.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let noteQuote = body.isEmpty ? "(drawing annotation)" : "\"\(body)\""

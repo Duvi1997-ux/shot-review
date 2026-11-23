@@ -42,10 +42,15 @@ public enum NoteImageCompositor {
     /// Composites a note's drawing shapes onto its exact frame PNG (falling back to extracting
     /// the frame from `shot.mov`, or a dark placeholder if no preview exists yet) and writes
     /// `<noteId>-clean.png` and `<noteId>.png` into `<filmDataDir>/notes/`.
+    ///
+    /// A note on a video film never uses preview PNGs: its picture is the exact video frame. With
+    /// `videoFilm` (the newer version the note is shown on) the frame comes from that film's video at
+    /// `note.shownOnVideoFrame`.
     public static func composite(
         note: Note,
         film: Film,
-        shot: Shot?
+        shot: Shot?,
+        videoFilm: Film? = nil
     ) async throws -> CompositedNoteImages {
         let fm = FileManager.default
         let notesDir = AppPaths.noteImagesDir(forMainBlendPath: film.mainBlendPath)
@@ -54,7 +59,12 @@ public enum NoteImageCompositor {
         let cleanURL = AppPaths.noteCleanPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
         let annotatedURL = AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
 
-        let resolvedSource = try await loadBaseFrame(note: note, film: film, shot: shot)
+        let resolvedSource: ResolvedBaseFrame
+        if film.isVideo {
+            resolvedSource = try await loadVideoBaseFrame(note: note, film: film, videoFilm: videoFilm)
+        } else {
+            resolvedSource = try await loadBaseFrame(note: note, film: film, shot: shot)
+        }
 
         // Write `<noteId>-clean.png`
         if let sourcePNGURL = resolvedSource.sourcePNGURL {
@@ -535,6 +545,19 @@ public enum NoteImageCompositor {
     private struct ResolvedBaseFrame {
         let image: CGImage
         let sourcePNGURL: URL?
+    }
+
+    /// The exact frame of the video the note was drawn on (or, for a carried-over note, of the newer
+    /// video it is shown on). A video that cannot be read gives the dark placeholder, never a preview PNG.
+    private static func loadVideoBaseFrame(note: Note, film: Film, videoFilm: Film?) async throws -> ResolvedBaseFrame {
+        let source = videoFilm ?? film
+        let frame = (videoFilm != nil ? note.shownOnVideoFrame : nil) ?? note.blendFrame
+        if let info = source.video?.info,
+           FileManager.default.fileExists(atPath: source.mainBlendPath),
+           let image = try? await VideoProbe.frameImage(URL(fileURLWithPath: source.mainBlendPath), videoFrame: frame, info: info) {
+            return ResolvedBaseFrame(image: image, sourcePNGURL: nil)
+        }
+        return ResolvedBaseFrame(image: try makePlaceholderImage(resolution: source.resolution), sourcePNGURL: nil)
     }
 
     private static func loadBaseFrame(

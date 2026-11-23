@@ -660,7 +660,8 @@ public actor HubService {
             text: trimmed,
             drawing: drawing,
             status: .draft,
-            madeOnRev: resolvedRev
+            madeOnRev: resolvedRev,
+            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, drawing: drawing) : nil
         )
 
         var notes = notesByFilm[filmId] ?? []
@@ -694,6 +695,10 @@ public actor HubService {
         }
         if let newDrawing = request.drawing {
             note.drawing = newDrawing
+            // Which half of a split shot a note points at follows its drawing, until it is sent.
+            if film.isVideo, note.status.isUnsent {
+                note.videoSources = Self.resolveVideoSources(film: film, videoFrame: note.blendFrame, drawing: newDrawing)
+            }
         }
         if request.clearRangeEnd == true {
             note.rangeEnd = nil
@@ -834,7 +839,8 @@ public actor HubService {
             let composited = try await NoteImageCompositor.composite(
                 note: note,
                 film: film,
-                shot: shotsById[note.shotId]
+                shot: shotsById[note.shotId],
+                videoFilm: note.shownOnFilmId.flatMap { shownId in films.first { $0.id == shownId } }
             )
             imagePaths[note.id.uuidString] = composited
         }
@@ -1145,7 +1151,8 @@ public actor HubService {
             noteImagePaths: imagePaths,
             questions: questions,
             message: nil,
-            deliveryId: deliveryId
+            deliveryId: deliveryId,
+            videoContext: film.flatMap { VideoNoteContext.contexts(film: $0, notes: deliveredNotes) }
         )
     }
 
@@ -2040,8 +2047,47 @@ public actor HubService {
         return OpenVideoResult(film: film, warnings: warnings)
     }
 
-    /// Task 4 moves notes onto the new map's frames; nothing to do yet.
-    func remapNotesAfterMapChange(filmIndex: Int, oldMap: VideoMap?, newMap: VideoMap?) {}
+    /// The frame map of a video film changed. A note stays on its video frame (the picture Duvan marked
+    /// has not moved), so what changes is where that frame comes from in Blender: unsent notes are
+    /// re-resolved silently, sent ones keep what Claude was told and get a `mapNotice`.
+    func remapNotesAfterMapChange(filmIndex: Int, oldMap: VideoMap?, newMap: VideoMap?) {
+        let film = films[filmIndex]
+        guard film.isVideo, var notes = notesByFilm[film.id], !notes.isEmpty else { return }
+        var changed = false
+        for idx in notes.indices {
+            var note = notes[idx]
+            // The shots were tiled again from the new map; keep each note in the shot that now holds its frame.
+            if let shot = film.shots.first(where: { $0.frameStart <= note.blendFrame && note.blendFrame <= $0.frameEnd }) {
+                note.shotId = shot.id
+            }
+            let fresh = Self.resolveVideoSources(film: film, videoFrame: note.blendFrame, drawing: note.drawing)
+            if note.status.isUnsent {
+                note.videoSources = fresh
+                note.mapNotice = nil
+            } else if fresh != (note.videoSources ?? []) {
+                note.mapNotice = Self.mapNotice(for: fresh)
+            }
+            if note != notes[idx] {
+                notes[idx] = note
+                changed = true
+            }
+        }
+        guard changed else { return }
+        notesByFilm[film.id] = notes
+        try? persistNotes(notes, film: film)
+        broadcast(.notesChanged(filmId: film.id))
+    }
+
+    static func resolveVideoSources(film: Film, videoFrame: Int, drawing: [DrawingShape]) -> [VideoNoteSource] {
+        guard let map = film.video?.map else { return [] }
+        return VideoSourceResolver.sources(in: map, videoFrame: videoFrame, drawing: drawing)
+    }
+
+    static func mapNotice(for sources: [VideoNoteSource]) -> String {
+        guard !sources.isEmpty else { return "Map changed — this frame is no longer mapped" }
+        let described = sources.map { "\(($0.blend as NSString).lastPathComponent) f \($0.blendFrame)" }
+        return "Map changed — source is now \(described.joined(separator: ", "))"
+    }
 
     /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7).
     /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, moves `.shotreview/<stem>/`

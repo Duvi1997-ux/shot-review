@@ -569,11 +569,17 @@ public struct MCPToolDispatcher: Sendable {
             let filmId: UUID
             let notes: [Note]
             let noteImagePaths: [String: CompositedNoteImages]
+            let videoContext: [String: VideoNoteContext]?
         }
 
         let images = loadMCPImages(for: notes, imagePaths: imagePaths)
         return try encodeSuccess(
-            ShotNotesPayload(filmId: film.id, notes: notes, noteImagePaths: imagePaths),
+            ShotNotesPayload(
+                filmId: film.id,
+                notes: notes,
+                noteImagePaths: imagePaths,
+                videoContext: VideoNoteContext.contexts(film: film, notes: notes)
+            ),
             images: images
         )
     }
