@@ -1,34 +1,42 @@
-# Session hand-off (2026-11-23, final video review: ready to build)
+# Session hand-off (2026-11-23, final video review: built, final review + install + live check left)
 
-**Goal:** Shot Review should open the finished film video Claude exports for Duvan (e.g.
-`/Volumes/WORK DRIVE/Voltik 252 AD/renders/final/test_v1/Voltik_test_v1.mp4`), let him draw notes on its real frames,
-and send them to Claude with each note's source `.blend`/scene/camera/frame worked out from a frame map Claude provides.
+**Goal:** Shot Review opens the finished film video Claude exports (e.g.
+`/Volumes/WORK DRIVE/Voltik 252 AD/renders/final/test_v1/Voltik_test_v1.mp4`), Duvan draws notes on its real frames,
+and Claude gets each note's source `.blend`/scene/camera/frame from a frame map (`<stem>.shotmap.json`).
 
-**Done so far (no code changed yet):**
-- Design approved by Duvan: `docs/superpowers/specs/2026-11-23-final-video-review-design.md` (incl. the 5 "Calls made
-  after the builder review").
-- Build plan written: `docs/superpowers/plans/2026-11-23-final-video-review.md` (8 tasks, TDD, each with tests).
-- Duvan chose **subagent-driven** execution: use `superpowers:subagent-driven-development` with that plan (fresh
-  implementer per task + reviewer per task, whole-branch review at the end).
+**Done (branch `feature/final-video-review`, 13 commits on top of `main`, Duvan OK'd one commit per task):**
+- Design `docs/superpowers/specs/2026-11-23-final-video-review-design.md`, plan `docs/superpowers/plans/2026-11-23-final-video-review.md`.
+- Tasks 1–7 built with subagent-driven development, each reviewed and fix-looped to clean; plus a test-suite
+  stabilisation fix (7cf7ecc) and a gap fix (9a75eef: stored map kept without sidecar; stale shown-on cleared).
+- Task 8 steps 1–2: skill/README/SPEC updated (3474b9f); installed skill `~/.claude/skills/shot-review/SKILL.md`
+  updated; `./Tools/build_app.sh --release && python3 Tools/test_e2e.py` fully green (169 Swift tests).
+- Full ledger with every ruling and deferred minor: `.superpowers/sdd/2026-11-23-final-video-review/progress.md`
+  (git-ignored; read it first — it is the recovery map). Per-task briefs/reports/diffs live beside it.
 
-**Left to do (next step first):**
-- [ ] Create branch `feature/final-video-review` from `main` (Duvan's rule: never work/commit on `main`).
-- [ ] Ask Duvan once whether per-task commits on that branch are OK. He hasn't answered yet; until he says yes, leave
-      changes uncommitted (reviewers then read the working-tree diff per task).
-- [ ] Run Tasks 1–8 of the plan with `superpowers:subagent-driven-development`.
-- [ ] Task 7 (UI): load the `app-brand` skill first; screenshot vs a system window for corners.
-- [ ] Task 8 live check: ask Duvan before writing `Voltik_test_v1.shotmap.json` on WORK DRIVE.
-- [ ] At the end: offer the `~/.claude` sync (`bash ~/.claude/setup/sync.sh`), since the installed skill changes.
+**Left (next step first):**
+- [ ] Whole-branch final review: follow `superpowers:subagent-driven-development` → `references/final-review.md`
+      (most capable model; point it at the ledger's "minor (deferred)" and "watch" lines; one fix wave).
+      Worth triaging there: older banners (missing .blend, shared datablocks, error) may inflate the window like the
+      fixed one; HubService.swift is ~3.8k lines (consider HubService+Versions.swift); duplicated test movie caches;
+      ~2,400 leftover test folders in $TMPDIR; raw error in `unreadableSidecar` warning text.
+- [ ] Ask Duvan before: quitting his running Shot Review and installing `build/Shot Review.app` to `/Applications`,
+      installing the 1.3.0 Blender add-on, and asking him to save + restart Blender.
+- [ ] Live check (Task 8 step 4) from a fresh chat — ASK Duvan first, it writes `Voltik_test_v1.shotmap.json` on
+      WORK DRIVE: `shot_status` → bridgeVersion 1.3.0; `shot_open` with the video + map (ONER 1–539 →
+      `3D/final/ONER_final.blend` blendStart 1; "S4 split" 540–700 two sources S4L region [0,0,0.5,1] and S4R
+      [0.5,0,0.5,1], both ONER_final.blend blendStart 540; "End card" 701–836 → `3D/final/S5_endcard.blend`
+      blendStart 1) → 3 segments, mappingVerified true; Duvan draws one note per segment (both split halves), sends;
+      check payload sources/frames and that the image is the real video frame; `blender_look` with `source` works when
+      that file is open and gives the "isn't open in Blender" message when not.
+- [ ] Commit (Task 8 step 5), then `superpowers:finishing-a-development-branch` (merge only if Duvan says so; never push).
+- [ ] Offer the `~/.claude` sync once (`bash ~/.claude/setup/sync.sh`): the installed shot-review skill changed.
 
 **Gotchas:**
-- `TestFilm/TestFilm.blend` is already modified in git; leave it out of every commit.
-- Voltik video facts: H.264 1920×1080, 24000/1001 fps, 836 frames. Sources: ONER 1–539 (`3D/final/ONER_final.blend`),
-  split 540–700 (S4L left / S4R right, both `ONER_final.blend` f 540–700), end card 701–836 (`3D/final/S5_endcard.blend`).
-  Shot Review's own film for that project (`ONER_final_L1b_wip.blend`) has a different cut now (ONER 1–517, LIFT 518–680),
-  which is why the map is needed.
-- Never open/revert/quit Duvan's Blender or render inside it. Claude never switches his Blender file to reach a source.
-- Old `shotreview-mcp` processes in already-open chats keep old code; live checks need a fresh chat.
+- Never commit `TestFilm/TestFilm.blend` (modified before this work).
+- Never open/revert/quit Duvan's Blender or render in it; Claude never switches his Blender file.
+- Testing the app without touching Duvan's: run a second instance with `SHOTREVIEW_DATA_DIR` in a scratchpad.
+- Old `shotreview-mcp` processes in already-open chats keep old code; the live check needs a fresh chat
+  (the open-film API response shape changed, so old MCP + new hub won't mix).
+- Known: M2/M8 tests failed under load before 7cf7ecc; gate the final with several full-suite runs.
 
-**Verify:** `swift test --package-path App --disable-sandbox` (per-task filters are in the plan), then
-`./Tools/build_app.sh --release && python3 Tools/test_e2e.py`, install to `/Applications`, add-on 1.3.0, live check
-from a fresh chat (plan Task 8).
+**Verify:** `swift test --package-path App --disable-sandbox` (169 tests), `python3 Tools/test_e2e.py`.
