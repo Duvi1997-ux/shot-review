@@ -1,6 +1,6 @@
 import AppKit
 
-/// Decides whether the plain-key menu shortcuts (Space, arrows, n, 1-5, I, O, Esc) may act (M7).
+/// Decides whether the plain-key menu shortcuts (Space, arrows, n, Return, 1-5, I, O, Esc) may act (M7).
 ///
 /// A menu item's key equivalent is matched before the key reaches the focused view. A *disabled*
 /// item doesn't match, so AppKit hands the key on to the first responder: the note field gets its
@@ -13,10 +13,20 @@ final class PlainKeyShortcutGate {
     private var notificationTokens: [NSObjectProtocol] = []
     private var firstResponderObservation: NSKeyValueObservation?
     private var mouseDownMonitor: Any?
+    private var keyDownMonitor: Any?
     private let onChange: (Bool) -> Void
 
     init(onChange: @escaping (Bool) -> Void) {
         self.onChange = onChange
+        // The focused sidebar list takes Space for itself before the menu sees it, so Play never
+        // fired while the sidebar had the keyboard (which it has when the window opens). Plain keys
+        // are offered to the menu first; a key the menu doesn't take goes on to the focused view.
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let ranAsMenuShortcut = MainActor.assumeIsolated {
+                self?.sendPlainKeyToMenuFirst(event) ?? false
+            }
+            return ranAsMenuShortcut ? nil : event
+        }
         // A click anywhere in the main window that isn't on a text field ends typing, as in other Mac
         // apps: the note field would otherwise keep the keyboard and Space, the arrows, N and 1-5 would
         // stay off until Duvan found something that takes focus away.
@@ -50,6 +60,21 @@ final class PlainKeyShortcutGate {
         if let mouseDownMonitor {
             NSEvent.removeMonitor(mouseDownMonitor)
         }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+        }
+    }
+
+    /// Returns true when a plain key (no modifier, or only Shift) pressed in the main window was a
+    /// menu shortcut and ran. Never while text is being edited or a sheet is up: those keys belong to
+    /// the text field or sheet (the menu items are off then too).
+    private func sendPlainKeyToMenuFirst(_ event: NSEvent) -> Bool {
+        guard let window, (event.window ?? NSApp.keyWindow) === window, window.isKeyWindow, window.attachedSheet == nil,
+              !(window.firstResponder is NSText)
+        else { return false }
+        // ⌘, ⌥ and ⌃ shortcuts go the normal way; Shift is allowed (⇧← / ⇧→).
+        guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
+        return NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
     }
 
     private func endTypingIfClickedOutsideText(_ event: NSEvent) {
