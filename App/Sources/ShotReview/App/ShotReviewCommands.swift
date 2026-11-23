@@ -88,20 +88,23 @@ struct ShotReviewCommands: Commands {
             .keyboardShortcut(.downArrow, modifiers: [])
             .disabled(plainKeysOff)
 
-            Divider()
+            // A video renders nothing in Shot Review: its render items are hidden, not greyed.
+            if viewModel.selectedFilm?.isVideo != true {
+                Divider()
 
-            Button("Re-render Current Shot Preview") {
-                viewModel.queuePreviewForCurrentShot()
-            }
-            .keyboardShortcut("r", modifiers: .command)
-            .disabled(noFilm)
+                Button("Re-render Current Shot Preview") {
+                    viewModel.queuePreviewForCurrentShot()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(noFilm)
 
-            Button("Render Final…") {
-                openWindow(id: ShotReviewWindowID.main)
-                viewModel.showingRenderFinalSheet = true
+                Button("Render Final…") {
+                    openWindow(id: ShotReviewWindowID.main)
+                    viewModel.showingRenderFinalSheet = true
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(noFilm || viewModel.isPresentingSheet)
             }
-            .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(noFilm || viewModel.isPresentingSheet)
         }
 
         CommandMenu("Notes") {

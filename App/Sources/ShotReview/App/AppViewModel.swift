@@ -20,6 +20,9 @@ final class AppViewModel {
 
     var films: [Film] = []
     var notesByFilm: [UUID: [Note]] = [:]
+    /// Notes from the previous version of a video that still matter on this one ("from v1"), by the
+    /// newer video's id. They live in their own version's notes; here they are only shown.
+    var carriedByFilm: [UUID: [CarriedNote]] = [:]
     var channelsByFilm: [UUID: ChannelState] = [:]
     var claudeStateByFilm: [UUID: ClaudeConnectionState] = [:]
     var jobs: [RenderJob] = []
@@ -118,6 +121,34 @@ final class AppViewModel {
         notesByFilm[filmId] ?? []
     }
 
+    /// The film's own notes plus, for a newer video version, the carried-over ones placed on this
+    /// video's matching frame (same note id; the copy only moves its frame and shot).
+    func displayNotes(for filmId: UUID) -> [Note] {
+        let own = notes(for: filmId)
+        guard let film = films.first(where: { $0.id == filmId }), film.isVideo,
+              let carried = carriedByFilm[filmId], !carried.isEmpty
+        else { return own }
+        return own + carried.map { Self.displayCopy(of: $0, on: film) }
+    }
+
+    /// Carried-over notes shown on `filmId`, by note id.
+    func carriedNotesById(for filmId: UUID) -> [UUID: CarriedNote] {
+        Dictionary((carriedByFilm[filmId] ?? []).map { ($0.note.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private static func displayCopy(of carried: CarriedNote, on film: Film) -> Note {
+        var note = carried.note
+        let frame = carried.displayVideoFrame
+        let delta = frame - note.blendFrame
+        note.blendFrame = frame
+        note.filmFrame = max(0, frame - 1)
+        note.rangeEnd = note.rangeEnd.map { $0 + delta }
+        if let shot = film.shots.first(where: { $0.frameStart <= frame && frame <= $0.frameEnd }) {
+            note.shotId = shot.id
+        }
+        return note
+    }
+
     func channel(for filmId: UUID) -> ChannelState {
         channelsByFilm[filmId] ?? ChannelState()
     }
@@ -130,15 +161,41 @@ final class AppViewModel {
         notes(for: filmId).filter(\.status.isOpen).count
     }
 
-    /// Notes the next Send delivers. Imported notes Duvan hasn't confirmed never count (S1).
+    /// Notes the next Send delivers. Imported notes Duvan hasn't confirmed never count (S1). A
+    /// carried-over note counts only on the version it was reopened on, which is where it sends from.
     func pendingSendCount(for filmId: UUID) -> Int {
         notes(for: filmId).filter(\.isAwaitingSend).count
+            + (carriedByFilm[filmId] ?? []).filter { $0.note.isAwaitingSend && $0.note.shownOnFilmId == filmId }.count
     }
 
     /// Fixed notes for Check fixes. An unconfirmed imported note is left out: approving it would
-    /// tell Claude about a note Duvan never confirmed (S1).
+    /// tell Claude about a note Duvan never confirmed (S1). A newer video version adds the fixed
+    /// notes carried over from the previous one.
     func fixedNotes(for filmId: UUID) -> [Note] {
-        notes(for: filmId).filter { $0.status == .fixed && !$0.isUnconfirmedImport }
+        displayNotes(for: filmId).filter { $0.status == .fixed && !$0.isUnconfirmedImport }
+    }
+
+    /// Before and after frames for a fixed note on a video. Before is the version the note was made on;
+    /// After is the matching frame of `film` when the note was carried over to it (none on its own version).
+    func videoFixPictures(note: Note, film: Film) async throws -> VideoFixPictures {
+        if let carried = carriedNotesById(for: film.id)[note.id],
+           let owner = films.first(where: { $0.id == carried.ownerFilmId }) {
+            let images = try await VideoFixComparison.images(note: carried.note, owner: owner, shownOn: film)
+            return VideoFixPictures(
+                before: images.before,
+                after: images.after,
+                beforeLabel: "Before · \(carried.fromLabel) f \(carried.note.blendFrame)",
+                afterLabel: "After · \(VideoVersions.label(of: film)) f \(carried.displayVideoFrame)"
+            )
+        }
+        let own = notes(for: film.id).first { $0.id == note.id } ?? note
+        let images = try await VideoFixComparison.images(note: own, owner: film, shownOn: nil)
+        return VideoFixPictures(
+            before: images.before,
+            after: nil,
+            beforeLabel: "Before · \(VideoVersions.label(of: film)) f \(own.blendFrame)",
+            afterLabel: nil
+        )
     }
 
     func startIfNeeded() {
@@ -191,6 +248,7 @@ final class AppViewModel {
             let loadedChannel = await hub.getChannel(filmId: film.id)
             notesByFilm[film.id] = loadedNotes
             channelsByFilm[film.id] = loadedChannel
+            carriedByFilm[film.id] = film.isVideo ? await hub.carriedNotes(for: film.id) : nil
             claudeStateByFilm[film.id] = await hub.claudeConnectionState(for: film.id)
             if seedBaselinesOnly || knownFixedNoteIdsByFilm[film.id] == nil {
                 knownFixedNoteIdsByFilm[film.id] = Set(loadedNotes.filter { $0.status == .fixed }.map(\.id))
@@ -222,6 +280,7 @@ final class AppViewModel {
             self.films = updated
             let remaining = Set(updated.map(\.id))
             self.notesByFilm = self.notesByFilm.filter { remaining.contains($0.key) }
+            self.carriedByFilm = self.carriedByFilm.filter { remaining.contains($0.key) }
             self.channelsByFilm = self.channelsByFilm.filter { remaining.contains($0.key) }
             self.claudeStateByFilm = self.claudeStateByFilm.filter { remaining.contains($0.key) }
             Task { [weak self] in
@@ -284,6 +343,10 @@ final class AppViewModel {
                 guard let self else { return }
                 let updatedNotes = await self.hub.getNotes(filmId: filmId)
                 self.notesByFilm[filmId] = updatedNotes
+                // A newer version shows this film's notes too ("from v1"): refresh what it carries.
+                for film in self.films where film.isVideo && (film.id == filmId || film.video?.previousFilmId == filmId) {
+                    self.carriedByFilm[film.id] = await self.hub.carriedNotes(for: film.id)
+                }
 
                 let currentFixedIds = Set(updatedNotes.filter { $0.status == .fixed }.map(\.id))
                 if self.didSeedNotificationBaselines,
@@ -555,9 +618,11 @@ final class AppViewModel {
     }
 
     func approveNote(filmId: UUID, noteId: UUID) {
+        // A carried-over note is approved where it lives: on the version it was made on.
+        let ownerId = carriedNotesById(for: filmId)[noteId]?.ownerFilmId ?? filmId
         perform(.approveNote) { [self] in
             _ = try await hub.updateNote(
-                filmId: filmId,
+                filmId: ownerId,
                 noteId: noteId,
                 request: UpdateNoteRequest(status: .approved)
             )
@@ -565,6 +630,13 @@ final class AppViewModel {
     }
 
     func reopenNote(filmId: UUID, noteId: UUID, reply: String) {
+        if carriedNotesById(for: filmId)[noteId] != nil {
+            // Reopened from the newer version: Claude gets this version's frame.
+            perform(.reopenNote) { [self] in
+                _ = try await hub.reopenCarriedNote(noteId: noteId, onFilmId: filmId, reply: reply.isEmpty ? nil : reply)
+            }
+            return
+        }
         perform(.reopenNote) { [self] in
             _ = try await hub.updateNote(
                 filmId: filmId,
@@ -614,13 +686,12 @@ final class AppViewModel {
     func openFilmPanel() {
         let panel = NSOpenPanel()
         panel.title = "Open Film"
+        panel.message = "Choose a Blender .blend file or an exported film video (.mp4, .mov, .m4v)."
         panel.prompt = "Open"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        if let blendType = UTType(filenameExtension: "blend") {
-            panel.allowedContentTypes = [blendType]
-        }
+        panel.allowedContentTypes = Self.filmContentTypes
         if panel.runModal() == .OK, let url = panel.url {
             openFilm(at: url)
         }
@@ -653,9 +724,33 @@ final class AppViewModel {
         }
     }
 
+    /// What Open Film accepts: a .blend, or an exported video of the film.
+    private static var filmContentTypes: [UTType] {
+        (["blend"] + VideoProbe.videoExtensions.sorted()).compactMap { UTType(filenameExtension: $0) }
+    }
+
+    private static func isBlend(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "blend"
+    }
+
+    private static func isFilmFile(_ url: URL) -> Bool {
+        url.isFileURL && (isBlend(url) || VideoProbe.isVideoPath(url.path))
+    }
+
     func openFilm(at url: URL) {
-        guard url.isFileURL, url.pathExtension.lowercased() == "blend" else {
+        guard Self.isFilmFile(url) else {
             errorBanner = AppFailure.notABlendFile.banner()
+            return
+        }
+        if VideoProbe.isVideoPath(url.path) {
+            // No map is passed: the hub reads the video's .shotmap.json sidecar if there is one.
+            runAsync(message: "Opening \(url.lastPathComponent)…", failure: .openFilm) { [hub] in
+                let film = try await hub.openFilm(at: url.path, focusUI: true)
+                await MainActor.run {
+                    self.selection = .film(film.id)
+                    self.playerController.sync(film: film)
+                }
+            }
             return
         }
         runAsync(message: "Detecting shots in \(url.lastPathComponent)…", failure: .openFilm) { [hub] in
@@ -918,29 +1013,32 @@ final class AppViewModel {
 
     func relinkFilmPanel(for film: Film) {
         let panel = NSOpenPanel()
-        panel.title = "Relink \(film.name)"
-        panel.message = "Select the moved or renamed .blend file for \(film.name)."
-        panel.prompt = "Relink"
+        panel.title = film.isVideo ? "Locate \(film.name)" : "Relink \(film.name)"
+        panel.message = film.isVideo
+            ? "Select the moved or renamed video file for \(film.name)."
+            : "Select the moved or renamed .blend file for \(film.name)."
+        panel.prompt = film.isVideo ? "Locate" : "Relink"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         if FileManager.default.fileExists(atPath: film.folder) {
             panel.directoryURL = URL(fileURLWithPath: film.folder, isDirectory: true)
         }
-        if let blendType = UTType(filenameExtension: "blend") {
-            panel.allowedContentTypes = [blendType]
-        }
+        panel.allowedContentTypes = film.isVideo
+            ? VideoProbe.videoExtensions.sorted().compactMap { UTType(filenameExtension: $0) }
+            : [UTType(filenameExtension: "blend")].compactMap { $0 }
         if panel.runModal() == .OK, let url = panel.url {
             relinkFilm(filmId: film.id, to: url)
         }
     }
 
     func relinkFilm(filmId: UUID, to url: URL) {
-        guard url.isFileURL, url.pathExtension.lowercased() == "blend" else {
-            errorBanner = AppFailure.notABlendFile.banner()
+        let isVideo = films.first { $0.id == filmId }?.isVideo == true
+        guard url.isFileURL, isVideo ? VideoProbe.isVideoPath(url.path) : Self.isBlend(url) else {
+            errorBanner = (isVideo ? AppFailure.notAVideoFile : AppFailure.notABlendFile).banner()
             return
         }
-        perform(.relinkFilm) { [self] in
+        perform(isVideo ? .relinkVideo : .relinkFilm) { [self] in
             let updated = try await hub.relinkFilm(filmId: filmId, newBlendPath: url.path)
             self.playerController.sync(film: updated)
         }
@@ -1036,13 +1134,15 @@ final class AppViewModel {
 
     @discardableResult
     func handleDroppedFileURLs(_ urls: [URL], ontoFilmId targetFilmId: UUID? = nil) -> Bool {
-        guard let blendURL = urls.first(where: { $0.pathExtension.lowercased() == "blend" }) else {
+        guard let fileURL = urls.first(where: Self.isFilmFile) else {
             return false
         }
-        if let targetFilmId {
-            addExtraBlend(url: blendURL, to: targetFilmId)
+        // A .blend dropped on a .blend film adds its shots; anything else opens on its own.
+        if let targetFilmId, Self.isBlend(fileURL),
+           films.first(where: { $0.id == targetFilmId })?.isVideo == false {
+            addExtraBlend(url: fileURL, to: targetFilmId)
         } else {
-            openFilm(at: blendURL)
+            openFilm(at: fileURL)
         }
         return true
     }
@@ -1061,7 +1161,7 @@ final class AppViewModel {
             return
         }
 
-        if url.isFileURL && url.pathExtension.lowercased() == "blend" {
+        if Self.isFilmFile(url) {
             openFilm(at: url)
         }
     }
@@ -1078,7 +1178,7 @@ final class AppViewModel {
         let inLibrary = films.contains {
             URL(fileURLWithPath: $0.mainBlendPath).standardizedFileURL.path == target
         }
-        guard !inLibrary, url.pathExtension.lowercased() == "blend" else {
+        guard !inLibrary, Self.isFilmFile(url) else {
             openFilm(at: url)
             return
         }

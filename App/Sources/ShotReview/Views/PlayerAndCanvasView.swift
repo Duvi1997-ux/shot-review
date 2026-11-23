@@ -186,6 +186,7 @@ struct PlayerAndCanvasView: View {
                     }
                 } else {
                     PlayerEmptyViewport(
+                        isVideo: film.isVideo,
                         activeJob: activeJobForFilm,
                         hasShots: !film.enabledShots.isEmpty,
                         onRenderPreviews: onRenderPreviews
@@ -475,13 +476,24 @@ private struct WaitingOnFinalBanner: View {
 // MARK: - Player Empty / Rendering Overlay
 
 private struct PlayerEmptyViewport: View {
+    let isVideo: Bool
     let activeJob: RenderJob?
     let hasShots: Bool
     let onRenderPreviews: () -> Void
 
     var body: some View {
         VStack(spacing: Brand.Space.s12) {
-            if let activeJob, activeJob.status == .running {
+            if isVideo {
+                // Only happens while the file is missing; the banner above has Locate….
+                Image(systemName: "play.rectangle")
+                    .font(.system(size: 36, weight: .regular))
+                    .foregroundStyle(Brand.Colors.text3)
+                    .accessibilityHidden(true)
+                Text("Nothing to play until Shot Review can find this video.")
+                    .font(.body)
+                    .foregroundStyle(Brand.Colors.text2)
+                    .multilineTextAlignment(.center)
+            } else if let activeJob, activeJob.status == .running {
                 ProgressView(value: activeJob.progress)
                     .progressViewStyle(.linear)
                     .tint(Brand.Colors.accent)
@@ -599,34 +611,178 @@ private struct TransportBarView: View {
                 .frame(height: 18)
                 .overlay(Brand.Colors.line)
 
-            // Timecode + Shot/Blender Frame Badge
-            HStack(spacing: Brand.Space.s8) {
-                Text(playerController.timecodeText)
-                    .font(Brand.Font.mono(13, weight: .medium))
-                    .foregroundStyle(Brand.Colors.text)
-                    .accessibilityLabel("Timecode \(playerController.timecodeText)")
+            if film.isVideo {
+                // The readout wins over the rate and size on the right when space is short.
+                VideoFrameReadoutView(film: film, videoFrame: playerController.currentVideoFrame)
+                    .layoutPriority(1)
+            } else {
+                // Timecode + Shot/Blender Frame Badge
+                HStack(spacing: Brand.Space.s8) {
+                    Text(playerController.timecodeText)
+                        .font(Brand.Font.mono(13, weight: .medium))
+                        .foregroundStyle(Brand.Colors.text)
+                        .accessibilityLabel("Timecode \(playerController.timecodeText)")
 
-                Text(playerController.shotFrameBadgeText)
-                    .font(Brand.Font.mono(12, weight: .medium))
-                    .foregroundStyle(Brand.Colors.accent)
-                    .padding(BrandChrome.Inset.chip)
-                    .brandBadge(fill: Brand.Colors.accentSoft)
+                    Text(playerController.shotFrameBadgeText)
+                        .font(Brand.Font.mono(12, weight: .medium))
+                        .foregroundStyle(Brand.Colors.accent)
+                        .padding(BrandChrome.Inset.chip)
+                        .brandBadge(fill: Brand.Colors.accentSoft)
+                }
             }
 
             Spacer()
 
-            // Rational FPS & Resolution readout
-            HStack(spacing: Brand.Space.s8) {
+            // Rational FPS & Resolution readout: shown whole, or only the rate, or not at all when the
+            // frame readout needs the room (never truncated to "23.…").
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Brand.Space.s8) {
+                    Text(film.frameRate.displayLabel)
+                    Text("·")
+                        .foregroundStyle(Brand.Colors.text3)
+                    Text(film.resolution.displayLabel)
+                }
                 Text(film.frameRate.displayLabel)
-                    .font(Brand.Font.mono(11))
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .font(Brand.Font.mono(11))
+            .foregroundStyle(Brand.Colors.text2)
+            .lineLimit(1)
+        }
+    }
+}
+
+// MARK: - Video Frame Readout
+
+/// `f 412 · 00:00:17:03 · ONER_final.blend f 412`: the video frame and timecode, then where the frame
+/// comes from in a badge ("not mapped" in secondary text for a gap or a plain video).
+private struct VideoFrameReadoutView: View {
+    let film: Film
+    let videoFrame: Int
+
+    var body: some View {
+        let map = film.video?.map
+        let source = VideoFrameReadout.source(map: map, videoFrame: videoFrame)
+        let full = VideoFrameReadout.text(map: map, videoFrame: videoFrame, fps: film.fps)
+        HStack(spacing: Brand.Space.s8) {
+            Text("f \(videoFrame) · \(VideoTimecode.string(videoFrame: videoFrame, fps: film.fps)) ·")
+                .font(Brand.Font.mono(13, weight: .medium))
+                .foregroundStyle(Brand.Colors.text)
+                .fixedSize()
+
+            if let source {
+                // Whole when it fits; shortened in the middle only when the bar is really too narrow.
+                ViewThatFits(in: .horizontal) {
+                    sourceBadge(Text(source).fixedSize())
+                    sourceBadge(Text(source).truncationMode(.middle))
+                }
+            } else {
+                Text("not mapped")
+                    .font(Brand.Font.mono(12, weight: .medium))
                     .foregroundStyle(Brand.Colors.text2)
-                Text("·")
-                    .foregroundStyle(Brand.Colors.text3)
-                Text(film.resolution.displayLabel)
-                    .font(Brand.Font.mono(11))
-                    .foregroundStyle(Brand.Colors.text2)
+                    .padding(BrandChrome.Inset.chip)
+                    .brandBadge()
             }
         }
+        .help(full)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(full)
+    }
+
+    private func sourceBadge(_ text: some View) -> some View {
+        text
+            .font(Brand.Font.mono(12, weight: .medium))
+            .foregroundStyle(Brand.Colors.accent)
+            .lineLimit(1)
+            .padding(BrandChrome.Inset.chip)
+            .brandBadge(fill: Brand.Colors.accentSoft)
+    }
+}
+
+// MARK: - Video Banners
+
+/// What Duvan must know about a video before trusting its notes: the file is gone, it changed since
+/// the notes were made, or its map has problems. Shown above the player, most serious first.
+struct VideoStatusBanners: View {
+    let film: Film
+    /// The file isn't there right now (checked every few seconds by the film screen).
+    let isMissing: Bool
+    let onLocate: () -> Void
+
+    private var firstWarning: String? {
+        guard let message = film.video?.warnings.first?.message else { return nil }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+            if isMissing {
+                banner(
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: BrandChrome.Status.destructive,
+                    text: "Can't find this video. Connect its drive or point Shot Review to it.",
+                    detail: film.mainBlendPath
+                ) {
+                    Button("Locate…", action: onLocate)
+                        .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                        .controlSize(.small)
+                        .help("Choose the video's new location; its notes are kept")
+                }
+            }
+            if film.video?.changedSinceNotes == true {
+                banner(
+                    symbol: "circle.badge.exclamationmark",
+                    tint: BrandChrome.Status.warning,
+                    text: "This video changed since the notes were made.",
+                    detail: nil
+                ) { EmptyView() }
+            }
+            if let firstWarning {
+                banner(
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: BrandChrome.Status.warning,
+                    text: "Mapping unverified — \(firstWarning). Notes still send, marked unverified.",
+                    detail: nil
+                ) { EmptyView() }
+            }
+        }
+    }
+
+    private func banner<Action: View>(
+        symbol: String,
+        tint: Color,
+        text: String,
+        detail: String?,
+        @ViewBuilder action: () -> Action
+    ) -> some View {
+        HStack(spacing: Brand.Space.s12) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                // No vertical fixedSize: when the window works out its minimum size it asks at a tiny
+                // width, and a fixed-height text would then demand one character per line.
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(Brand.Colors.text)
+                    .lineLimit(3)
+                if let detail {
+                    Text(detail)
+                        .font(Brand.Font.mono(11))
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: Brand.Space.s8)
+            action()
+        }
+        .padding(.horizontal, Brand.Space.s12)
+        .padding(.vertical, Brand.Space.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .brandPanel(fill: Brand.Colors.raised)
+        .accessibilityElement(children: .contain)
     }
 }
 

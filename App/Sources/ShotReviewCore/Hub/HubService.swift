@@ -2370,7 +2370,8 @@ public actor HubService {
         return "Map changed — source is now \(described.joined(separator: ", "))"
     }
 
-    /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7).
+    /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7). A video film is
+    /// relinked to its moved video file instead (same id, notes and data folder; its map stays as it was).
     /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, moves `.shotreview/<stem>/`
     /// along with it, rebases extra `.blend` paths onto the new folder, and re-saves `film.json`,
     /// `notes.json`, and `channel.json` preserving all shots and notes.
@@ -2387,11 +2388,13 @@ public actor HubService {
         let fm = FileManager.default
         let newURL = URL(fileURLWithPath: newBlendPath).standardizedFileURL
         let newPath = newURL.path
-        guard newURL.pathExtension.lowercased() == "blend",
-              fm.fileExists(atPath: newPath)
-        else {
+        // A video is pointed at its moved video file, a film at its moved .blend; never one for the other.
+        let isVideo = films[index].isVideo
+        let rightKind = isVideo ? VideoProbe.isVideoPath(newPath) : newURL.pathExtension.lowercased() == "blend"
+        guard rightKind, fm.fileExists(atPath: newPath) else {
             throw HubServiceError.invalidBlendPath(newPath)
         }
+        let fileKind = isVideo ? "video" : ".blend file"
 
         var film = films[index]
         let oldMainBlendPath = film.mainBlendPath
@@ -2411,12 +2414,12 @@ public actor HubService {
                 $0.id != filmId && URL(fileURLWithPath: $0.mainBlendPath).standardizedFileURL.path == newPath
             }) {
                 throw HubServiceError.validationError(
-                    "\(newURL.lastPathComponent) is already open as the film \"\(other.name)\". Choose a different .blend file."
+                    "\(newURL.lastPathComponent) is already open as the film \"\(other.name)\". Choose a different \(fileKind)."
                 )
             }
             if let existing = try? store.loadFilm(mainBlendPath: newPath), existing.id != filmId {
                 throw HubServiceError.validationError(
-                    "\(newURL.lastPathComponent) already has its own Shot Review film (\"\(existing.name)\"). Choose a different .blend file."
+                    "\(newURL.lastPathComponent) already has its own Shot Review film (\"\(existing.name)\"). Choose a different \(fileKind)."
                 )
             }
         }
@@ -2464,10 +2467,15 @@ public actor HubService {
             return FilmStore.relativeBlendPath(oldAbsolute, relativeToFolder: newFolder)
         }
 
-        for shotIdx in film.shots.indices {
-            film.shots[shotIdx].blendFile = rebasedBlendPath(film.shots[shotIdx].blendFile)
+        if isVideo {
+            // A video's segments name the absolute .blend files the map points at: they stay as they are.
+            film.video?.missing = false
+        } else {
+            for shotIdx in film.shots.indices {
+                film.shots[shotIdx].blendFile = rebasedBlendPath(film.shots[shotIdx].blendFile)
+            }
+            film.extraBlendFiles = film.extraBlendFiles.map(rebasedBlendPath)
         }
-        film.extraBlendFiles = film.extraBlendFiles.map(rebasedBlendPath)
 
         film.mainBlendPath = newPath
         film.folder = newFolder

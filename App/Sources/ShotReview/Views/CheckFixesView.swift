@@ -18,6 +18,17 @@ enum FixComparisonMode: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Video Fix Pictures
+
+/// Before and after frames of a fixed note on a video, decoded straight from the video files.
+/// `after` is nil on the version the note was made on, until a newer version carries it over.
+struct VideoFixPictures {
+    let before: CGImage
+    let after: CGImage?
+    let beforeLabel: String
+    let afterLabel: String?
+}
+
 // MARK: - Check Fixes Modal View (SPEC §10, §13)
 
 struct CheckFixesView: View {
@@ -28,7 +39,17 @@ struct CheckFixesView: View {
     let onReopen: (Note, String) -> Void
     let onRenderPreview: (UUID) -> Void
     let onJumpToNote: (Note) -> Void
+    /// Set for a video film: its frames come from the video files, not from rendered previews.
+    var videoPictures: ((Note) async throws -> VideoFixPictures)? = nil
     let onDismiss: () -> Void
+
+    /// What the video comparison shows for the current note.
+    private enum VideoStage {
+        case loading
+        case ready(before: NSImage, after: NSImage?, beforeLabel: String, afterLabel: String?)
+        case failed(String)
+    }
+    @State private var videoStage: VideoStage = .loading
 
     @State private var currentNoteId: UUID?
     @State private var viewMode: FixComparisonMode = .sideBySide
@@ -80,12 +101,24 @@ struct CheckFixesView: View {
             Divider()
                 .overlay(Brand.Colors.line)
 
-            if let note = currentNote, let state = comparison {
+            if let note = currentNote, videoPictures != nil {
+                VStack(spacing: Brand.Space.s16) {
+                    videoComparisonStage(note: note)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    noteDetailsAndFooter(
+                        note: note,
+                        shotName: currentShot?.name ?? "Video",
+                        isReady: { if case .ready = videoStage { return true } else { return false } }()
+                    )
+                }
+                .padding(Brand.Space.s16)
+            } else if let note = currentNote, let state = comparison {
                 VStack(spacing: Brand.Space.s16) {
                     comparisonStage(note: note, state: state)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    noteDetailsAndFooter(note: note, state: state)
+                    noteDetailsAndFooter(note: note, shotName: state.shotName, isReady: state.isReady)
                 }
                 .padding(Brand.Space.s16)
             } else {
@@ -100,6 +133,132 @@ struct CheckFixesView: View {
         .onChange(of: fixedNotes.map(\.id)) { _, _ in
             syncCurrentNoteSelection()
         }
+        .task(id: videoPictures == nil ? nil : currentNote?.id) {
+            await loadVideoPictures()
+        }
+    }
+
+    private func loadVideoPictures() async {
+        guard let videoPictures, let note = currentNote else { return }
+        videoStage = .loading
+        do {
+            let pictures = try await videoPictures(note)
+            guard !Task.isCancelled else { return }
+            func image(_ cg: CGImage) -> NSImage { NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)) }
+            videoStage = .ready(
+                before: image(pictures.before),
+                after: pictures.after.map(image),
+                beforeLabel: pictures.beforeLabel,
+                afterLabel: pictures.afterLabel
+            )
+        } catch {
+            guard !Task.isCancelled else { return }
+            videoStage = .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Video Comparison Stage
+
+    @ViewBuilder
+    private func videoComparisonStage(note: Note) -> some View {
+        ZStack {
+            BrandChrome.panelShape()
+                .fill(Brand.Colors.bg)
+
+            switch videoStage {
+            case .loading:
+                ProgressView()
+                    .controlSize(.regular)
+                    .accessibilityLabel("Loading the before and after frames")
+
+            case .failed(let detail):
+                VStack(spacing: Brand.Space.s8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(BrandChrome.Status.warning)
+                        .accessibilityHidden(true)
+                    Text("Can't read this note's frames. Connect the drive with the video, then open Check Fixes again.")
+                        .font(.callout)
+                        .foregroundStyle(Brand.Colors.text)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                }
+                .padding(Brand.Space.s24)
+
+            case .ready(let before, let after, let beforeLabel, let afterLabel):
+                if let after, viewMode == .wipe {
+                    WipeComparisonCanvas(
+                        beforeURL: nil,
+                        afterURL: nil,
+                        beforePicture: before,
+                        afterPicture: after,
+                        beforeLabel: beforeLabel,
+                        afterLabel: afterLabel ?? "After",
+                        fallbackAspect: filmAspectRatio,
+                        shapes: note.drawing,
+                        showDrawing: showDrawing,
+                        wipePosition: $wipePosition
+                    )
+                    .padding(Brand.Space.s12)
+                } else {
+                    HStack(spacing: Brand.Space.s12) {
+                        singleFramePane(
+                            url: nil,
+                            picture: before,
+                            label: beforeLabel,
+                            isAfter: false,
+                            shapes: showDrawing ? note.drawing : [],
+                            drawingOpacity: 1.0
+                        )
+                        if let after {
+                            singleFramePane(
+                                url: nil,
+                                picture: after,
+                                label: afterLabel ?? "After",
+                                isAfter: true,
+                                shapes: showDrawing ? note.drawing : [],
+                                drawingOpacity: 0.42
+                            )
+                        } else {
+                            noNewerVersionPane
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                    .padding(Brand.Space.s12)
+                }
+            }
+        }
+        .clipShape(BrandChrome.panelShape())
+        .overlay(
+            BrandChrome.panelShape()
+                .strokeBorder(Brand.Colors.line, lineWidth: 1)
+        )
+    }
+
+    private var noNewerVersionPane: some View {
+        VStack(spacing: Brand.Space.s12) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(Brand.Colors.text2)
+                .accessibilityHidden(true)
+            Text("No newer version yet.")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(Brand.Colors.text)
+            Text("Approve it here, or check it again on the next version Claude exports.")
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+        }
+        .padding(Brand.Space.s24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .brandRow()
     }
 
     // MARK: - Header Bar
@@ -290,6 +449,7 @@ struct CheckFixesView: View {
 
     private func singleFramePane(
         url: URL?,
+        picture: NSImage? = nil,
         label: String,
         isAfter: Bool,
         shapes: [DrawingShape],
@@ -301,6 +461,7 @@ struct CheckFixesView: View {
 
             ComparisonFrameImage(
                 url: url,
+                picture: picture,
                 fallbackAspect: filmAspectRatio
             ) { imageSize in
                 if !shapes.isEmpty {
@@ -418,12 +579,12 @@ struct CheckFixesView: View {
 
     // MARK: - Note Details & Decision Footer
 
-    private func noteDetailsAndFooter(note: Note, state: FixComparisonState) -> some View {
+    private func noteDetailsAndFooter(note: Note, shotName: String, isReady: Bool) -> some View {
         let frameLabel: String = {
             if let rangeEnd = note.rangeEnd, rangeEnd > note.blendFrame {
-                return "\(state.shotName) · f \(note.blendFrame)–\(rangeEnd)"
+                return "\(shotName) · f \(note.blendFrame)–\(rangeEnd)"
             }
-            return "\(state.shotName) · f \(note.blendFrame)"
+            return "\(shotName) · f \(note.blendFrame)"
         }()
         let latestClaudeReply = note.replies.last { $0.from == .claude }
 
@@ -535,7 +696,7 @@ struct CheckFixesView: View {
 
                     Spacer()
 
-                    if state.isReady {
+                    if isReady {
                         Button {
                             commitApprove(note: note)
                         } label: {
@@ -642,7 +803,10 @@ struct CheckFixesView: View {
 
 private struct WipeComparisonCanvas: View {
     let beforeURL: URL?
-    let afterURL: URL
+    let afterURL: URL?
+    /// Frames already in memory (a video's), used instead of loading the URLs.
+    var beforePicture: NSImage? = nil
+    var afterPicture: NSImage? = nil
     let beforeLabel: String
     let afterLabel: String
     let fallbackAspect: CGFloat
@@ -650,8 +814,11 @@ private struct WipeComparisonCanvas: View {
     let showDrawing: Bool
     @Binding var wipePosition: CGFloat
 
-    @State private var beforeImage: NSImage?
-    @State private var afterImage: NSImage?
+    @State private var loadedBefore: NSImage?
+    @State private var loadedAfter: NSImage?
+
+    private var beforeImage: NSImage? { beforePicture ?? loadedBefore }
+    private var afterImage: NSImage? { afterPicture ?? loadedAfter }
 
     private var resolvedAspect: CGFloat {
         if let img = afterImage ?? beforeImage, img.size.width > 0, img.size.height > 0 {
@@ -780,10 +947,10 @@ private struct WipeComparisonCanvas: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: beforeURL) {
-            beforeImage = await ComparisonImageLoader.load(url: beforeURL)
+            loadedBefore = await ComparisonImageLoader.load(url: beforeURL)
         }
         .task(id: afterURL) {
-            afterImage = await ComparisonImageLoader.load(url: afterURL)
+            loadedAfter = await ComparisonImageLoader.load(url: afterURL)
         }
     }
 
@@ -817,10 +984,14 @@ private struct HorizontalRightClipShape: Shape {
 
 private struct ComparisonFrameImage<Overlay: View>: View {
     let url: URL?
+    /// A frame already in memory (a video's), used instead of loading `url`.
+    var picture: NSImage? = nil
     let fallbackAspect: CGFloat
     @ViewBuilder let overlay: (CGSize) -> Overlay
 
-    @State private var image: NSImage?
+    @State private var loaded: NSImage?
+
+    private var image: NSImage? { picture ?? loaded }
 
     private var resolvedAspect: CGFloat {
         if let image, image.size.width > 0, image.size.height > 0 {
@@ -860,7 +1031,7 @@ private struct ComparisonFrameImage<Overlay: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: url) {
-            image = await ComparisonImageLoader.load(url: url)
+            loaded = await ComparisonImageLoader.load(url: url)
         }
     }
 }

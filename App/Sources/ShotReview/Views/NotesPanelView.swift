@@ -29,9 +29,20 @@ enum NoteFilterTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// How a note carried over from the previous version of a video shows on the newer one.
+struct CarriedNoteBadge {
+    /// "v1": the version the note was made on (and still lives in).
+    let fromLabel: String
+    let ownerFilm: Film?
+    /// It was reopened on this version, so this version's Send delivers it.
+    let sendsFromHere: Bool
+}
+
 struct NotesPanelView: View {
     let film: Film
     let notes: [Note]
+    /// Notes carried over from the previous video version, by note id (empty for a .blend film).
+    var carried: [UUID: CarriedNoteBadge] = [:]
     let channel: ChannelState
     let selectedNoteId: UUID?
     let copiedFeedback: Bool
@@ -59,7 +70,7 @@ struct NotesPanelView: View {
     }
 
     private var pendingSendCount: Int {
-        notes.filter(\.isAwaitingSend).count
+        notes.filter { $0.isAwaitingSend && (carried[$0.id]?.sendsFromHere ?? true) }.count
     }
 
     private var fixedCount: Int {
@@ -200,6 +211,7 @@ struct NotesPanelView: View {
                                         shot: group.shot,
                                         shotName: group.shotName,
                                         note: note,
+                                        carried: carried[note.id],
                                         isSelected: note.id == selectedNoteId,
                                         isReopening: reopeningNoteId == note.id,
                                         reopenReplyText: $reopenReplyText,
@@ -440,6 +452,7 @@ private struct NoteCardView: View {
     let shot: Shot?
     let shotName: String
     let note: Note
+    let carried: CarriedNoteBadge?
     let isSelected: Bool
     let isReopening: Bool
     @Binding var reopenReplyText: String
@@ -481,7 +494,9 @@ private struct NoteCardView: View {
     }
 
     private var metadataLine: String {
-        let timecode = film.frameRate.smpteTimecode(forFrameIndex: note.filmFrame)
+        let timecode = film.isVideo
+            ? VideoTimecode.string(videoFrame: note.blendFrame, fps: film.fps)
+            : film.frameRate.smpteTimecode(forFrameIndex: note.filmFrame)
         let framePart: String
         if let rangeEnd = note.rangeEnd, rangeEnd > note.blendFrame {
             framePart = "f \(note.blendFrame)–\(rangeEnd)"
@@ -499,13 +514,7 @@ private struct NoteCardView: View {
         VStack(alignment: .leading, spacing: Brand.Space.s8) {
             // Top row: Thumbnail + metadata + status badge
             HStack(alignment: .top, spacing: Brand.Space.s8) {
-                AsyncThumbnailImage(
-                    candidates: thumbnailCandidates,
-                    fallback: thumbnailFallback,
-                    maxPixelSize: 160,
-                    placeholderSymbol: note.drawing.isEmpty ? "photo" : "pencil.tip",
-                    reloadToken: thumbnailReloadToken
-                )
+                thumbnail
                 .frame(width: 60, height: 34)
                 .clipShape(BrandChrome.badgeShape())
                 .overlay(
@@ -523,6 +532,15 @@ private struct NoteCardView: View {
 
                     HStack(spacing: Brand.Space.s4) {
                         NoteStatusBadge(status: note.status)
+
+                        if let carried {
+                            Text("from \(carried.fromLabel)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Brand.Colors.text2)
+                                .padding(BrandChrome.Inset.badge)
+                                .brandBadge()
+                                .help("Made on \(carried.ownerFilm?.name ?? carried.fromLabel); shown here at the matching frame")
+                        }
 
                         if !note.drawing.isEmpty {
                             HStack(spacing: 2) {
@@ -549,6 +567,20 @@ private struct NoteCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            // The video's map changed after the note was sent: say where its frame comes from now.
+            if let mapNotice = note.mapNotice, !mapNotice.isEmpty {
+                Label {
+                    Text(mapNotice)
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(BrandChrome.Status.warning)
+                }
+            }
+
             // Latest Claude reply inset
             if let reply = latestClaudeReply {
                 VStack(alignment: .leading, spacing: 3) {
@@ -567,6 +599,32 @@ private struct NoteCardView: View {
         }
     }
 
+    /// A video note shows its frame from the file (its annotated picture once Claude has it); a
+    /// carried-over note shows this version's matching frame.
+    @ViewBuilder
+    private var thumbnail: some View {
+        if film.isVideo {
+            VideoFrameThumbnail(
+                film: film,
+                videoFrame: note.blendFrame,
+                maxPixelSize: 160,
+                preferredFile: carried == nil
+                    ? AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
+                    : nil,
+                placeholderSymbol: note.drawing.isEmpty ? "photo" : "pencil.tip",
+                reloadToken: thumbnailReloadToken
+            )
+        } else {
+            AsyncThumbnailImage(
+                candidates: thumbnailCandidates,
+                fallback: thumbnailFallback,
+                maxPixelSize: 160,
+                placeholderSymbol: note.drawing.isEmpty ? "photo" : "pencil.tip",
+                reloadToken: thumbnailReloadToken
+            )
+        }
+    }
+
     private var showsDeleteButton: Bool {
         note.status == .draft && !note.isUnconfirmedImport
     }
@@ -574,6 +632,12 @@ private struct NoteCardView: View {
     /// What VoiceOver reads for the card's select button (A1).
     private var accessibilitySummary: String {
         var parts = ["\(NoteStatusBadge.title(for: note.status)) note", metadataLine]
+        if let carried {
+            parts.append("from \(carried.fromLabel)")
+        }
+        if let mapNotice = note.mapNotice, !mapNotice.isEmpty {
+            parts.append(mapNotice)
+        }
         if !note.text.isEmpty {
             parts.append(note.text)
         }

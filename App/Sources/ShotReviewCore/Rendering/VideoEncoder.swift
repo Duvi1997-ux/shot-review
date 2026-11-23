@@ -302,6 +302,13 @@ public enum VideoEncoder {
     ) -> (url: URL?, isFinal: Bool) {
         let fm = FileManager.default
 
+        // A video plays its own file for every segment; there are no per-shot renders.
+        if film.isVideo {
+            return fm.fileExists(atPath: film.mainBlendPath)
+                ? (URL(fileURLWithPath: film.mainBlendPath), false)
+                : (nil, false)
+        }
+
         if mode == .final, let finalRev = shot.finalRev {
             let finalURL = AppPaths.shotMovieURL(
                 forMainBlendPath: film.mainBlendPath,
@@ -418,6 +425,11 @@ public enum VideoEncoder {
             throw VideoEncoderError.compositionTrackCreationFailed
         }
 
+        if film.isVideo {
+            try await insertWholeVideo(of: timeline, into: composition, videoTrack: videoTrack, film: film)
+            return (composition, timeline)
+        }
+
         let frameDuration = film.frameRate.frameDuration
         var naturalSize = CGSize(width: film.resolution.width, height: film.resolution.height)
         var capturedNaturalSize = false
@@ -473,6 +485,47 @@ public enum VideoEncoder {
 
         composition.naturalSize = naturalSize
         return (composition, timeline)
+    }
+
+    /// A video film: the file's whole video track starts at zero, so film frame n (0-based) is video
+    /// frame n + 1, whatever segments the map tiles over it. Its sound comes along, clipped to the picture.
+    /// A missing file leaves an empty timeline of the right length.
+    private static func insertWholeVideo(
+        of timeline: ShotTimelineMap,
+        into composition: AVMutableComposition,
+        videoTrack: AVMutableCompositionTrack,
+        film: Film
+    ) async throws {
+        let expected = timeline.totalDuration
+        guard let url = timeline.entries.first?.movieURL else {
+            if CMTimeCompare(expected, .zero) > 0 {
+                videoTrack.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: expected))
+            }
+            composition.naturalSize = CGSize(width: film.resolution.width, height: film.resolution.height)
+            return
+        }
+
+        let asset = AVURLAsset(url: url)
+        guard let source = try await asset.loadTracks(withMediaType: .video).first else {
+            throw VideoEncoderError.missingVideoTrack(url)
+        }
+        let (sourceRange, naturalSize, transform) = try await (
+            source.load(.timeRange), source.load(.naturalSize), source.load(.preferredTransform)
+        )
+        let picture = CMTimeRange(start: sourceRange.start, duration: CMTimeMinimum(sourceRange.duration, expected))
+        try videoTrack.insertTimeRange(picture, of: source, at: .zero)
+        videoTrack.preferredTransform = transform
+        composition.naturalSize = naturalSize
+
+        if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
+           let audioRange = try? await audio.load(.timeRange),
+           let audioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let shared = CMTimeRangeGetIntersection(audioRange, otherRange: picture)
+            if CMTimeCompare(shared.duration, .zero) > 0 {
+                // Sound is a nicety: if it can't be added, the picture still plays.
+                try? audioTrack.insertTimeRange(shared, of: audio, at: CMTimeSubtract(shared.start, picture.start))
+            }
+        }
     }
 
     /// Exports a list of shot `.mov` files concatenated back to back into a single delivery `.mov`

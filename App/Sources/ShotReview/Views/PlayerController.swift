@@ -107,6 +107,11 @@ final class PlayerController {
         timeline.frameRate.smpteTimecode(forFrameIndex: currentFilmFrame)
     }
 
+    /// The 1-based video frame under the playhead (a video's film frame n is its frame n + 1).
+    var currentVideoFrame: Int {
+        currentFilmFrame + 1
+    }
+
     var shotFrameBadgeText: String {
         guard let loc = currentLocation else {
             return "—"
@@ -276,6 +281,10 @@ final class PlayerController {
             let resolved = VideoEncoder.resolveShotMovie(for: film, shot: shot, mode: mode)
             return "\(shot.id.uuidString):\(shot.frameStart)-\(shot.frameEnd):p\(shot.previewRev ?? -1):f\(shot.finalRev ?? -1):\(resolved.url?.path ?? "none")"
         }
-        return "\(film.id.uuidString)|\(mode.rawValue)|\(film.fps)/\(film.fpsBase)|\(shotParts.joined(separator: ","))"
+        // A video rebuilds when its file moves, changes or comes back (modified date and size).
+        let videoPart = film.video.map { item in
+            "|video:\(film.mainBlendPath):\(item.info.modifiedAt.timeIntervalSince1970):\(item.info.fileSize):\(item.info.frameCount)"
+        } ?? ""
+        return "\(film.id.uuidString)|\(mode.rawValue)|\(film.fps)/\(film.fpsBase)|\(shotParts.joined(separator: ","))\(videoPart)"
     }
 }

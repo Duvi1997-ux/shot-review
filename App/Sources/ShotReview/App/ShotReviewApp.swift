@@ -155,7 +155,11 @@ struct ContentView: View {
                 viewModel.filmPendingRemoval = nil
             }
         } message: { film in
-            Text("\(film.name).blend, its renders and its notes stay on disk. Open the .blend again to bring it back with its notes.")
+            if film.isVideo {
+                Text("The video and its notes stay on disk. Open the video again to bring it back with its notes.")
+            } else {
+                Text("\(film.name).blend, its renders and its notes stay on disk. Open the .blend again to bring it back with its notes.")
+            }
         }
     }
 
@@ -171,6 +175,127 @@ struct ContentView: View {
 
 private struct SidebarView: View {
     @Bindable var viewModel: AppViewModel
+    /// Version groups Duvan folded away (by the oldest version's id); groups start open.
+    @State private var collapsedGroups: Set<UUID> = []
+
+    private enum Item: Identifiable {
+        case film(Film)
+        case versions(name: String, films: [Film])
+
+        var id: String {
+            switch self {
+            case .film(let film): film.id.uuidString
+            case .versions(_, let films): "versions-" + films[0].id.uuidString
+            }
+        }
+    }
+
+    /// Films in library order; a group of linked video versions takes the place of its first member.
+    private var sidebarItems: [Item] {
+        let groups = VideoVersions.groups(viewModel.films).filter { $0.count > 1 }
+        let groupByMember = Dictionary(
+            groups.flatMap { group in group.map { ($0.id, group) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var placed: Set<UUID> = []
+        var items: [Item] = []
+        for film in viewModel.films {
+            if let group = groupByMember[film.id] {
+                guard placed.insert(group[0].id).inserted else { continue }
+                items.append(.versions(name: VideoVersions.displayName(group), films: group))
+            } else {
+                items.append(.film(film))
+            }
+        }
+        return items
+    }
+
+    private func expansionBinding(for id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { !collapsedGroups.contains(id) },
+            set: { open in
+                if open { collapsedGroups.remove(id) } else { collapsedGroups.insert(id) }
+            }
+        )
+    }
+
+    private func subtitle(for film: Film) -> String {
+        guard film.isVideo else {
+            return film.shots.count == 1 ? "1 shot" : "\(film.shots.count) shots"
+        }
+        if film.video?.missing == true { return "Video · missing" }
+        let mapped = film.shots.filter { $0.name != "Unmapped" && film.video?.map != nil }.count
+        return mapped == 0 ? "Video" : (mapped == 1 ? "Video · 1 segment" : "Video · \(mapped) segments")
+    }
+
+    @ViewBuilder
+    private func coverThumbnail(for film: Film) -> some View {
+        if film.isVideo, let frames = film.video?.info.frameCount, frames > 0 {
+            VideoFrameThumbnail(film: film, videoFrame: max(1, frames / 3), maxPixelSize: 120)
+        } else {
+            AsyncThumbnailImage(
+                url: AppPaths.filmCoverThumbnailURL(for: film),
+                maxPixelSize: 120,
+                placeholderSymbol: "film"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func filmRow(_ film: Film) -> some View {
+        let openCount = viewModel.openNoteCount(for: film.id)
+        let isClaudeWorking = viewModel.claudeState(for: film.id) == .working
+
+        HStack(spacing: Brand.Space.s8) {
+            coverThumbnail(for: film)
+            .frame(width: 40, height: 24)
+            .clipShape(BrandChrome.badgeShape())
+            .overlay(
+                BrandChrome.badgeShape()
+                    .strokeBorder(Brand.Colors.line, lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: Brand.Space.s4) {
+                    Text(film.name)
+                        .lineLimit(1)
+                        .foregroundStyle(Brand.Colors.text)
+                    if isClaudeWorking {
+                        Circle()
+                            .fill(Brand.Colors.accent)
+                            .frame(width: 6, height: 6)
+                            .help("Claude is working on this film")
+                            .accessibilityLabel("Claude is working on this film")
+                    }
+                }
+                Text(subtitle(for: film))
+                    .font(.caption)
+                    .foregroundStyle(Brand.Colors.text2)
+            }
+            Spacer()
+            if openCount > 0 {
+                Text("\(openCount)")
+                    .font(Brand.Font.mono(11, weight: .medium))
+                    .foregroundStyle(Brand.Colors.accent)
+                    .padding(BrandChrome.Inset.badge)
+                    .brandBadge(fill: Brand.Colors.accentSoft)
+            }
+        }
+        .tag(SidebarDestination.film(film.id))
+        .dropDestination(for: URL.self) { items, _ in
+            viewModel.handleDroppedFileURLs(items, ontoFilmId: film.id)
+        }
+        .contextMenu {
+            Button(film.isVideo ? "Reveal Video in Finder" : "Reveal in Finder", systemImage: "folder") {
+                viewModel.revealPathInFinder(film.mainBlendPath)
+            }
+            Divider()
+            // Leaves every file on disk; asks first (M6).
+            Button("Remove from Library…", systemImage: "minus.circle") {
+                viewModel.filmPendingRemoval = film
+            }
+        }
+    }
 
     var body: some View {
         List(selection: $viewModel.selection) {
@@ -179,61 +304,21 @@ private struct SidebarView: View {
                     Label("Library", systemImage: "film")
                         .tag(SidebarDestination.library)
                 } else {
-                    ForEach(viewModel.films) { film in
-                        let openCount = viewModel.openNoteCount(for: film.id)
-                        let isClaudeWorking = viewModel.claudeState(for: film.id) == .working
-
-                        HStack(spacing: Brand.Space.s8) {
-                            AsyncThumbnailImage(
-                                url: AppPaths.filmCoverThumbnailURL(for: film),
-                                maxPixelSize: 120,
-                                placeholderSymbol: "film"
-                            )
-                            .frame(width: 40, height: 24)
-                            .clipShape(BrandChrome.badgeShape())
-                            .overlay(
-                                BrandChrome.badgeShape()
-                                    .strokeBorder(Brand.Colors.line, lineWidth: 1)
-                            )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: Brand.Space.s4) {
-                                    Text(film.name)
-                                        .lineLimit(1)
-                                        .foregroundStyle(Brand.Colors.text)
-                                    if isClaudeWorking {
-                                        Circle()
-                                            .fill(Brand.Colors.accent)
-                                            .frame(width: 6, height: 6)
-                                            .help("Claude is working on this film")
-                                            .accessibilityLabel("Claude is working on this film")
-                                    }
+                    ForEach(sidebarItems) { item in
+                        switch item {
+                        case .film(let film):
+                            filmRow(film)
+                        case .versions(let name, let versions):
+                            // Versions linked by `previous` sit under one name, oldest first.
+                            DisclosureGroup(isExpanded: expansionBinding(for: versions[0].id)) {
+                                ForEach(versions) { film in
+                                    filmRow(film)
                                 }
-                                Text(film.shots.count == 1 ? "1 shot" : "\(film.shots.count) shots")
-                                    .font(.caption)
-                                    .foregroundStyle(Brand.Colors.text2)
-                            }
-                            Spacer()
-                            if openCount > 0 {
-                                Text("\(openCount)")
-                                    .font(Brand.Font.mono(11, weight: .medium))
-                                    .foregroundStyle(Brand.Colors.accent)
-                                    .padding(BrandChrome.Inset.badge)
-                                    .brandBadge(fill: Brand.Colors.accentSoft)
-                            }
-                        }
-                        .tag(SidebarDestination.film(film.id))
-                        .dropDestination(for: URL.self) { items, _ in
-                            viewModel.handleDroppedFileURLs(items, ontoFilmId: film.id)
-                        }
-                        .contextMenu {
-                            Button("Reveal in Finder", systemImage: "folder") {
-                                viewModel.revealPathInFinder(film.mainBlendPath)
-                            }
-                            Divider()
-                            // Leaves every file on disk; asks first (M6).
-                            Button("Remove from Library…", systemImage: "minus.circle") {
-                                viewModel.filmPendingRemoval = film
+                            } label: {
+                                Label(name, systemImage: "film.stack")
+                                    .lineLimit(1)
+                                    .foregroundStyle(Brand.Colors.text)
+                                    .help(name)
                             }
                         }
                     }
@@ -254,7 +339,7 @@ private struct SidebarView: View {
                 } label: {
                     Label("Open Film…", systemImage: "plus")
                 }
-                .help("Open a .blend film (⌘O)")
+                .help("Open a .blend film or an exported film video (⌘O)")
             }
         }
     }
@@ -315,8 +400,20 @@ private struct FilmDetailView: View {
         film.enabledShots.filter(\.needsPreview).count
     }
 
-    private var filmNotes: [Note] {
-        viewModel.notes(for: film.id)
+    /// Own notes plus, on a newer video version, the ones carried over from the previous version.
+    private var displayedNotes: [Note] {
+        viewModel.displayNotes(for: film.id)
+    }
+
+    /// "from v1" (and where they send from) for the carried-over notes, by note id.
+    private var carriedBadges: [UUID: CarriedNoteBadge] {
+        viewModel.carriedNotesById(for: film.id).mapValues { carried in
+            CarriedNoteBadge(
+                fromLabel: carried.fromLabel,
+                ownerFilm: viewModel.films.first { $0.id == carried.ownerFilmId },
+                sendsFromHere: carried.note.shownOnFilmId == film.id
+            )
+        }
     }
 
     private var filmChannel: ChannelState {
@@ -337,13 +434,45 @@ private struct FilmDetailView: View {
     }
 
     private var shotCountSubtitle: String {
+        if film.isVideo, let info = film.video?.info {
+            return "Video · \(info.frameCount) frames · \(film.frameRate.displayLabel)"
+        }
         let count = film.enabledShots.count
         return count == 1 ? "1 shot" : "\(count) shots"
     }
 
+    /// A video renders nothing in Shot Review: its menu only reveals the file or removes it.
+    private var videoOptionsMenu: some View {
+        Menu {
+            Button {
+                viewModel.revealPathInFinder(film.mainBlendPath)
+            } label: {
+                Label("Reveal Video in Finder", systemImage: "folder")
+            }
+
+            Divider()
+
+            Button {
+                viewModel.filmPendingRemoval = film
+            } label: {
+                Label("Remove from Library…", systemImage: "minus.circle")
+            }
+        } label: {
+            Label("Video Options", systemImage: "ellipsis")
+        }
+        .help("Video options")
+        .accessibilityLabel("Video options")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Brand.Space.s16) {
-            if isMainBlendMissing {
+            if film.isVideo {
+                VideoStatusBanners(
+                    film: film,
+                    isMissing: isMainBlendMissing,
+                    onLocate: { viewModel.relinkFilmPanel(for: film) }
+                )
+            } else if isMainBlendMissing {
                 MissingBlendBannerView(
                     path: film.mainBlendPath,
                     onRelink: {
@@ -370,7 +499,7 @@ private struct FilmDetailView: View {
                     PlayerAndCanvasView(
                         film: film,
                         playerController: viewModel.playerController,
-                        notes: filmNotes,
+                        notes: displayedNotes,
                         selectedNoteId: viewModel.selectedNoteId,
                         activeTool: $viewModel.activeDrawingTool,
                         activeColor: $viewModel.activeDrawingColor,
@@ -429,7 +558,11 @@ private struct FilmDetailView: View {
                             viewModel.toggleShotEnabled(filmId: film.id, shot: shot)
                         },
                         onRevealFrames: { shot in
-                            viewModel.revealShotFrames(film: film, shot: shot)
+                            if film.isVideo {
+                                viewModel.revealPathInFinder(film.mainBlendPath)
+                            } else {
+                                viewModel.revealShotFrames(film: film, shot: shot)
+                            }
                         }
                     )
                 }
@@ -437,7 +570,8 @@ private struct FilmDetailView: View {
 
                 NotesPanelView(
                     film: film,
-                    notes: filmNotes,
+                    notes: displayedNotes,
+                    carried: carriedBadges,
                     channel: filmChannel,
                     selectedNoteId: viewModel.selectedNoteId,
                     copiedFeedback: viewModel.copiedMessageFeedback,
@@ -479,14 +613,17 @@ private struct FilmDetailView: View {
         .navigationTitle(film.name)
         .navigationSubtitle(shotCountSubtitle)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Playback Mode", selection: playbackModeBinding) {
-                    ForEach(PlaybackMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
+            // A video has no Preview and Final renders: the switch is hidden, not greyed.
+            if !film.isVideo {
+                ToolbarItem(placement: .principal) {
+                    Picker("Playback Mode", selection: playbackModeBinding) {
+                        ForEach(PlaybackMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .help("Switch between Preview and Final shot movies")
                 }
-                .pickerStyle(.segmented)
-                .help("Switch between Preview and Final shot movies")
             }
 
             ToolbarItem(placement: .navigation) {
@@ -512,76 +649,80 @@ private struct FilmDetailView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if dirtyPreviewCount > 0 {
+                if film.isVideo {
+                    videoOptionsMenu
+                } else {
+                    if dirtyPreviewCount > 0 {
+                        Button {
+                            viewModel.queuePreviews(for: film.id)
+                        } label: {
+                            Label("Render Previews (\(dirtyPreviewCount))", systemImage: "play.square.stack")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .help(dirtyPreviewCount == 1
+                            ? "Render a preview of the 1 shot that changed"
+                            : "Render previews of the \(dirtyPreviewCount) shots that changed")
+                        .disabled(viewModel.isBusy)
+                    }
+
                     Button {
-                        viewModel.queuePreviews(for: film.id)
+                        viewModel.showingRenderFinalSheet = true
                     } label: {
-                        Label("Render Previews (\(dirtyPreviewCount))", systemImage: "play.square.stack")
+                        Label("Render Final…", systemImage: "film.stack")
                             .labelStyle(.titleAndIcon)
                     }
-                    .help(dirtyPreviewCount == 1
-                        ? "Render a preview of the 1 shot that changed"
-                        : "Render previews of the \(dirtyPreviewCount) shots that changed")
-                    .disabled(viewModel.isBusy)
+                    .help("Render final ProRes shots (⇧⌘R)")
+                    .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
+
+                    Menu {
+                        Button {
+                            viewModel.addExtraBlendPanel(for: film)
+                        } label: {
+                            Label("Add Extra .blend…", systemImage: "plus.rectangle.on.folder")
+                        }
+
+                        Button {
+                            viewModel.redetectShots(for: film.id)
+                        } label: {
+                            Label("Re-detect Shots", systemImage: "arrow.triangle.2.circlepath")
+                        }
+
+                        Divider()
+
+                        Button {
+                            viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
+                        } label: {
+                            Label("Re-render All Previews", systemImage: "arrow.clockwise")
+                        }
+
+                        Divider()
+
+                        Button {
+                            viewModel.assembleFinalFilm(for: film.id)
+                        } label: {
+                            Label("Assemble Final Film (ProRes)", systemImage: "film.stack")
+                        }
+                        .disabled(!film.canAssembleFinal || viewModel.isBusy)
+
+                        Button {
+                            viewModel.revealRendersFolder(for: film)
+                        } label: {
+                            Label("Reveal Renders Folder", systemImage: "folder")
+                        }
+
+                        Divider()
+
+                        Button {
+                            viewModel.filmPendingRemoval = film
+                        } label: {
+                            Label("Remove from Library…", systemImage: "minus.circle")
+                        }
+                    } label: {
+                        Label("Film Options", systemImage: "ellipsis")
+                    }
+                    .help("Film options")
+                    .accessibilityLabel("Film options")
                 }
-
-                Button {
-                    viewModel.showingRenderFinalSheet = true
-                } label: {
-                    Label("Render Final…", systemImage: "film.stack")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Render final ProRes shots (⇧⌘R)")
-                .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
-
-                Menu {
-                    Button {
-                        viewModel.addExtraBlendPanel(for: film)
-                    } label: {
-                        Label("Add Extra .blend…", systemImage: "plus.rectangle.on.folder")
-                    }
-
-                    Button {
-                        viewModel.redetectShots(for: film.id)
-                    } label: {
-                        Label("Re-detect Shots", systemImage: "arrow.triangle.2.circlepath")
-                    }
-
-                    Divider()
-
-                    Button {
-                        viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
-                    } label: {
-                        Label("Re-render All Previews", systemImage: "arrow.clockwise")
-                    }
-
-                    Divider()
-
-                    Button {
-                        viewModel.assembleFinalFilm(for: film.id)
-                    } label: {
-                        Label("Assemble Final Film (ProRes)", systemImage: "film.stack")
-                    }
-                    .disabled(!film.canAssembleFinal || viewModel.isBusy)
-
-                    Button {
-                        viewModel.revealRendersFolder(for: film)
-                    } label: {
-                        Label("Reveal Renders Folder", systemImage: "folder")
-                    }
-
-                    Divider()
-
-                    Button {
-                        viewModel.filmPendingRemoval = film
-                    } label: {
-                        Label("Remove from Library…", systemImage: "minus.circle")
-                    }
-                } label: {
-                    Label("Film Options", systemImage: "ellipsis")
-                }
-                .help("Film options")
-                .accessibilityLabel("Film options")
             }
         }
         .task(id: film.mainBlendPath) {
@@ -640,6 +781,9 @@ private struct FilmDetailView: View {
                 onJumpToNote: { note in
                     viewModel.selectAndJumpToNote(note)
                 },
+                videoPictures: film.isVideo ? { [viewModel, film] note in
+                    try await viewModel.videoFixPictures(note: note, film: film)
+                } : nil,
                 onDismiss: { viewModel.showingCheckFixesSheet = false }
             )
         }
@@ -716,7 +860,7 @@ struct EmptyLibraryView: View {
                     .font(.headline)
                     .foregroundStyle(Brand.Colors.text)
 
-                Text("Drop a Blender .blend file here, or open one (⌘O), to watch its shots and leave notes for Claude.")
+                Text("Drop a Blender .blend file or an exported film video here, or open one (⌘O), to watch it and leave notes for Claude.")
                     .font(.body)
                     .foregroundStyle(Brand.Colors.text2)
                     .multilineTextAlignment(.center)

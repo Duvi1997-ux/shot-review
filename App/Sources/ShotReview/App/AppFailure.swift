@@ -12,11 +12,13 @@ struct AppErrorBanner: Equatable {
 enum AppFailure {
     case startHub
     case notABlendFile
+    case notAVideoFile
     case openFilm
     case addExtraBlend
     case redetectShots
     case removeFilm
     case relinkFilm
+    case relinkVideo
     case saveNote
     case deleteNote
     case restoreDeletedNote
@@ -43,7 +45,9 @@ enum AppFailure {
         case .startHub:
             "Shot Review couldn't start its local hub, so Claude can't reach it. Your films and notes on disk are untouched. Quit and reopen Shot Review to try again."
         case .notABlendFile:
-            "That isn't a .blend file. Choose a Blender .blend file instead."
+            "That isn't a .blend file or a film video. Choose a Blender .blend file, or an .mp4, .mov or .m4v video."
+        case .notAVideoFile:
+            "That isn't a video file. Choose the moved .mp4, .mov or .m4v video instead."
         case .openFilm:
             "The film couldn't be opened. The .blend file wasn't changed."
         case .addExtraBlend:
@@ -54,6 +58,8 @@ enum AppFailure {
             "The film wasn't removed from the library. Nothing on disk was changed."
         case .relinkFilm:
             "The film wasn't relinked. It still points to the old .blend, and its notes and renders are kept."
+        case .relinkVideo:
+            "The video wasn't located. It still points to the old file, and its notes are kept."
         case .saveNote:
             "The note wasn't saved. It's still in the note field, so press Return to try again."
         case .deleteNote:

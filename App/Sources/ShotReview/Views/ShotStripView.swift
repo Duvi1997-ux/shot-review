@@ -38,56 +38,15 @@ struct ShotStripView: View {
                         onSelect: { onSelectShot(shot) }
                     )
                     .contextMenu {
-                        Button {
-                            onRerenderPreview(shot)
-                        } label: {
-                            Label("Re-render Preview", systemImage: "arrow.clockwise")
-                        }
-
-                        Button {
-                            onRenderFinal(shot)
-                        } label: {
-                            Label("Render Final", systemImage: "sparkles.tv")
-                        }
-
-                        Divider()
-
-                        Button {
-                            onMarkChanged(shot)
-                        } label: {
-                            Label("Mark Changed", systemImage: "circle.badge.exclamationmark")
-                        }
-
-                        Button {
-                            renameDraft = shot.name
-                            renamingShot = shot
-                        } label: {
-                            Label("Rename…", systemImage: "pencil")
-                        }
-
-                        if isSelected {
-                            SplitAtPlayheadButton(
-                                shot: shot,
-                                playerController: playerController,
-                                onSplit: { frame in onSplitShot(shot, frame) }
-                            )
-                        }
-
-                        Button {
-                            onToggleEnabled(shot)
-                        } label: {
-                            Label(
-                                shot.enabled ? "Disable Shot" : "Enable Shot",
-                                systemImage: shot.enabled ? "eye.slash" : "eye"
-                            )
-                        }
-
-                        Divider()
-
-                        Button {
-                            onRevealFrames(shot)
-                        } label: {
-                            Label("Reveal Frames in Finder", systemImage: "folder")
+                        if film.isVideo {
+                            // A video's segments come from Claude's map: nothing to render, rename or split here.
+                            Button {
+                                onRevealFrames(shot)
+                            } label: {
+                                Label("Reveal Video in Finder", systemImage: "folder")
+                            }
+                        } else {
+                            blendShotMenu(shot: shot, isSelected: isSelected)
                         }
                     }
                 }
@@ -106,6 +65,61 @@ struct ShotStripView: View {
                     renamingShot = nil
                 }
             )
+        }
+    }
+
+    @ViewBuilder
+    private func blendShotMenu(shot: Shot, isSelected: Bool) -> some View {
+        Button {
+            onRerenderPreview(shot)
+        } label: {
+            Label("Re-render Preview", systemImage: "arrow.clockwise")
+        }
+
+        Button {
+            onRenderFinal(shot)
+        } label: {
+            Label("Render Final", systemImage: "sparkles.tv")
+        }
+
+        Divider()
+
+        Button {
+            onMarkChanged(shot)
+        } label: {
+            Label("Mark Changed", systemImage: "circle.badge.exclamationmark")
+        }
+
+        Button {
+            renameDraft = shot.name
+            renamingShot = shot
+        } label: {
+            Label("Rename…", systemImage: "pencil")
+        }
+
+        if isSelected {
+            SplitAtPlayheadButton(
+                shot: shot,
+                playerController: playerController,
+                onSplit: { frame in onSplitShot(shot, frame) }
+            )
+        }
+
+        Button {
+            onToggleEnabled(shot)
+        } label: {
+            Label(
+                shot.enabled ? "Disable Shot" : "Enable Shot",
+                systemImage: shot.enabled ? "eye.slash" : "eye"
+            )
+        }
+
+        Divider()
+
+        Button {
+            onRevealFrames(shot)
+        } label: {
+            Label("Reveal Frames in Finder", systemImage: "folder")
         }
     }
 
@@ -161,11 +175,7 @@ private struct ShotTileView: View {
             VStack(alignment: .leading, spacing: Brand.Space.s8) {
                 // Thumbnail header
                 ZStack(alignment: .topTrailing) {
-                    AsyncThumbnailImage(
-                        url: AppPaths.shotThumbnailPNGURL(for: film, shot: shot),
-                        maxPixelSize: 320,
-                        placeholderSymbol: "film"
-                    )
+                    thumbnail
                     .frame(width: 164, height: 64)
                     .clipShape(BrandChrome.fieldShape())
                     .overlay(
@@ -175,8 +185,11 @@ private struct ShotTileView: View {
                     // A turned-off shot dims its picture once; its name stays readable (text2).
                     .opacity(shot.enabled ? 1.0 : 0.45)
 
-                    ShotStateBadge(shot: shot, activeJob: activeJob)
-                        .padding(6)
+                    // A video has no renders, so no render state.
+                    if !film.isVideo {
+                        ShotStateBadge(shot: shot, activeJob: activeJob)
+                            .padding(6)
+                    }
                 }
 
                 // Footer: Shot name + frame count
@@ -188,7 +201,7 @@ private struct ShotTileView: View {
 
                     Spacer(minLength: 4)
 
-                    Text("\(shot.frameCount)f")
+                    Text(film.isVideo ? "f \(shot.frameStart)–\(shot.frameEnd)" : "\(shot.frameCount)f")
                         .font(Brand.Font.mono(11))
                         .foregroundStyle(Brand.Colors.text2)
                 }
@@ -208,9 +221,29 @@ private struct ShotTileView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(shot.enabled
-            ? "\(shot.name), \(shot.frameCount) frames"
-            : "\(shot.name), \(shot.frameCount) frames, turned off")
+        .accessibilityLabel(film.isVideo
+            ? "\(shot.name), frames \(shot.frameStart) to \(shot.frameEnd)"
+            : shot.enabled
+                ? "\(shot.name), \(shot.frameCount) frames"
+                : "\(shot.name), \(shot.frameCount) frames, turned off")
+    }
+
+    /// A video's segment shows its middle frame from the file; a .blend shot its rendered frame.
+    @ViewBuilder
+    private var thumbnail: some View {
+        if film.isVideo {
+            VideoFrameThumbnail(
+                film: film,
+                videoFrame: (shot.frameStart + shot.frameEnd) / 2,
+                maxPixelSize: 320
+            )
+        } else {
+            AsyncThumbnailImage(
+                url: AppPaths.shotThumbnailPNGURL(for: film, shot: shot),
+                maxPixelSize: 320,
+                placeholderSymbol: "film"
+            )
+        }
     }
 }
 

@@ -39,7 +39,8 @@ public enum VideoVersions {
         URL(fileURLWithPath: film.mainBlendPath).deletingPathExtension().lastPathComponent
     }
 
-    static func label(of film: Film) -> String {
+    /// "v2" for `Voltik_test_v2.mp4`, else the film's name.
+    public static func label(of film: Film) -> String {
         versionSplit(stem(of: film))?.label ?? film.name
     }
 

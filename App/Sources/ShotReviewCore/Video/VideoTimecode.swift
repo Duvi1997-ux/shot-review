@@ -84,3 +84,37 @@ public struct VideoNoteContext: Codable, Equatable, Sendable {
         return result
     }
 }
+
+/// The player's frame readout for a video: `f 412 · 00:00:17:03 · ONER_final.blend f 412`.
+public enum VideoFrameReadout {
+    /// Frame, timecode and where the frame comes from ("not mapped" for a gap or a plain video).
+    public static func text(map: VideoMap?, videoFrame: Int, fps: Int) -> String {
+        let head = "f \(videoFrame) · \(VideoTimecode.string(videoFrame: videoFrame, fps: fps))"
+        return "\(head) · \(source(map: map, videoFrame: videoFrame) ?? "not mapped")"
+    }
+
+    /// `ONER_final.blend f 412`; a split frame names its sources' labels, grouped by file and frame:
+    /// `ONER_final.blend f 600 (S4L / S4R)`. Nil when the frame has no source.
+    public static func source(map: VideoMap?, videoFrame: Int) -> String? {
+        guard let map else { return nil }
+        let sources = VideoSourceResolver.sources(in: map, videoFrame: videoFrame, drawing: [])
+        guard !sources.isEmpty else { return nil }
+
+        var groups: [(key: String, labels: [String])] = []
+        for source in sources {
+            let key = "\(URL(fileURLWithPath: source.blend).lastPathComponent) f \(source.blendFrame)"
+            let label = source.label.flatMap { $0.isEmpty ? nil : $0 }
+            if let index = groups.firstIndex(where: { $0.key == key }) {
+                if let label { groups[index].labels.append(label) }
+            } else {
+                groups.append((key, label.map { [$0] } ?? []))
+            }
+        }
+        let showLabels = sources.count > 1
+        return groups.map { group in
+            showLabels && !group.labels.isEmpty
+                ? "\(group.key) (\(group.labels.joined(separator: " / ")))"
+                : group.key
+        }.joined(separator: " / ")
+    }
+}
