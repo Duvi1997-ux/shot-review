@@ -560,6 +560,9 @@ Tonight must-ship: M0–M6. M7–M8 if time allows; whatever is left goes first 
 
 ## 19. Phase 2 (not tonight)
 
+Reviewing an exported video (frame map, split screens, versions) was built after this spec; see
+`docs/superpowers/specs/2026-11-23-final-video-review-design.md`. It is not a Phase 2 item any more.
+
 - "Start Claude for me": launch a headless Claude Code session per batch when a `claude` CLI exists.
 - Claude built into the app with an API key, for when no chat is open.
 - Automatic dependency tracking (which shots a datablock change affects).

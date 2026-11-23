@@ -11,6 +11,12 @@ Native macOS app for reviewing Blender 3D product films together with Claude Cod
 5. **Re-render only what changed & Check Fixes (`⌘⌥F`)** — Shot Review snapshots your live scene, re-renders only touched shots, and lets you inspect Before/After side-by-side or with a wipe slider before approving or reopening.
 6. **Render Final (`⌘⇧R`)** — renders only changed shots one at a time in background Cycles (16-bit AgX-baked PNGs, pause/resume safe), encodes ProRes 422 HQ per shot and stitched full film, and delivers non-overwriting `_vNNN.mov` files into `renders/`.
 
+### Reviewing an exported video
+
+Open a finished video (`.mp4`, `.mov`, `.m4v`) the same way, or let Claude open it with `shot_open`. Notes carry the real video frame, timecode and, through a frame map, the source `.blend`, scene, camera and Blender frame. Claude writes the map as `<video stem>.shotmap.json` next to the video (or passes it inline as `map`); split screens use `region`, new versions set `previous`, and fixed notes carry over to the next version for you to approve or reopen. A video without a map still opens as a plain video. Re-render, Render Final and shot detection don't apply to videos. See `docs/superpowers/specs/2026-11-23-final-video-review-design.md`.
+
+`shot_open` inputs: `path` (a `.blend` or a `.mp4` / `.mov` / `.m4v`) and an optional `map` (the sidecar JSON object, videos only).
+
 ## Architecture
 
 - **`Shot Review.app`** (`App/Sources/ShotReview` + `ShotReviewCore`): Native Swift 6 / SwiftUI macOS app containing the local Hub (`127.0.0.1:7790–7799`, bearer-token authenticated), background Render Queue, AVFoundation rational-fps Video Encoder, and native review UI.
@@ -22,7 +28,7 @@ Native macOS app for reviewing Blender 3D product films together with Claude Cod
 
 | Shortcut | Action |
 |---|---|
-| `⌘O` | Open Film (`.blend`) |
+| `⌘O` | Open Film (`.blend`) or video |
 | `⌘,` | Settings |
 | `Space` | Play / Pause |
 | `←` / `→` | Step back / forward 1 frame |

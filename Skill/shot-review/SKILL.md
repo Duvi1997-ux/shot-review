@@ -19,7 +19,7 @@ Then stop.
 When Duvan asks to review a Blender film or mentions **Shot Review**:
 
 1. Call `shot_status` to check the hub, open films, queue, and connected Blender bridges.
-2. Call `shot_open` with the main `.blend` file path.
+2. Call `shot_open` with the main `.blend` file path (or, for an exported video, follow "Reviewing an exported film" below).
 3. Tell Duvan in one sentence to watch the film in Shot Review, draw notes on frames, and press **Send to Claude**.
 4. Immediately call `shot_wait` instead of ending your turn.
 5. If `shot_wait` returns `"Nothing from Duvan yet; call shot_wait again."`, call `shot_wait` again right away.
@@ -29,13 +29,13 @@ When Duvan asks to review a Blender film or mentions **Shot Review**:
 
 When `shot_wait` delivers notes (or when reading notes with `shot_notes`):
 
-1. Inspect each note's annotated frame picture, shot name, camera, and Blender frame number (`blendFrame`).
+1. Inspect each note's annotated frame picture, shot name, camera, and Blender frame number (`blendFrame`). For a note on an exported video, see "Reviewing an exported film" below.
 2. Read the live Blender scene with `blender_scene` (`summary` first, then `full` or `object:<name>` if needed).
 3. Make small, labelled edits with `blender_exec`:
    - Set `label` to a short description of what changed (Blender records one undo step named `Claude: <label>`). Code that only reads the scene adds no undo step and puts the playhead back.
    - Pass `note` (the note UUID) so changed datablocks attach to the note.
    - The reply's `shotsMarkedDirty` lists the shots Shot Review found changed (their camera changed, or a changed object is in frame); `sharedDatablocksChanged` lists world, light and scene-setting changes that may affect every shot.
-4. Check your own change visually with `blender_look` (a clean view through the shot's camera) before reporting it fixed.
+4. Check your own change visually with `blender_look` (a clean view through the shot's camera, or the note's `source` for a video note) before reporting it fixed.
 5. When there is a visual or creative choice (such as lighting warmth, framing, or finish), use `shot_ask` with clickable options (and optional image paths) in Shot Review instead of asking in chat.
 6. Update each note with `shot_note_update`:
    - Use `status: "fixed"` with a 1–2 sentence `reply` describing what changed. Add any shot the edit changes that Shot Review can't see in frame (a reflection or shadow) to `shots_touched` (defaults to the note's own shot).
@@ -46,6 +46,60 @@ When `shot_wait` delivers notes (or when reading notes with `shot_notes`):
    - Call `shot_preview` for the touched shots.
    - Call `shot_wait` again to wait for Duvan's next notes, answers, or approvals.
 
+## Reviewing an exported film
+
+Whenever you export a film (`.mp4`, `.mov`, `.m4v`) for Duvan, he can review the real video in Shot Review and his notes still reach the right `.blend` and frame. Do this every time you hand him a video:
+
+1. **Export a new versioned name** (`<name>_v2.mp4`, ...). Never export over an old file. If a file changes after notes were made, Shot Review shows "this video changed since the notes were made" and the notes carry `videoChanged`.
+2. **Write the map** `<video stem>.shotmap.json` next to the video, or pass the same object inline as `map` to `shot_open` (Shot Review then writes the sidecar; a different old sidecar goes to the Trash).
+3. Call `shot_open` with `path` = the video and `map` = the object. For a video it returns `{filmId, kind: "video", segments, warnings, mappingVerified}` and queues no renders.
+4. Tell Duvan in one sentence to watch it in Shot Review, draw notes and press **Send to Claude**, then call `shot_wait` as usual.
+
+Without an inline `map`, Shot Review reads the sidecar; with neither it keeps its stored map (a "plain video": notes carry the picture, frame and timecode, but no source).
+
+### The map
+
+```json
+{
+  "version": 1,
+  "video": "Example_v2.mp4",
+  "previous": "../v1/Example_v1.mp4",
+  "segments": [
+    { "name": "Main", "videoStart": 1, "videoEnd": 539,
+      "sources": [ { "blend": "/abs/path/Main.blend", "scene": "Scene",
+                     "camera": "CAM_main", "blendStart": 1 } ] },
+    { "name": "Split", "videoStart": 540, "videoEnd": 700,
+      "sources": [
+        { "label": "Left", "blend": "/abs/path/Main.blend", "scene": "Scene", "camera": "CAM_L",
+          "blendStart": 540, "region": [0.0, 0.0, 0.5, 1.0] },
+        { "label": "Right", "blend": "/abs/path/Main.blend", "scene": "Scene", "camera": "CAM_R",
+          "blendStart": 540, "region": [0.5, 0.0, 0.5, 1.0] } ] },
+    { "name": "End card", "videoStart": 701, "videoEnd": 836,
+      "sources": [ { "blend": "/abs/path/EndCard.blend", "scene": "Scene", "blendStart": 1 } ] }
+  ]
+}
+```
+
+- Video frames are **1-based**. `blendFrame = blendStart + (videoFrame - videoStart)`. A segment maps video frames 1:1 to Blender frames (no retimes).
+- `blend` paths must be absolute. `scene` and `camera` are optional.
+- Use `region` (normalized `[x, y, width, height]`, origin top-left) for **split screens**: the note's source is the region containing its drawing's centre. Without regions on a multi-source segment, every source is listed.
+- Set `previous` to the previous version's video path (relative to the new video's folder, or absolute) when this is a new version. Notes you marked fixed on the old version carry over to the new one for Duvan to approve or reopen.
+- Segments must cover the whole video with no gaps or overlaps; the last mapped frame must equal the video's frame count.
+
+### Map errors
+
+`shot_open` refuses a map only for invalid JSON, no segments, `videoStart > videoEnd`, or a source with an empty `blend`. Everything else (overlaps, frames past the end, gaps, relative or missing paths, several sources without `region`) opens with `warnings` and "mapping unverified" (`mappingVerified: false`). To fix a wrong map, call `shot_open` again with the corrected inline `map`; it replaces the stored map and rewrites the sidecar. Editing the sidecar on disk alone changes nothing until the next `shot_open`.
+
+### Fixing a video note
+
+Each note payload carries `videoContext[noteId]` = `{videoPath, videoFrame, timecode, segment, sources[{segment, label, blend, scene, camera, blendFrame}], unmapped, mappingVerified, mapNotice, videoChanged}`.
+
+- **`unmapped`, or no `sources`:** do not guess. Ask Duvan which file and frame the note means (`shot_ask` or a note reply).
+- **`mapNotice`:** the source moved after the note was sent, or a carried note's file isn't in the newer version. Read it before editing.
+- **Look** with `blender_look` and `source: {blend, scene?, camera?, frame}` (use the note's `blend` and `blendFrame`) instead of `shot`. It works only if that `.blend` is open in a connected Blender; otherwise it returns "<file> isn't open in Blender. Ask Duvan to open it, then look again." Then ask Duvan to open it. **Never open it yourself.**
+- **Scene, edits, save:** pass the source's `.blend` path as `film` to `blender_scene`, `blender_exec` and `blender_save`. `blender_exec` with the note id also finds the file.
+- Mark the note with `shot_note_update` as usual. Then export a new version (`_v2`) with an updated map and `shot_open` it; `shot_preview` and `shot_render` are refused on a video.
+
 ## Product film standards
 
 For Sabrent and other consumer-tech product films, follow the `product-3d-animation` skill (house style, 23.976 fps, clean plates with no baked titles or music, camera always moves) and Duvan's `blender-*` skills.
@@ -53,7 +107,7 @@ For Sabrent and other consumer-tech product films, follow the `product-3d-animat
 ## Guardrails
 
 - Never open another `.blend` file (`open_mainfile`), revert (`revert_mainfile`), read homefile or factory settings (`read_homefile`, `read_factory_settings`), or quit Duvan's Blender (`quit_blender`).
-- Never run renders inside Duvan's open Blender (`bpy.ops.render.render`). Use `blender_look` for quick checks and `shot_preview` / `shot_render` for background renders.
+- Never run renders inside Duvan's open Blender (`bpy.ops.render.render`). Use `blender_look` for quick checks and `shot_preview` / `shot_render` for background renders (both are refused on a video; export a new version instead).
 
 ## Final renders
 
