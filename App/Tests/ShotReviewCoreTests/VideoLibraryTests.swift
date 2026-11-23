@@ -398,6 +398,34 @@ struct VideoLibraryTests {
         #expect(try await hub2.reloadVideoIfBack(filmId: film.id) == nil)
     }
 
+    @Test func shotWaitOnPlaceholderDoesNotOverwriteChannel() async throws {
+        let f = try await VLFixture.make()
+        let (film, _, hub2, away) = try await Self.placeholderLibrary(f)
+        // The drive is back, but the video hasn't been reloaded yet.
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+        let wait = await hub2.waitForEvents(filmId: film.id, seconds: 1)
+        #expect(!wait.hasEvents)
+
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        #expect(store.loadChannel(mainBlendPath: f.movie.path).inbox.count == 1)
+    }
+
+    @Test func filmSettingsOnPlaceholderAreRefused() async throws {
+        let f = try await VLFixture.make()
+        let (film, _, hub2, away) = try await Self.placeholderLibrary(f)
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+        do {
+            _ = try await hub2.updateFilmSettings(filmId: film.id, renderWithUserAddons: true)
+            Issue.record("expected a refusal")
+        } catch let HubServiceError.validationError(text) {
+            #expect(text == "Shot Review hasn't loaded this video yet. Connect its drive and try again.")
+        }
+
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        let saved = try #require(try store.loadFilm(mainBlendPath: f.movie.path))
+        #expect(saved.video?.map == f.map() && saved.shots.map(\.id) == film.shots.map(\.id))
+    }
+
     // MARK: Production transport (I1)
 
     /// `shotreview-mcp` talks to the app's hub over HTTP: a map without `blendStart` must still open

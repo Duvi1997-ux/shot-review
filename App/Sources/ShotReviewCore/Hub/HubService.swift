@@ -1329,7 +1329,8 @@ public actor HubService {
             var channel = channelsByFilm[fid] ?? ChannelState()
             channel.lastWaitEndedAt = now
             channelsByFilm[fid] = channel
-            if let film = films.first(where: { $0.id == fid }) {
+            // An unloaded placeholder's channel.json was never read: saving would replace it with an empty one.
+            if let film = films.first(where: { $0.id == fid }), !isUnloadedPlaceholder(film) {
                 try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
             }
         } else {
@@ -2096,7 +2097,8 @@ public actor HubService {
     }
 
     /// Opens an exported film video. The map is the inline one (written to a `<stem>.shotmap.json`
-    /// sidecar, trashing a differing one), else the sidecar, else none (a plain video).
+    /// sidecar, trashing a differing one), else the one already stored in film.json, else the sidecar,
+    /// else none (a plain video).
     /// Hard map errors throw before anything is written.
     @discardableResult
     public func openVideo(
@@ -2382,12 +2384,16 @@ public actor HubService {
     }
 
     /// Notes of older versions that were sent from `filmId`, so they are delivered through its channel
-    /// (the same rule that keeps their own version from delivering them).
+    /// (the same rule that keeps their own version from delivering them). Imported notes Duvan hasn't
+    /// confirmed never reach Claude (S1).
     private func notesDeliveredThrough(_ filmId: UUID) -> [(note: Note, ownerFilmId: UUID)] {
         films.flatMap { owner -> [(note: Note, ownerFilmId: UUID)] in
             guard owner.id != filmId else { return [] }
             return (notesByFilm[owner.id] ?? [])
-                .filter { $0.shownOnFilmId == filmId && VideoVersions.isSentFromNewerVersion($0, ownerId: owner.id, films: films) }
+                .filter {
+                    $0.shownOnFilmId == filmId && !$0.isUnconfirmedImport
+                        && VideoVersions.isSentFromNewerVersion($0, ownerId: owner.id, films: films)
+                }
                 .map { ($0, owner.id) }
         }
     }
@@ -2515,7 +2521,7 @@ public actor HubService {
         // 2b. A video kept as a placeholder while its drive was unplugged never loaded its film.json,
         //     notes or channel. Load them from its data folder at the new place now; never save the empty
         //     placeholder over them. Nothing to load: put the data folder back and change nothing.
-        let wasPlaceholder = isVideo && notesByFilm[filmId] == nil
+        let wasPlaceholder = isUnloadedPlaceholder(films[index])
         if wasPlaceholder {
             guard let diskFilm = (try? store.loadFilm(mainBlendPath: newPath)) ?? nil,
                   diskFilm.isVideo, diskFilm.id == filmId
@@ -2615,6 +2621,12 @@ public actor HubService {
             broadcast(.filmsChanged(films))
         }
         return film
+    }
+
+    /// A video kept as a placeholder because its drive was unplugged at launch: its film.json, notes and
+    /// channel were never loaded, so nothing of it may be saved over the real files.
+    private func isUnloadedPlaceholder(_ film: Film) -> Bool {
+        film.isVideo && notesByFilm[film.id] == nil
     }
 
     /// A video that was missing (its drive unplugged, so it may be an empty placeholder) whose file is
@@ -2843,6 +2855,10 @@ public actor HubService {
             throw HubServiceError.filmNotFound(filmId)
         }
         var film = films[filmIndex]
+        // Saving would put the empty placeholder over the real film.json.
+        guard !isUnloadedPlaceholder(film) else {
+            throw HubServiceError.validationError("Shot Review hasn't loaded this video yet. Connect its drive and try again.")
+        }
 
         if clearRendersFolder {
             film.rendersFolder = nil

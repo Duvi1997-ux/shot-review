@@ -570,6 +570,39 @@ struct VideoVersionsTests {
         #expect(back.video?.previousFilmId == v1.id && back.shots.count == 2)
     }
 
+    /// S1: v1 and v2 come from another Mac. An unconfirmed v1 note that was sent from v2 must not
+    /// reach Claude through v2's channel until Duvan confirms it.
+    @Test func unconfirmedImportedNoteIsNotDeliveredThroughNewerVersion() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        _ = try await f.hub.sendNotes(filmId: v2.id)
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .sent)
+
+        // This Mac opens both versions (same ids, its own library and trust): their notes are imported.
+        let hub2 = HubService(
+            paths: AppPaths(appSupportDir: f.root.appendingPathComponent("OtherMac", isDirectory: true)),
+            detector: VVNoDetector(), portRange: 0...0,
+            trashItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        _ = try await hub2.openVideo(at: f.v1.path, map: nil)
+        let otherV2 = try await hub2.openVideo(at: f.v2.path, map: nil).film
+        #expect(otherV2.id == v2.id && otherV2.video?.previousFilmId == v1.id)
+        let imported = try #require(await hub2.getNotes(filmId: v1.id).first { $0.id == note.id })
+        #expect(imported.isUnconfirmedImport && imported.status == .sent && imported.shownOnFilmId == v2.id)
+
+        // Duvan sends a note of his own on v2: the drain must leave the imported one alone.
+        let shot = try #require(otherV2.shots.first)
+        let own = try await hub2.createNote(filmId: v2.id, shotId: shot.id, blendFrame: 2, filmFrame: 1, text: "mine")
+        _ = try await hub2.sendNotes(filmId: v2.id)
+        let wait = await hub2.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(wait.notes.map(\.id) == [own.id])
+        #expect(await hub2.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .sent)
+    }
+
     // MARK: Real reasons (minor 6)
 
     @Test func frameOutOfRangeSaysSoInsteadOfConnectTheDrive() async throws {
