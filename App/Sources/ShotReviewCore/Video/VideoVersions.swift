@@ -9,8 +9,12 @@ public struct CarriedNote: Equatable, Sendable {
     public let displayVideoFrame: Int
     /// "v1": the trailing `_v<N>` of the owner's file name, else the owner's name.
     public let fromLabel: String
+    /// `true` only when `displayVideoFrame` was found through the note's own source in the newer map.
+    /// `false`: the same frame number was used and its picture may come from another `.blend`.
+    public let matched: Bool
 
-    public init(note: Note, ownerFilmId: UUID, displayVideoFrame: Int, fromLabel: String) {
+    public init(note: Note, ownerFilmId: UUID, displayVideoFrame: Int, fromLabel: String, matched: Bool = true) {
+        self.matched = matched
         self.note = note
         self.ownerFilmId = ownerFilmId
         self.displayVideoFrame = displayVideoFrame
@@ -93,16 +97,22 @@ public enum VideoVersions {
 
     /// The video frame of `film` that shows what `note` showed: the frame the note was carried to, else
     /// the same picture found through the note's sources in `film`'s map, else the same frame number
-    /// (kept inside the video).
-    public static func matchingFrame(for note: Note, in film: Film) -> Int {
-        if note.shownOnFilmId == film.id, let frame = note.shownOnVideoFrame { return frame }
+    /// (kept inside the video). `matched` is true only when a source of the note found it in the map.
+    public static func match(for note: Note, in film: Film) -> (frame: Int, matched: Bool) {
+        var found: Int?
         if let map = film.video?.map {
             for source in note.videoSources ?? [] {
-                if let frame = VideoSourceResolver.videoFrame(for: source, in: map) { return frame }
+                if let frame = VideoSourceResolver.videoFrame(for: source, in: map) { found = frame; break }
             }
         }
+        if note.shownOnFilmId == film.id, let frame = note.shownOnVideoFrame { return (frame, found != nil) }
+        if let found { return (found, true) }
         let count = film.video?.info.frameCount ?? 0
-        return count > 0 ? min(max(1, note.blendFrame), count) : max(1, note.blendFrame)
+        return (count > 0 ? min(max(1, note.blendFrame), count) : max(1, note.blendFrame), false)
+    }
+
+    public static func matchingFrame(for note: Note, in film: Film) -> Int {
+        match(for: note, in: film).frame
     }
 }
 

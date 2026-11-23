@@ -285,6 +285,8 @@ public actor HubService {
         let events: [InboxEvent]
         /// Notes this delivery moved from `sent` to `working`.
         let workingNoteIds: [UUID]
+        /// Carried notes moved to `working` in their owner's notes: owner film id to note ids.
+        var carriedWorking: [UUID: [UUID]] = [:]
         let deliveredAt: Date
     }
 
@@ -1129,7 +1131,9 @@ public actor HubService {
         var notesMutated = false
         var workingNoteIds: [UUID] = []
         for idx in notes.indices {
-            if notes[idx].status == .sent, notes[idx].imported != true {
+            // A note carried to another version is delivered only through that version's channel.
+            if notes[idx].status == .sent, notes[idx].imported != true,
+               notes[idx].shownOnFilmId == nil || notes[idx].shownOnFilmId == filmId {
                 referencedNoteIds.insert(notes[idx].id)
                 notes[idx].status = .working
                 workingNoteIds.append(notes[idx].id)
@@ -1147,6 +1151,7 @@ public actor HubService {
         // Notes carried over from the previous version and sent from here live in their owner's notes.json.
         let carriedHere = carriedNotesShown(on: filmId).filter { referencedNoteIds.contains($0.note.id) || $0.note.status == .sent }
         var carriedDelivered: [Note] = []
+        var carriedWorking: [UUID: [UUID]] = [:]
         for ownerId in Set(carriedHere.map(\.ownerFilmId)) {
             guard let ownerFilm = films.first(where: { $0.id == ownerId }) else { continue }
             var ownerNotes = notesByFilm[ownerId] ?? []
@@ -1156,7 +1161,7 @@ public actor HubService {
                 guard ownerNotes[idx].status == .sent || referencedNoteIds.contains(ownerNotes[idx].id) else { continue }
                 if ownerNotes[idx].status == .sent {
                     ownerNotes[idx].status = .working
-                    workingNoteIds.append(ownerNotes[idx].id)
+                    carriedWorking[ownerId, default: []].append(ownerNotes[idx].id)
                     touched = true
                 }
                 referencedNoteIds.insert(ownerNotes[idx].id)
@@ -1202,6 +1207,7 @@ public actor HubService {
             filmId: filmId,
             events: events,
             workingNoteIds: workingNoteIds,
+            carriedWorking: carriedWorking,
             deliveredAt: now
         )
 
@@ -1267,6 +1273,20 @@ public actor HubService {
                 try? persistNotes(notes, film: film)
             }
             broadcast(.notesChanged(filmId: filmId))
+        }
+        for (ownerId, ids) in delivery.carriedWorking {
+            guard let ownerFilm = films.first(where: { $0.id == ownerId }) else { continue }
+            var ownerNotes = notesByFilm[ownerId] ?? []
+            var touched = false
+            for idx in ownerNotes.indices where ids.contains(ownerNotes[idx].id) && ownerNotes[idx].status == .working {
+                ownerNotes[idx].status = .sent
+                touched = true
+            }
+            if touched {
+                notesByFilm[ownerId] = ownerNotes
+                try? persistNotes(ownerNotes, film: ownerFilm)
+                broadcast(.notesChanged(filmId: ownerId))
+            }
         }
         broadcast(.channelChanged(filmId: filmId))
         logger.log("Put \(delivery.events.count) undelivered event(s) back in the inbox", category: "channel")
@@ -2188,11 +2208,13 @@ public actor HubService {
         return (notesByFilm[owner.id] ?? [])
             .filter { VideoVersions.carriedStatuses.contains($0.status) && !$0.isUnconfirmedImport }
             .map { note in
-                CarriedNote(
+                let match = VideoVersions.match(for: note, in: film)
+                return CarriedNote(
                     note: note,
                     ownerFilmId: owner.id,
-                    displayVideoFrame: VideoVersions.matchingFrame(for: note, in: film),
-                    fromLabel: label
+                    displayVideoFrame: match.frame,
+                    fromLabel: label,
+                    matched: match.matched
                 )
             }
     }
@@ -2205,6 +2227,9 @@ public actor HubService {
         guard let carried = carriedNotes(for: onFilmId).first(where: { $0.note.id == noteId }) else {
             throw HubServiceError.noteNotFound(noteId)
         }
+        guard carried.note.canBeReopened else {
+            throw HubServiceError.validationError("Only a fixed, noted or won't-fix note can be reopened.")
+        }
         var updated = try updateNote(
             filmId: carried.ownerFilmId,
             noteId: noteId,
@@ -2212,6 +2237,15 @@ public actor HubService {
         )
         updated.shownOnFilmId = onFilmId
         updated.shownOnVideoFrame = carried.displayVideoFrame
+        if !carried.matched, let shownOn = films.first(where: { $0.id == onFilmId }),
+           let own = updated.videoSources?.first {
+            // The same frame number was used, but its picture may come from another .blend: say so.
+            let label = VideoVersions.label(of: shownOn)
+            let ownName = (own.blend as NSString).lastPathComponent
+            let there = Self.resolveVideoSources(film: shownOn, videoFrame: carried.displayVideoFrame, drawing: []).first
+            let tail = there.map { "comes from \(($0.blend as NSString).lastPathComponent) f \($0.blendFrame)" } ?? "isn't mapped"
+            updated.mapNotice = "\(ownName) isn't in \(label); \(label) f \(carried.displayVideoFrame) \(tail)"
+        }
         guard let owner = films.first(where: { $0.id == carried.ownerFilmId }),
               var notes = notesByFilm[owner.id],
               let index = notes.firstIndex(where: { $0.id == noteId })

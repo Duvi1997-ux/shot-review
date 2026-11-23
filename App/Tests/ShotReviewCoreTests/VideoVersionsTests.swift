@@ -276,4 +276,93 @@ struct VideoVersionsTests {
             _ = try await VideoFixComparison.images(note: note, owner: v1, shownOn: v2)
         }
     }
+
+    @Test func testFallbackFrameCarriesHonestMapNotice() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2(map: f.mapWithoutOner()).film
+        let carried = try #require(await f.hub.carriedNotes(for: v2.id).first)
+        #expect(!carried.matched)
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        _ = try await f.hub.sendNotes(filmId: v2.id)
+        let wait = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        let context = try #require(wait.videoContext?[note.id.uuidString])
+        #expect(context.mapNotice == "ONER_final.blend isn't in v2; v2 f 3 comes from OTHER.blend f 3")
+        #expect(context.sources.first?.blend == f.oner.path)
+        #expect(context.videoPath == f.v2.path && context.videoFrame == 3)
+    }
+
+    @Test func testFallbackFrameOnUnmappedFrameNotice() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let short = VideoMap(previous: VVFixture.previousPath, segments: [
+            VideoMapSegment(name: "A", videoStart: 1, videoEnd: 2, sources: [VideoMapSource(blend: f.other.path, blendStart: 1)]),
+        ])
+        let v2 = try await f.openV2(map: short).film
+        let reopened = try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        #expect(reopened.mapNotice == "ONER_final.blend isn't in v2; v2 f 3 isn't mapped")
+    }
+
+    @Test func testMatchedCarriedNoteHasNoMapNotice() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        #expect(await f.hub.carriedNotes(for: v2.id).first?.matched == true)
+        #expect(try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id).mapNotice == nil)
+    }
+
+    @Test func testRequeueRevertsCarriedNote() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        _ = try await f.hub.sendNotes(filmId: v2.id)
+        let wait = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .working)
+        #expect(await f.hub.requeueDelivery(id: try #require(wait.deliveryId)))
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .sent)
+        let again = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(again.notes.map(\.id) == [note.id])
+    }
+
+    @Test func testCarriedNoteIsDeliveredOnlyThroughItsShownOnFilm() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let carriedNote = try await f.note(v1, frame: 3, status: .fixed)
+        let other = try await f.note(v1, frame: 4, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: carriedNote.id, onFilmId: v2.id)
+        _ = try await f.hub.sendNotes(filmId: v2.id)
+        // v1 gets an approval event; its drain must not sweep up the note sent from v2.
+        _ = try await f.hub.updateNote(noteId: other.id, request: UpdateNoteRequest(status: .approved))
+        let v1Wait = await f.hub.waitForEvents(filmId: v1.id, seconds: 1)
+        #expect(v1Wait.notes.map(\.id) == [other.id])
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == carriedNote.id }?.status == .sent)
+        let v2Wait = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(v2Wait.notes.map(\.id) == [carriedNote.id])
+        let v2Again = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        #expect(!v2Again.hasEvents && v2Again.notes.isEmpty)
+    }
+
+    @Test func testOnlyClosedNotesCanBeReopenedOnNewerVersion() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        var refused: [UUID] = []
+        for status in [NoteStatus.sent, .working, .question] {
+            refused.append(try await f.note(v1, status: status).id)
+        }
+        let v2 = try await f.openV2().film
+        for id in refused {
+            await #expect(throws: HubServiceError.self) {
+                _ = try await f.hub.reopenCarriedNote(noteId: id, onFilmId: v2.id)
+            }
+        }
+        for id in refused {
+            #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == id }?.shownOnFilmId == nil)
+        }
+    }
 }
