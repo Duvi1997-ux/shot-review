@@ -214,11 +214,49 @@ public struct Shot: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Video Items
+
+public enum FilmKind: String, Codable, Sendable {
+    case blend
+    case video
+}
+
+/// What Shot Review keeps about a film that is an exported video (not a `.blend`).
+public struct VideoItemInfo: Codable, Equatable, Hashable, Sendable {
+    public var info: VideoInfo
+    public var map: VideoMap?
+    public var warnings: [VideoMapWarning]
+    public var previousFilmId: UUID?
+    /// The video file changed since the notes were written (size, date or frame count differ).
+    public var changedSinceNotes: Bool
+    /// The video file is gone (moved, deleted or its drive is not mounted); the item stays in the library.
+    public var missing: Bool
+
+    public init(
+        info: VideoInfo,
+        map: VideoMap? = nil,
+        warnings: [VideoMapWarning] = [],
+        previousFilmId: UUID? = nil,
+        changedSinceNotes: Bool = false,
+        missing: Bool = false
+    ) {
+        self.info = info
+        self.map = map
+        self.warnings = warnings
+        self.previousFilmId = previousFilmId
+        self.changedSinceNotes = changedSinceNotes
+        self.missing = missing
+    }
+
+    public var mappingVerified: Bool { map != nil && warnings.isEmpty }
+}
+
 // MARK: - Film
 
 public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var id: UUID
     public var name: String
+    /// For `.video` films this holds the video file's absolute path.
     public var mainBlendPath: String
     public var extraBlendFiles: [String]
     public var folder: String
@@ -234,6 +272,10 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var lastFinalFilmExportPath: String?
     public var createdAt: Date
     public var updatedAt: Date
+    public var kind: FilmKind
+    public var video: VideoItemInfo?
+
+    public var isVideo: Bool { kind == .video }
 
     public init(
         id: UUID = UUID(),
@@ -252,8 +294,12 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         pendingSharedDatablocks: [String] = [],
         lastFinalFilmExportPath: String? = nil,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        kind: FilmKind = .blend,
+        video: VideoItemInfo? = nil
     ) {
+        self.kind = kind
+        self.video = video
         self.id = id
         self.name = name
         self.mainBlendPath = mainBlendPath
@@ -291,6 +337,8 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         case lastFinalFilmExportPath
         case createdAt
         case updatedAt
+        case kind
+        case video
     }
 
     public init(from decoder: Decoder) throws {
@@ -312,6 +360,8 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.lastFinalFilmExportPath = try c.decodeIfPresent(String.self, forKey: .lastFinalFilmExportPath)
         self.createdAt = try c.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.kind = try c.decodeIfPresent(FilmKind.self, forKey: .kind) ?? .blend
+        self.video = try c.decodeIfPresent(VideoItemInfo.self, forKey: .video)
     }
 
     public var frameRate: RationalFrameRate {

@@ -61,10 +61,20 @@ public struct AppPaths: Sendable {
     public static func filmDataDir(forMainBlendPath mainBlendPath: String) -> URL {
         let blendURL = URL(fileURLWithPath: mainBlendPath).standardizedFileURL
         let folderURL = blendURL.deletingLastPathComponent()
-        let stem = blendURL.deletingPathExtension().lastPathComponent
+        // A video keeps its extension so it never collides with a `.blend` of the same stem.
+        let stem = VideoProbe.isVideoPath(mainBlendPath)
+            ? blendURL.lastPathComponent
+            : blendURL.deletingPathExtension().lastPathComponent
         return folderURL
             .appendingPathComponent(".shotreview", isDirectory: true)
             .appendingPathComponent(stem, isDirectory: true)
+    }
+
+    /// `<video folder>/<video stem>.shotmap.json`
+    public static func sidecarMapURL(forVideoPath videoPath: String) -> URL {
+        let url = URL(fileURLWithPath: videoPath).standardizedFileURL
+        return url.deletingLastPathComponent()
+            .appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".shotmap.json")
     }
 
     public static func filmJSONURL(forMainBlendPath mainBlendPath: String) -> URL {

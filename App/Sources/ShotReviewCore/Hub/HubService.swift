@@ -193,6 +193,16 @@ public struct PatchFilmSettingsRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct OpenVideoResult: Codable, Sendable {
+    public let film: Film
+    public let warnings: [VideoMapWarning]
+
+    public init(film: Film, warnings: [VideoMapWarning]) {
+        self.film = film
+        self.warnings = warnings
+    }
+}
+
 public struct AssembleFinalFilmResponse: Codable, Equatable, Sendable {
     public let filmId: UUID
     public let outputPath: String
@@ -292,6 +302,8 @@ public actor HubService {
     private let tokenBox: OSAllocatedUnfairLock<String>
     private let logger: RotatingLogger
     private let portRange: ClosedRange<UInt16>
+    /// Moves a file to the Trash (injectable so tests never touch the real Trash).
+    private let trashItem: @Sendable (URL) throws -> Void
 
     private var token: String = ""
     private var server: HTTPServer?
@@ -321,8 +333,12 @@ public actor HubService {
         snapshotProvider: (any SnapshotProviding)? = nil,
         bridgeClient: (any BridgeCommunicating)? = nil,
         renderScriptURLOverride: URL? = nil,
-        portRange: ClosedRange<UInt16> = 7790...7799
+        portRange: ClosedRange<UInt16> = 7790...7799,
+        trashItem: @escaping @Sendable (URL) throws -> Void = { url in
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
     ) {
+        self.trashItem = trashItem
         self.paths = paths
         self.store = FilmStore(paths: paths)
         self.detector = detector
@@ -1808,6 +1824,9 @@ public actor HubService {
     }
 
     public func openFilm(at rawPath: String, focusUI: Bool = true) async throws -> Film {
+        if VideoProbe.isVideoPath(rawPath) {
+            return try await openVideo(at: rawPath, map: nil, focusUI: focusUI).film
+        }
         let blendURL = URL(fileURLWithPath: rawPath).standardizedFileURL
         let standardizedPath = blendURL.path
         guard blendURL.pathExtension.lowercased() == "blend",
@@ -1866,6 +1885,159 @@ public actor HubService {
         }
         return film
     }
+
+    // MARK: - Video Items
+
+    static let videoRefusal = "This is a video. Ask Claude to export a new version instead of rendering it in Shot Review."
+
+    private func refuseVideo(_ film: Film?) throws {
+        if film?.isVideo == true {
+            throw HubServiceError.validationError(Self.videoRefusal)
+        }
+    }
+
+    private static func canonicalJSON(_ map: VideoMap?) -> Data? {
+        guard let map else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(map)
+    }
+
+    /// Opens an exported film video. The map is the inline one (written to a `<stem>.shotmap.json`
+    /// sidecar, trashing a differing one), else the sidecar, else none (a plain video).
+    /// Hard map errors throw before anything is written.
+    @discardableResult
+    public func openVideo(at rawPath: String, map inlineMap: VideoMap?, focusUI: Bool = true) async throws -> OpenVideoResult {
+        let videoURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let path = videoURL.path
+        let fm = FileManager.default
+        guard VideoProbe.isVideoPath(path), fm.fileExists(atPath: path) else {
+            throw HubServiceError.invalidBlendPath(path)
+        }
+
+        let info: VideoInfo
+        do {
+            info = try await VideoProbe.probe(videoURL)
+        } catch {
+            throw HubServiceError.validationError("Could not read \(videoURL.lastPathComponent) as a video: \(error.localizedDescription)")
+        }
+
+        let sidecarURL = AppPaths.sidecarMapURL(forVideoPath: path)
+        var chosen: VideoMap?
+        var extraWarnings: [VideoMapWarning] = []
+        let inlineGiven = inlineMap != nil
+        var sidecarData: Data?
+        if fm.fileExists(atPath: sidecarURL.path) {
+            sidecarData = try? Data(contentsOf: sidecarURL)
+        }
+        if let inlineMap {
+            chosen = inlineMap
+        } else if fm.fileExists(atPath: sidecarURL.path) {
+            if let sidecarData, let parsed = try? VideoMapValidator.parse(sidecarData) {
+                chosen = parsed
+            } else {
+                extraWarnings.append(.init(
+                    code: "unreadableSidecar",
+                    message: "\(sidecarURL.lastPathComponent) could not be read, so the video opened without a map."
+                ))
+            }
+        }
+
+        var validatedMap: VideoMap?
+        var warnings: [VideoMapWarning] = []
+        if let chosen {
+            do {
+                let result = try VideoMapValidator.validate(chosen, videoFrameCount: info.frameCount) { fm.fileExists(atPath: $0) }
+                validatedMap = result.map
+                warnings = result.warnings
+            } catch {
+                if inlineGiven {
+                    throw HubServiceError.validationError("The map was refused: \(error)")
+                }
+                extraWarnings.append(.init(code: "unreadableSidecar", message: "\(sidecarURL.lastPathComponent) is not a valid map: \(error)"))
+            }
+        }
+        warnings += extraWarnings
+
+        // Everything is valid: now it is safe to write.
+        if let inlineMap {
+            let existingMap = sidecarData.flatMap { try? VideoMapValidator.parse($0) }
+            let same = existingMap != nil && Self.canonicalJSON(existingMap) == Self.canonicalJSON(inlineMap)
+            if !same {
+                if fm.fileExists(atPath: sidecarURL.path) {
+                    do { try trashItem(sidecarURL) } catch {
+                        throw HubServiceError.validationError("Could not move the old \(sidecarURL.lastPathComponent) to the Trash: \(error.localizedDescription). Nothing was changed.")
+                    }
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try AtomicStore.writeAtomic(data: try encoder.encode(inlineMap), to: sidecarURL)
+            }
+        }
+
+        let now = Date()
+        var existingFilm = films.first { $0.mainBlendPath == path }
+        var loadedFromDisk = false
+        var foreignFilm = false
+        if existingFilm == nil, let diskFilm = try store.loadFilm(mainBlendPath: path) {
+            let adopted = adoptLoadedFilm(diskFilm, mainBlendPath: path)
+            existingFilm = adopted.film
+            foreignFilm = adopted.foreign
+            loadedFromDisk = true
+        }
+        let oldMap = existingFilm?.video?.map
+        let oldInfo = existingFilm?.video?.info
+
+        var item = VideoItemInfo(
+            info: info,
+            map: validatedMap,
+            warnings: warnings,
+            previousFilmId: existingFilm?.video?.previousFilmId,
+            changedSinceNotes: existingFilm?.video?.changedSinceNotes ?? false,
+            missing: false
+        )
+        if let oldInfo,
+           oldInfo.fileSize != info.fileSize || oldInfo.modifiedAt != info.modifiedAt || oldInfo.frameCount != info.frameCount {
+            item.changedSinceNotes = true
+        }
+
+        let channelUntrusted = foreignFilm || existingFilm == nil
+        var film = existingFilm ?? Film(
+            name: videoURL.deletingPathExtension().lastPathComponent,
+            mainBlendPath: path,
+            folder: videoURL.deletingLastPathComponent().path,
+            createdAt: now,
+            updatedAt: now,
+            kind: .video
+        )
+        film.kind = .video
+        film.fps = info.fps
+        film.fpsBase = info.fpsBase
+        film.resolution = Resolution(width: info.width, height: info.height)
+        film.video = item
+        film.shots = VideoSourceResolver.tiledShots(map: validatedMap, videoFrameCount: info.frameCount, existing: film.shots)
+        film.updatedAt = now
+
+        try persistFilm(film)
+        upsertFilmInMemoryAndLibrary(film, openedAt: now)
+        if loadedFromDisk || notesByFilm[film.id] == nil {
+            loadNotesAndChannel(for: film, foreign: channelUntrusted)
+        }
+        if existingFilm != nil, Self.canonicalJSON(oldMap) != Self.canonicalJSON(validatedMap),
+           let index = films.firstIndex(where: { $0.id == film.id }) {
+            remapNotesAfterMapChange(filmIndex: index, oldMap: oldMap, newMap: validatedMap)
+        }
+
+        logger.log("Opened video '\(film.name)' (\(info.frameCount) frames, mapped=\(validatedMap != nil), \(warnings.count) warning(s))")
+        broadcast(.filmsChanged(films))
+        if focusUI {
+            broadcast(.filmFocused(film))
+        }
+        return OpenVideoResult(film: film, warnings: warnings)
+    }
+
+    /// Task 4 moves notes onto the new map's frames; nothing to do yet.
+    func remapNotesAfterMapChange(filmIndex: Int, oldMap: VideoMap?, newMap: VideoMap?) {}
 
     /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7).
     /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, moves `.shotreview/<stem>/`
@@ -2057,6 +2229,7 @@ public actor HubService {
         guard let index = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try refuseVideo(films[index])
 
         let blendURL = URL(fileURLWithPath: rawPath).standardizedFileURL
         let standardizedPath = blendURL.path
@@ -2100,6 +2273,7 @@ public actor HubService {
         guard let index = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try refuseVideo(films[index])
 
         var film = films[index]
         let detection = try await detectFilmShots(
@@ -2251,6 +2425,7 @@ public actor HubService {
         guard let initialFilm = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try refuseVideo(initialFilm)
 
         let enabledShots = initialFilm.enabledShots
         guard !enabledShots.isEmpty else {
@@ -2427,9 +2602,10 @@ public actor HubService {
         includeAllEnabled: Bool,
         prepare: ((inout Film) -> Void)? = nil
     ) async throws -> [RenderJob] {
-        guard films.contains(where: { $0.id == filmId }) else {
+        guard let requested = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try refuseVideo(requested)
         let existingJobs = await renderQueue.getJobs().filter { $0.filmId == filmId && $0.kind == kind }
 
         // Read the film after awaiting the render queue (actor reentrancy); nothing below awaits
@@ -2680,7 +2856,22 @@ public actor HubService {
         let entries = store.loadFilmLibrary()
         films = []
         for entry in entries {
-            guard let diskFilm = try? store.loadFilm(mainBlendPath: entry.mainBlendPath) else { continue }
+            guard let diskFilm = try? store.loadFilm(mainBlendPath: entry.mainBlendPath) else {
+                // A video on an unmounted drive: its film.json is out of reach too, so keep a placeholder.
+                if VideoProbe.isVideoPath(entry.mainBlendPath), !FileManager.default.fileExists(atPath: entry.mainBlendPath) {
+                    let url = URL(fileURLWithPath: entry.mainBlendPath).standardizedFileURL
+                    let info = VideoInfo(frameCount: 0, fps: 24, fpsBase: 1.001, width: 1, height: 1, fileSize: 0, modifiedAt: .distantPast)
+                    films.append(Film(
+                        id: entry.id,
+                        name: entry.name,
+                        mainBlendPath: url.path,
+                        folder: url.deletingLastPathComponent().path,
+                        kind: .video,
+                        video: VideoItemInfo(info: info, missing: true)
+                    ))
+                }
+                continue
+            }
             if adoptLegacyData {
                 for note in store.loadNotes(mainBlendPath: entry.mainBlendPath) {
                     var adopted = note
@@ -2688,15 +2879,20 @@ public actor HubService {
                     trust.record(adopted)
                 }
             }
-            let (film, foreign) = adoptLoadedFilm(
+            let (adoptedFilm, foreign) = adoptLoadedFilm(
                 diskFilm,
                 mainBlendPath: entry.mainBlendPath,
                 adoptAsLocal: adoptLegacyData
             )
+            var film = adoptedFilm
+            if film.isVideo {
+                // Shown as missing, not saved that way: the flag only reflects the file right now.
+                film.video?.missing = !FileManager.default.fileExists(atPath: film.mainBlendPath)
+            }
             films.append(film)
             loadNotesAndChannel(for: film, foreign: foreign)
-            if foreign || film != diskFilm {
-                try? persistFilm(film)
+            if foreign || adoptedFilm != diskFilm {
+                try? persistFilm(adoptedFilm)
             }
         }
 
