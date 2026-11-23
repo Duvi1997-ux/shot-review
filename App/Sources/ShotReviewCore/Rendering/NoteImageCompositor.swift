@@ -24,6 +24,8 @@ public enum NoteImageCompositorError: Error, LocalizedError, Sendable {
     case graphicsContextFailed
     case encodingFailed(String)
     case videoUnavailable(URL)
+    /// The video is there but this frame could not be read; `reason` says why (e.g. past its end).
+    case videoFrameUnreadable(URL, reason: String)
 
     public var errorDescription: String? {
         switch self {
@@ -35,6 +37,8 @@ public enum NoteImageCompositorError: Error, LocalizedError, Sendable {
             "Failed to encode note image: \(reason)"
         case .videoUnavailable(let url):
             "Could not read frames from \(url.lastPathComponent). Connect the drive that holds it (\(url.path)) and try again."
+        case .videoFrameUnreadable(let url, let reason):
+            "Could not read a frame of \(url.lastPathComponent): \(reason)"
         }
     }
 }
@@ -556,14 +560,24 @@ public enum NoteImageCompositor {
     private static func loadVideoBaseFrame(note: Note, film: Film, videoFilm: Film?) async throws -> ResolvedBaseFrame {
         let source = videoFilm ?? film
         let frame = (videoFilm != nil ? note.shownOnVideoFrame : nil) ?? note.blendFrame
-        let url = URL(fileURLWithPath: source.mainBlendPath)
-        guard let info = source.video?.info,
-              FileManager.default.fileExists(atPath: url.path),
-              let image = try? await VideoProbe.frameImage(url, videoFrame: frame, info: info)
+        return ResolvedBaseFrame(image: try await videoFrame(of: source, videoFrame: frame), sourcePNGURL: nil)
+    }
+
+    /// The exact picture of a video film's 1-based frame. A missing file (or one Shot Review couldn't
+    /// load yet) throws `videoUnavailable`; a file that is there but can't give this frame throws
+    /// `videoFrameUnreadable` with the real reason, so Duvan isn't told to connect a drive that is connected.
+    static func videoFrame(of film: Film, videoFrame frame: Int) async throws -> CGImage {
+        let url = URL(fileURLWithPath: film.mainBlendPath)
+        guard let info = film.video?.info, film.video?.missing != true,
+              FileManager.default.fileExists(atPath: url.path)
         else {
             throw NoteImageCompositorError.videoUnavailable(url)
         }
-        return ResolvedBaseFrame(image: image, sourcePNGURL: nil)
+        do {
+            return try await VideoProbe.frameImage(url, videoFrame: frame, info: info)
+        } catch {
+            throw NoteImageCompositorError.videoFrameUnreadable(url, reason: error.localizedDescription)
+        }
     }
 
     private static func loadBaseFrame(

@@ -198,4 +198,29 @@ struct VideoMapTests {
         let found = VideoSourceResolver.sources(in: result.map, videoFrame: 600, drawing: [])
         #expect(found.map(\.blendFrame) == [600, 600])
     }
+
+    /// The MCP side re-encodes Claude's map to send it to the app's hub (and the hub writes it to
+    /// film.json and the sidecar): a missing `blendStart` must still warn after that.
+    @Test func missingBlendStartSurvivesReencoding() throws {
+        let json = """
+        {"version":1,"segments":[
+          {"name":"End card","videoStart":701,"videoEnd":760,"sources":[{"blend":"/a/S5_endcard.blend"}]},
+          {"name":"ONER","videoStart":1,"videoEnd":700,"sources":[{"blend":"/a/ONER.blend","blendStart":1}]}]}
+        """
+        let parsed = try VideoMapValidator.parse(Data(json.utf8))
+        let encoded = try JSONEncoder().encode(parsed)
+        let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let segments = try #require(object["segments"] as? [[String: Any]])
+        let endCard = try #require(segments.first { $0["name"] as? String == "End card" })
+        let oner = try #require(segments.first { $0["name"] as? String == "ONER" })
+        #expect((endCard["sources"] as? [[String: Any]])?.first?["blendStart"] == nil)
+        #expect((oner["sources"] as? [[String: Any]])?.first?["blendStart"] as? Int == 1)
+
+        // Twice through JSON (MCP -> hub, then film.json or the sidecar): still flagged, still warned.
+        let again = try VideoMapValidator.parse(try JSONEncoder().encode(try VideoMapValidator.parse(encoded)))
+        #expect(again == parsed)
+        let result = try VideoMapValidator.validate(again, videoFrameCount: 760, fileExists: { _ in true })
+        #expect(result.warnings.map(\.code) == ["missingBlendStart"])
+        #expect(VideoSourceResolver.sources(in: result.map, videoFrame: 701, drawing: []).map(\.blendFrame) == [701])
+    }
 }

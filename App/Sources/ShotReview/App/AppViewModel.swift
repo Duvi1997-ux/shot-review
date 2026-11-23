@@ -20,9 +20,11 @@ final class AppViewModel {
 
     var films: [Film] = []
     var notesByFilm: [UUID: [Note]] = [:]
-    /// Notes from the previous version of a video that still matter on this one ("from v1"), by the
+    /// Notes from older versions of a video that still matter on its newest version ("from v1"), by the
     /// newer video's id. They live in their own version's notes; here they are only shown.
     var carriedByFilm: [UUID: [CarriedNote]] = [:]
+    /// Videos being reloaded because their file came back (so the 3-second check doesn't start another).
+    @ObservationIgnored private var reloadingVideoIds: Set<UUID> = []
     var channelsByFilm: [UUID: ChannelState] = [:]
     var claudeStateByFilm: [UUID: ClaudeConnectionState] = [:]
     var jobs: [RenderJob] = []
@@ -170,7 +172,10 @@ final class AppViewModel {
         notes(for: filmId).filter {
             $0.isAwaitingSend && !VideoVersions.isSentFromNewerVersion($0, ownerId: filmId, films: films)
         }.count
-            + (carriedByFilm[filmId] ?? []).filter { $0.note.isAwaitingSend && $0.note.shownOnFilmId == filmId }.count
+            + (carriedByFilm[filmId] ?? []).filter {
+                $0.note.isAwaitingSend
+                    && VideoVersions.isSentFromNewerVersion($0.note, ownerId: $0.ownerFilmId, films: films)
+            }.count
     }
 
     /// Fixed notes for Check fixes. An unconfirmed imported note is left out: approving it would
@@ -348,8 +353,9 @@ final class AppViewModel {
                 guard let self else { return }
                 let updatedNotes = await self.hub.getNotes(filmId: filmId)
                 self.notesByFilm[filmId] = updatedNotes
-                // A newer version shows this film's notes too ("from v1"): refresh what it carries.
-                for film in self.films where film.isVideo && (film.id == filmId || film.video?.previousFilmId == filmId) {
+                // The newest version of a chain shows this film's notes too ("from v1"): refresh what
+                // every video carries, since the newest one may be several versions away.
+                for film in self.films where film.isVideo {
                     self.carriedByFilm[film.id] = await self.hub.carriedNotes(for: film.id)
                 }
 
@@ -1034,6 +1040,19 @@ final class AppViewModel {
             : [UTType(filenameExtension: "blend")].compactMap { $0 }
         if panel.runModal() == .OK, let url = panel.url {
             relinkFilm(filmId: film.id, to: url)
+        }
+    }
+
+    /// The video's file is there again after its drive was unplugged: reload it through the hub so its
+    /// shots, map, version link and notes come back. Does nothing for a video that isn't missing.
+    func reloadVideoIfBack(filmId: UUID) {
+        guard let film = films.first(where: { $0.id == filmId }), film.isVideo, film.video?.missing == true,
+              !reloadingVideoIds.contains(filmId)
+        else { return }
+        reloadingVideoIds.insert(filmId)
+        perform(.reloadVideo) { [self] in
+            defer { reloadingVideoIds.remove(filmId) }
+            _ = try await hub.reloadVideoIfBack(filmId: filmId)
         }
     }
 

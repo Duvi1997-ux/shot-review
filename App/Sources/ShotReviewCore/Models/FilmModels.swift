@@ -248,7 +248,8 @@ public struct VideoItemInfo: Codable, Equatable, Hashable, Sendable {
         self.missing = missing
     }
 
-    public var mappingVerified: Bool { map != nil && warnings.isEmpty }
+    /// A map with no warnings, except informational ones such as `previousIgnored`.
+    public var mappingVerified: Bool { map != nil && warnings.allSatisfy(\.isInformational) }
 }
 
 // MARK: - Film

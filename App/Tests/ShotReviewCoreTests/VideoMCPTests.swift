@@ -262,4 +262,57 @@ struct VideoMCPTests {
         #expect(g.errorMessage(bare) == "This is a video. Pass the note's source .blend path as 'film'.")
         #expect(await bridge.execPorts == [9002])
     }
+
+    /// A v1 note carried to v2: Claude sees v2's path as the note's video and passes it as `film`.
+    @Test func testExecWithCarriedNoteAndNewerVideoFindsTheNote() async throws {
+        let bridge = VMBridge(registrations: [])
+        let g = try await VMFixture.make(bridge: bridge)
+        defer { g.cleanup() }
+        await bridge.setRegistrations([registration(port: 9002, blend: g.blends[2])])
+        let map = try JSONDecoder().decode(VideoMap.self, from: JSONEncoder().encode(g.mapJSON))
+        let v1 = try await g.hub.openVideo(at: g.movie.path, map: map).film
+        let oner = try #require(v1.shots.first { $0.name == "ONER" })
+        let note = try await g.hub.createNote(filmId: v1.id, shotId: oner.id, blendFrame: 10, filmFrame: 10, text: "warmer")
+        _ = try await g.hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: .fixed, reply: "done"))
+
+        let v2Path = g.root.appendingPathComponent("Films/Voltik_test_v2.mov")
+        try FileManager.default.copyItem(at: g.movie, to: v2Path)
+        var map2 = map
+        map2.previous = "Voltik_test_v1.mov"
+        let v2 = try await g.hub.openVideo(at: v2Path.path, map: map2).film
+        #expect(await g.hub.carriedNotes(for: v2.id).map(\.note.id) == [note.id])
+
+        let result = await g.dispatcher.callTool(
+            name: "blender_exec",
+            arguments: [
+                "code": .string("result = 1"), "label": .string("Warm"),
+                "note": .string(note.id.uuidString), "film": .string(v2Path.path),
+            ]
+        )
+        #expect(result.isError != true, "\(g.text(result))")
+        #expect(await bridge.execPorts == [9002])
+    }
+
+    /// Split halves share a scene and a frame: their looks must not write the same file.
+    @Test func testLooksOfSplitHalvesDoNotCollide() async throws {
+        let bridge = VMBridge(registrations: [])
+        let f = try await VMFixture.make(bridge: bridge)
+        defer { f.cleanup() }
+        await bridge.setRegistrations([registration(port: 9002, blend: f.blends[2])])
+        func look(_ camera: String) async throws -> String {
+            let result = await f.dispatcher.callTool(
+                name: "blender_look",
+                arguments: ["source": .object([
+                    "blend": .string(f.blends[2].path), "scene": .string("Scene"),
+                    "camera": .string(camera), "frame": .int(600),
+                ])]
+            )
+            #expect(result.isError != true, "\(f.text(result))")
+            return try #require(try f.json(result)["path"] as? String)
+        }
+        let left = try await look("Cam_S4L")
+        let right = try await look("Cam_S4R")
+        #expect(left != right)
+        #expect(left.hasSuffix("Scene_Cam_S4L-f600.png") && right.hasSuffix("Scene_Cam_S4R-f600.png"))
+    }
 }

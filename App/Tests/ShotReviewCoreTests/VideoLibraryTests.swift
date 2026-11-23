@@ -145,7 +145,26 @@ struct VideoLibraryTests {
         let again = try await f.hub.openVideo(at: f.movie.path, map: nil)
         #expect(again.film.video?.map == m)
         #expect(again.film.shots.map(\.id) == first.shots.map(\.id))
-        #expect(again.warnings.contains { $0.code == "unreadableSidecar" })
+        // The stored map wins, so the broken sidecar isn't even read.
+        #expect(again.film.video?.mappingVerified == true)
+    }
+
+    /// Spec Call 3: a sidecar edited on disk does nothing until Claude's next `shot_open` with a map.
+    @Test func storedMapBeatsEditedSidecar() async throws {
+        let f = try await VLFixture.make()
+        let m = f.map()
+        let first = try await f.hub.openVideo(at: f.movie.path, map: m).film
+        try FileManager.default.removeItem(at: f.sidecar)
+        try JSONEncoder().encode(f.map("Edited")).write(to: f.sidecar)
+
+        let dropped = try await f.hub.openVideo(at: f.movie.path, map: nil).film
+        #expect(dropped.video?.map == m)
+        #expect(dropped.shots.map(\.name) == ["sh010", "A"])
+        #expect(dropped.shots.map(\.id) == first.shots.map(\.id))
+
+        // Claude's inline map still replaces everything.
+        let fixed = try await f.hub.openVideo(at: f.movie.path, map: f.map("Fixed")).film
+        #expect(fixed.shots.map(\.name) == ["sh010", "Fixed"])
     }
 
     @Test func hardMapErrorRefusesInlineMap() async throws {
@@ -190,6 +209,13 @@ struct VideoLibraryTests {
         await expectRefused { _ = try await f.hub.assembleFinalFilm(filmId: film.id) }
         await expectRefused { _ = try await f.hub.redetectShots(filmId: film.id) }
         await expectRefused { _ = try await f.hub.markAllShotsDirtyAndPreview(filmId: film.id) }
+        // Segments are tiled from the map: they can't be turned off, split or moved (film frame n = video frame n + 1).
+        let shot = try #require(film.shots.last)
+        await expectRefused { _ = try await f.hub.patchShot(filmId: film.id, shotId: shot.id, patch: PatchShotRequest(enabled: false)) }
+        await expectRefused { _ = try await f.hub.patchShot(filmId: film.id, shotId: shot.id, patch: PatchShotRequest(splitAtFrame: 7)) }
+        await expectRefused { _ = try await f.hub.patchShot(filmId: film.id, shotId: shot.id, patch: PatchShotRequest(order: 0)) }
+        let unchanged = try #require(await f.hub.getFilm(id: film.id))
+        #expect(unchanged.shots == film.shots)
     }
 
     @Test func reopenAfterFileChangedFlagsIt() async throws {
@@ -267,5 +293,139 @@ struct VideoLibraryTests {
         #expect(again.shots.map(\.id) == first.shots.map(\.id))
         #expect(again.video?.changedSinceNotes == false)
         #expect(await hub2.getNotes(filmId: first.id).map(\.id) == [note.id])
+    }
+
+    // MARK: Drive unplugged at launch (C1, I3)
+
+    /// Opens the video with a map and a note, then restarts the app with the video's folder gone,
+    /// so the library keeps an empty placeholder whose notes were never loaded.
+    private static func placeholderLibrary(_ f: VLFixture) async throws -> (film: Film, note: Note, hub: HubService, away: URL) {
+        let film = try await f.hub.openVideo(at: f.movie.path, map: f.map()).film
+        let note = try await f.hub.createNote(
+            filmId: film.id, shotId: film.shots[1].id, blendFrame: 6, filmFrame: 5, text: "keep these notes")
+        _ = try await f.hub.sendNotes(filmId: film.id)
+
+        let away = f.root.appendingPathComponent("Away", isDirectory: true)
+        try FileManager.default.moveItem(at: f.movie.deletingLastPathComponent(), to: away)
+        let hub2 = VLFixture.makeHub(root: f.root, trash: f.trash)
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        let placeholder = try #require(await hub2.getFilms().first { $0.id == film.id })
+        #expect(placeholder.video?.missing == true && placeholder.shots.isEmpty)
+        return (film, note, hub2, away)
+    }
+
+    @Test func locateOnPlaceholderAtSamePathKeepsNotes() async throws {
+        let f = try await VLFixture.make()
+        let (film, note, hub2, away) = try await Self.placeholderLibrary(f)
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+
+        let relinked = try await hub2.relinkFilm(filmId: film.id, newBlendPath: f.movie.path)
+        #expect(relinked.shots.map(\.id) == film.shots.map(\.id))
+        #expect(relinked.video?.map == f.map())
+        #expect(await hub2.getNotes(filmId: film.id).map(\.id) == [note.id])
+
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        let saved = store.loadNotes(mainBlendPath: f.movie.path)
+        #expect(saved.map(\.id) == [note.id])
+        #expect(saved.first?.text == "keep these notes" && saved.first?.status == .sent)
+        let savedFilm = try #require(try store.loadFilm(mainBlendPath: f.movie.path))
+        #expect(savedFilm.video?.map == f.map() && savedFilm.shots.count == 2)
+        #expect(store.loadChannel(mainBlendPath: f.movie.path).inbox.count == 1)
+    }
+
+    @Test func locateOnPlaceholderAtRemountedPathKeepsNotes() async throws {
+        let f = try await VLFixture.make()
+        let (film, note, hub2, away) = try await Self.placeholderLibrary(f)
+        // The drive comes back under another name, like "/Volumes/WORK DRIVE 1".
+        let remounted = f.root.appendingPathComponent("Films 1", isDirectory: true)
+        try FileManager.default.moveItem(at: away, to: remounted)
+        let newPath = remounted.appendingPathComponent(f.movie.lastPathComponent).path
+
+        let relinked = try await hub2.relinkFilm(filmId: film.id, newBlendPath: newPath)
+        #expect(relinked.mainBlendPath == newPath)
+        #expect(relinked.video?.missing == false && relinked.shots.count == 2)
+
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        let saved = store.loadNotes(mainBlendPath: newPath)
+        #expect(saved.map(\.id) == [note.id])
+        #expect(saved.first?.text == "keep these notes")
+        #expect(try store.loadFilm(mainBlendPath: newPath)?.video?.map == f.map())
+
+        // A fresh launch finds it at the new place with its notes.
+        let hub3 = VLFixture.makeHub(root: f.root, trash: f.trash)
+        await hub3.loadStateWithoutHTTP(startRenderProcessing: false)
+        #expect(await hub3.getNotes(filmId: film.id).map(\.id) == [note.id])
+    }
+
+    @Test func locateOnPlaceholderWithoutSavedDataChangesNothing() async throws {
+        let f = try await VLFixture.make()
+        let (film, note, hub2, away) = try await Self.placeholderLibrary(f)
+        // Only the movie, without its .shotreview folder.
+        let bare = f.root.appendingPathComponent("Bare", isDirectory: true)
+        try FileManager.default.createDirectory(at: bare, withIntermediateDirectories: true)
+        let barePath = bare.appendingPathComponent(f.movie.lastPathComponent)
+        try FileManager.default.copyItem(at: away.appendingPathComponent(f.movie.lastPathComponent), to: barePath)
+
+        await #expect(throws: HubServiceError.self) {
+            _ = try await hub2.relinkFilm(filmId: film.id, newBlendPath: barePath.path)
+        }
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        #expect(try store.loadFilm(mainBlendPath: barePath.path) == nil)
+        #expect(store.loadNotes(mainBlendPath: barePath.path).isEmpty)
+        #expect(await hub2.getFilm(id: film.id)?.mainBlendPath == f.movie.path)
+
+        // The real data is untouched where it was.
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+        #expect(store.loadNotes(mainBlendPath: f.movie.path).map(\.id) == [note.id])
+    }
+
+    @Test func placeholderReloadsWhenItsFileComesBack() async throws {
+        let f = try await VLFixture.make()
+        let (film, note, hub2, away) = try await Self.placeholderLibrary(f)
+        // Still missing: nothing happens.
+        #expect(try await hub2.reloadVideoIfBack(filmId: film.id) == nil)
+
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+        let reloaded = try #require(try await hub2.reloadVideoIfBack(filmId: film.id))
+        #expect(reloaded.id == film.id)
+        #expect(reloaded.video?.missing == false)
+        #expect(reloaded.video?.info.frameCount == 10)
+        #expect(reloaded.video?.map == f.map())
+        #expect(reloaded.shots.map(\.id) == film.shots.map(\.id))
+        #expect(await hub2.getNotes(filmId: film.id).map(\.id) == [note.id])
+        #expect(await hub2.getChannel(filmId: film.id).inbox.count == 1)
+        // Loaded once: a second check does nothing.
+        #expect(try await hub2.reloadVideoIfBack(filmId: film.id) == nil)
+    }
+
+    // MARK: Production transport (I1)
+
+    /// `shotreview-mcp` talks to the app's hub over HTTP: a map without `blendStart` must still open
+    /// as "mapping unverified" with the warning, and stay that way after a later drag-in.
+    @Test func missingBlendStartWarnsThroughHTTPHub() async throws {
+        let f = try await VLFixture.make()
+        let paths = AppPaths(appSupportDir: f.root.appendingPathComponent("HTTPSupport", isDirectory: true))
+        let hub = HubService(
+            paths: paths, detector: VLNoDetector(), portRange: 17950...17969,
+            trashItem: { try f.trash.trash($0) }
+        )
+        _ = try await hub.start()
+        defer { Task { await hub.stop() } }
+
+        // What the MCP server does with Claude's raw map: parse, then send it on to the hub.
+        let raw = """
+        {"version":1,"segments":[{"name":"End card","videoStart":1,"videoEnd":10,"sources":[{"blend":"\(f.movie.path)"}]}]}
+        """
+        let map = try VideoMapValidator.parse(Data(raw.utf8))
+        let opened = try await HubClient(paths: paths).openFilm(path: f.movie.path, map: map)
+        #expect(opened.warnings.map(\.code) == ["missingBlendStart"])
+        #expect(opened.film.video?.mappingVerified == false)
+
+        // The sidecar keeps the gap, so a drag-in of the video later warns too.
+        let sidecar = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: f.sidecar)) as? [String: Any])
+        let source = ((sidecar["segments"] as? [[String: Any]])?.first?["sources"] as? [[String: Any]])?.first
+        #expect(source?["blendStart"] == nil)
+        let dropped = try await hub.openVideo(at: f.movie.path, map: nil)
+        #expect(dropped.warnings.map(\.code) == ["missingBlendStart"])
     }
 }

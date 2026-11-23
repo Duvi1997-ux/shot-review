@@ -730,7 +730,8 @@ struct VideoStatusBanners: View {
     let onLocate: () -> Void
 
     private var firstWarning: String? {
-        guard let message = film.video?.warnings.first?.message else { return nil }
+        // An informational warning (an unlinked `previous`) says nothing about this video's frames.
+        guard let message = film.video?.warnings.first(where: { !$0.isInformational })?.message else { return nil }
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
     }

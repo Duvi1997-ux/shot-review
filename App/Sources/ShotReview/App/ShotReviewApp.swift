@@ -729,6 +729,8 @@ private struct FilmDetailView: View {
             // Re-check every few seconds so the banner follows a drive being unplugged or reconnected,
             // without touching the disk on every redraw.
             let path = film.mainBlendPath
+            let filmId = film.id
+            var wasMissing: Bool?
             while !Task.isCancelled {
                 let missing = await Task.detached(priority: .utility) {
                     !FileManager.default.fileExists(atPath: path)
@@ -736,6 +738,12 @@ private struct FilmDetailView: View {
                 if missing != isMainBlendMissing {
                     isMainBlendMissing = missing
                 }
+                // A video loaded while its drive was unplugged has no shots or notes yet: once its file
+                // is there (on first look or when the drive comes back), reload it.
+                if !missing, wasMissing != false {
+                    viewModel.reloadVideoIfBack(filmId: filmId)
+                }
+                wasMissing = missing
                 try? await Task.sleep(for: .seconds(3))
             }
         }

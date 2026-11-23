@@ -83,6 +83,19 @@ private struct VVFixture {
         ])
     }
 
+    /// v3 in `Films/test_v3/`, following v2. ONER moved again: blend frame 3 is video frame 7.
+    func openV3() async throws -> Film {
+        let dir3 = root.appendingPathComponent("Films/test_v3", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir3, withIntermediateDirectories: true)
+        let v3 = dir3.appendingPathComponent("Voltik_test_v3.mov")
+        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: 10), to: v3)
+        let map3 = VideoMap(previous: "../test_v2/Voltik_test_v2.mov", segments: [
+            VideoMapSegment(name: "A", videoStart: 1, videoEnd: 6, sources: [VideoMapSource(blend: other.path, blendStart: 1)]),
+            VideoMapSegment(name: "ONER", videoStart: 7, videoEnd: 10, sources: [VideoMapSource(blend: oner.path, blendStart: 3)]),
+        ])
+        return try await hub.openVideo(at: v3.path, map: map3).film
+    }
+
     func openV1(map: VideoMap? = nil) async throws -> Film {
         try await hub.openVideo(at: v1.path, map: map ?? map1()).film
     }
@@ -128,7 +141,8 @@ struct VideoVersionsTests {
         let result = try await f.openV2()
         #expect(result.film.video?.previousFilmId == nil)
         #expect(result.warnings.contains { $0.code == "previousIgnored" })
-        #expect(result.film.video?.mappingVerified == false)
+        // Only the link is ignored; the frame mapping itself is fine, so notes aren't marked unverified.
+        #expect(result.film.video?.mappingVerified == true)
     }
 
     @Test func testCarriedNotesUseMatchingFrame() async throws {
@@ -417,6 +431,159 @@ struct VideoVersionsTests {
         }
         for id in refused {
             #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == id }?.shownOnFilmId == nil)
+        }
+    }
+
+    // MARK: Chains of three versions (I2)
+
+    @Test func noteReopenedOnV2IsCarriedToV3() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id, reply: "still too dark")
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.map(\.id) == [note.id])
+        _ = await f.hub.waitForEvents(filmId: v2.id, seconds: 1)
+        _ = try await f.hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: .fixed, reply: "brighter now"))
+
+        let v3 = try await f.openV3()
+        #expect(v3.video?.previousFilmId == v2.id)
+        let films = await f.hub.getFilms()
+        let stored = try #require(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id })
+        #expect(VideoVersions.isSentFromNewerVersion(stored, ownerId: v1.id, films: films))
+
+        // Shown on the newest version only, at v3's matching frame.
+        let carried = try #require(await f.hub.carriedNotes(for: v3.id).first { $0.note.id == note.id })
+        #expect(carried.ownerFilmId == v1.id && carried.fromLabel == "v1")
+        #expect(carried.displayVideoFrame == 7 && carried.matched)
+        #expect(await f.hub.carriedNotes(for: v2.id).isEmpty)
+
+        // Check Fixes on v3: Before is v1's frame, After is v3's frame (the one with the fix).
+        let v3Film = try #require(await f.hub.getFilm(id: v3.id))
+        let comparison = try await VideoFixComparison.images(note: carried.note, owner: v1, shownOn: v3Film)
+        #expect(frameShown(comparison.before) == 3)
+        #expect(frameShown(try #require(comparison.after)) == 7)
+
+        // Reopened again on v3, it sends from v3 only, with v3's frame.
+        let reopened = try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v3.id)
+        #expect(reopened.shownOnFilmId == v3.id && reopened.shownOnVideoFrame == 7)
+        #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.isEmpty)
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.isEmpty)
+        let fromV3 = try await f.hub.sendNotes(filmId: v3.id)
+        #expect(fromV3.sentNotes.map(\.id) == [note.id])
+        let images = try #require(fromV3.imagePaths[note.id.uuidString])
+        #expect(frameShown(try loadImage(images.cleanPath)) == 7)
+        let wait = await f.hub.waitForEvents(filmId: v3.id, seconds: 1)
+        #expect(wait.notes.map(\.id) == [note.id])
+        #expect(wait.videoContext?[note.id.uuidString]?.videoPath.hasSuffix("Voltik_test_v3.mov") == true)
+        #expect(wait.videoContext?[note.id.uuidString]?.videoFrame == 7)
+    }
+
+    @Test func fixedV1NoteSkipsUncheckedV2AndShowsOnV3() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        let v3 = try await f.openV3()
+        #expect(await f.hub.carriedNotes(for: v2.id).isEmpty)
+        let carried = try #require(await f.hub.carriedNotes(for: v3.id).first)
+        #expect(carried.note.id == note.id && carried.displayVideoFrame == 7)
+        // Approving it on v3 approves the same note in v1.
+        _ = try await f.hub.updateNote(filmId: carried.ownerFilmId, noteId: note.id, request: UpdateNoteRequest(status: .approved))
+        #expect(await f.hub.carriedNotes(for: v3.id).isEmpty)
+    }
+
+    /// A note reopened on v2 but not sent yet when v3 arrives moves to v3, and v3's Send delivers it
+    /// with v3's frame (it is never stuck between versions).
+    @Test func unsentReopenOnV2SendsFromV3() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+        let v3 = try await f.openV3()
+
+        #expect(try await f.hub.sendNotes(filmId: v2.id).sentNotes.isEmpty)
+        #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.isEmpty)
+        let fromV3 = try await f.hub.sendNotes(filmId: v3.id)
+        #expect(fromV3.sentNotes.map(\.id) == [note.id])
+        #expect(frameShown(try loadImage(try #require(fromV3.imagePaths[note.id.uuidString]).cleanPath)) == 7)
+        let stored = try #require(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id })
+        #expect(stored.status == .sent && stored.shownOnFilmId == v3.id && stored.shownOnVideoFrame == 7)
+
+        let wait = await f.hub.waitForEvents(filmId: v3.id, seconds: 1)
+        #expect(wait.notes.map(\.id) == [note.id])
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == note.id }?.status == .working)
+    }
+
+    // MARK: One rule for send and delivery (minor 2), unplugged newer version (I3)
+
+    @Test func noteSentFromARemovedVersionIsDeliveredByItsOwn() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let carried = try await f.note(v1, frame: 3, status: .fixed)
+        let other = try await f.note(v1, frame: 4, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: carried.id, onFilmId: v2.id)
+        _ = try await f.hub.sendNotes(filmId: v2.id)
+        try await f.hub.removeFilm(filmId: v2.id)
+
+        // v2's channel is gone with it: v1's next delivery picks the sent note up instead of leaving it "Sent".
+        _ = try await f.hub.updateNote(noteId: other.id, request: UpdateNoteRequest(status: .approved))
+        let wait = await f.hub.waitForEvents(filmId: v1.id, seconds: 1)
+        #expect(Set(wait.notes.map(\.id)) == [carried.id, other.id])
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == carried.id }?.status == .working)
+    }
+
+    @Test func v1SendsWhileV2IsAnUnpluggedPlaceholder() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        let note = try await f.note(v1, frame: 3, status: .fixed)
+        let v2 = try await f.openV2().film
+        try await f.hub.reopenCarriedNote(noteId: note.id, onFilmId: v2.id)
+
+        // Restart with v2's drive unplugged: v2 is an unlinked placeholder.
+        let v2Dir = f.v2.deletingLastPathComponent()
+        let away = f.root.appendingPathComponent("Away", isDirectory: true)
+        try FileManager.default.moveItem(at: v2Dir, to: away)
+        let hub2 = HubService(
+            paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: VVNoDetector(), portRange: 0...0,
+            trashItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        #expect(await hub2.getFilm(id: v2.id)?.video?.missing == true)
+
+        // v1's Send no longer fails with "Connect the drive": it sends from v1, with v1's frame.
+        let response = try await hub2.sendNotes(filmId: v1.id)
+        #expect(response.sentNotes.map(\.id) == [note.id])
+        #expect(frameShown(try loadImage(try #require(response.imagePaths[note.id.uuidString]).cleanPath)) == 3)
+        let stored = try #require(await hub2.getNotes(filmId: v1.id).first { $0.id == note.id })
+        #expect(stored.shownOnFilmId == nil)
+        let wait = await hub2.waitForEvents(filmId: v1.id, seconds: 1)
+        #expect(wait.notes.map(\.id) == [note.id])
+        #expect(wait.videoContext?[note.id.uuidString]?.videoFrame == 3)
+
+        // The drive comes back: v2 reloads with its link to v1.
+        try FileManager.default.moveItem(at: away, to: v2Dir)
+        let back = try #require(try await hub2.reloadVideoIfBack(filmId: v2.id))
+        #expect(back.video?.previousFilmId == v1.id && back.shots.count == 2)
+    }
+
+    // MARK: Real reasons (minor 6)
+
+    @Test func frameOutOfRangeSaysSoInsteadOfConnectTheDrive() async throws {
+        let f = try await VVFixture.make()
+        let v1 = try await f.openV1()
+        var note = try await f.note(v1, frame: 3, status: .fixed)
+        note.blendFrame = 40
+        do {
+            _ = try await VideoFixComparison.images(note: note, owner: v1, shownOn: nil)
+            Issue.record("expected an error")
+        } catch let NoteImageCompositorError.videoFrameUnreadable(_, reason) {
+            #expect(reason.contains("frame 40 is past its end"))
+        } catch {
+            Issue.record("wrong error \(error)")
         }
     }
 }

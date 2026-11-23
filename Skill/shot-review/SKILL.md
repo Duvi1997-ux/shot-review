@@ -55,7 +55,7 @@ Whenever you export a film (`.mp4`, `.mov`, `.m4v`) for Duvan, he can review the
 3. Call `shot_open` with `path` = the video and `map` = the object. For a video it returns `{filmId, kind: "video", segments, warnings, mappingVerified}` and queues no renders.
 4. Tell Duvan in one sentence to watch it in Shot Review, draw notes and press **Send to Claude**, then call `shot_wait` as usual.
 
-Without an inline `map`, Shot Review reads the sidecar; with neither it keeps its stored map (a "plain video": notes carry the picture, frame and timecode, but no source).
+Without an inline `map`, Shot Review keeps the map it already stored for that video and reads the sidecar only when it has none yet; with no map at all it is a "plain video" (notes carry the picture, frame and timecode, but no source).
 
 ### The map
 
@@ -88,7 +88,7 @@ Without an inline `map`, Shot Review reads the sidecar; with neither it keeps it
 
 ### Map errors
 
-`shot_open` refuses a map only for invalid JSON, no segments, `videoStart > videoEnd`, or a source with an empty `blend`. Everything else (overlaps, frames past the end, gaps, relative or missing paths, several sources without `region`) opens with `warnings` and "mapping unverified" (`mappingVerified: false`). To fix a wrong map, call `shot_open` again with the corrected inline `map`; it replaces the stored map and rewrites the sidecar. Editing the sidecar on disk alone changes nothing until the next `shot_open`.
+`shot_open` refuses a map only for invalid JSON, no segments, `videoStart > videoEnd`, or a source with an empty `blend`. Everything else (overlaps, frames past the end, gaps, relative or missing paths, several sources without `region`) opens with `warnings` and "mapping unverified" (`mappingVerified: false`). A `previous` that can't be linked comes back as a `previousIgnored` warning but leaves the mapping verified. To fix a wrong map, call `shot_open` again with the corrected inline `map`; it replaces the stored map and rewrites the sidecar. Editing the sidecar on disk alone changes nothing until the next `shot_open`.
 
 ### Fixing a video note
 

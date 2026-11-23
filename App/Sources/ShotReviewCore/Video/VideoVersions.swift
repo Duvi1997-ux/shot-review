@@ -112,14 +112,31 @@ public enum VideoVersions {
         return (count > 0 ? min(max(1, note.blendFrame), count) : max(1, note.blendFrame), false)
     }
 
-    /// `note` (owned by `ownerId`) was reopened on a newer version that still carries it, so only that
-    /// version's Send delivers it (with its frame). A note shown on a version that is gone, or no longer
-    /// linked to the owner, sends from its own version instead of being held forever.
+    /// The older versions of `film` through its `previous` links, newest first. Stops at a loop or at
+    /// a version that is not in `films`.
+    public static func olderVersions(of film: Film, films: [Film]) -> [Film] {
+        var visited: Set<UUID> = [film.id]
+        var result: [Film] = []
+        var cursor = film.video?.previousFilmId
+        while let id = cursor, visited.insert(id).inserted, let older = films.first(where: { $0.id == id }) {
+            result.append(older)
+            cursor = older.video?.previousFilmId
+        }
+        return result
+    }
+
+    /// `filmId` is a newer version of `olderId` (any number of `previous` links away).
+    public static func descends(_ filmId: UUID, from olderId: UUID, films: [Film]) -> Bool {
+        guard filmId != olderId, let film = films.first(where: { $0.id == filmId }) else { return false }
+        return olderVersions(of: film, films: films).contains { $0.id == olderId }
+    }
+
+    /// `note` (owned by `ownerId`) was reopened on a newer version of its video, so that line of versions
+    /// sends and delivers it (with the newer frame), never its own version. A note shown on a version
+    /// that is gone, or no longer linked to the owner, sends from its own version instead of being held forever.
     public static func isSentFromNewerVersion(_ note: Note, ownerId: UUID, films: [Film]) -> Bool {
-        guard let shownOn = note.shownOnFilmId, shownOn != ownerId,
-              let newer = films.first(where: { $0.id == shownOn })
-        else { return false }
-        return newer.video?.previousFilmId == ownerId
+        guard let shownOn = note.shownOnFilmId, shownOn != ownerId else { return false }
+        return descends(shownOn, from: ownerId, films: films)
     }
 
     public static func matchingFrame(for note: Note, in film: Film) -> Int {
@@ -138,13 +155,6 @@ public enum VideoFixComparison {
     }
 
     private static func frame(of film: Film, videoFrame: Int) async throws -> CGImage {
-        let url = URL(fileURLWithPath: film.mainBlendPath)
-        guard let info = film.video?.info,
-              FileManager.default.fileExists(atPath: url.path),
-              let image = try? await VideoProbe.frameImage(url, videoFrame: videoFrame, info: info)
-        else {
-            throw NoteImageCompositorError.videoUnavailable(url)
-        }
-        return image
+        try await NoteImageCompositor.videoFrame(of: film, videoFrame: videoFrame)
     }
 }

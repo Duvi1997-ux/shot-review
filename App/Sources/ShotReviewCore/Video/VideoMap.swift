@@ -61,7 +61,8 @@ public struct VideoMapSource: Codable, Equatable, Hashable, Sendable {
     public var blendStart: Int
     /// Normalized `[x, y, width, height]` of the picture, origin top-left (same space as `NormalizedPoint`).
     public var region: [Double]?
-    /// `true` when the JSON had no `blendStart`; it then defaults to the segment's `videoStart`. Not encoded.
+    /// `true` when the JSON had no `blendStart`; it then defaults to the segment's `videoStart`, and
+    /// `blendStart` is left out again when the source is encoded.
     public var blendStartMissing: Bool = false
 
     public init(
@@ -93,6 +94,18 @@ public struct VideoMapSource: Codable, Equatable, Hashable, Sendable {
         blendStart = start ?? 1
         blendStartMissing = start == nil
         region = try c.decodeIfPresent([Double].self, forKey: .region)
+    }
+
+    /// Leaves `blendStart` out when the map had none, so the warning survives every re-encode
+    /// (MCP to the app's hub over HTTP, film.json, the sidecar) instead of turning the guess into a fact.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(label, forKey: .label)
+        try c.encode(blend, forKey: .blend)
+        try c.encodeIfPresent(scene, forKey: .scene)
+        try c.encodeIfPresent(camera, forKey: .camera)
+        if !blendStartMissing { try c.encode(blendStart, forKey: .blendStart) }
+        try c.encodeIfPresent(region, forKey: .region)
     }
 }
 
@@ -126,6 +139,13 @@ public struct VideoMapWarning: Codable, Equatable, Hashable, Sendable {
         self.code = code
         self.message = message
     }
+
+    /// Codes that tell Claude something without making the frame mapping doubtful
+    /// (a `previous` that could not be linked says nothing about this video's frames).
+    static let informationalCodes: Set<String> = ["previousIgnored"]
+
+    /// `true` for a warning that does not make the mapping unverified.
+    public var isInformational: Bool { Self.informationalCodes.contains(code) }
 }
 
 public enum VideoMapValidator {

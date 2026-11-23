@@ -19,6 +19,7 @@ enum AppFailure {
     case removeFilm
     case relinkFilm
     case relinkVideo
+    case reloadVideo
     case saveNote
     case deleteNote
     case restoreDeletedNote
@@ -60,6 +61,8 @@ enum AppFailure {
             "The film wasn't relinked. It still points to the old .blend, and its notes and renders are kept."
         case .relinkVideo:
             "The video wasn't located. It still points to the old file, and its notes are kept."
+        case .reloadVideo:
+            "The video is back but couldn't be loaded again. Its notes are kept on disk. Drop the video on Shot Review to try again."
         case .saveNote:
             "The note wasn't saved. It's still in the note field, so press Return to try again."
         case .deleteNote:

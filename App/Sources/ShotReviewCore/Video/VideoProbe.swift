@@ -37,6 +37,17 @@ public enum VideoProbeError: Error, Equatable, Sendable {
     case frameOutOfRange(frame: Int, frameCount: Int)
 }
 
+extension VideoProbeError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .noVideoTrack: "it has no video track."
+        case .invalidFrameDuration: "its frame rate could not be read."
+        case .frameOutOfRange(let frame, let count):
+            "frame \(frame) is past its end (it has \(count) frames). It may have been exported again, shorter."
+        }
+    }
+}
+
 public enum VideoProbe {
     /// File extensions Shot Review accepts as a film video.
     public static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
