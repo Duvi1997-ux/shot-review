@@ -29,7 +29,7 @@ struct RenderFinalSheetView: View {
     }
 
     private var dirtyOrUnrenderedShots: [Shot] {
-        enabledShots.filter { $0.dirtyFinal || $0.finalRev == nil }
+        enabledShots.filter(\.needsFinal)
     }
 
     private var shotsToRender: [Shot] {
@@ -52,7 +52,7 @@ struct RenderFinalSheetView: View {
         VStack(alignment: .leading, spacing: Brand.Space.s16) {
             // Header
             VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                Text("Render Final — \(film.name)")
+                Text("Render final: \(film.name)")
                     .font(.headline)
                     .foregroundStyle(Brand.Colors.text)
 
@@ -79,19 +79,21 @@ struct RenderFinalSheetView: View {
 
                 if shotsToRender.isEmpty {
                     VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                        Text("All \(enabledShots.count) enabled shot(s) already have up-to-date final renders.")
+                        Text(enabledShots.count == 1
+                            ? "The enabled shot already has an up-to-date final render."
+                            : "All \(enabledShots.count) enabled shots already have up-to-date final renders.")
                             .font(.callout)
                             .foregroundStyle(Brand.Colors.text2)
-                        Text("Enable \"Render all enabled shots\" above to queue a fresh full render.")
+                        Text("To render them again anyway, turn on \"Render all enabled shots\" above.")
                             .font(.caption)
-                            .foregroundStyle(Brand.Colors.text3)
+                            .foregroundStyle(Brand.Colors.text2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(Brand.Space.s12)
-                    .brandField(fill: Brand.Colors.bg)
+                    .brandRow(fill: Brand.Colors.bg)
                 } else {
                     ScrollView {
-                        VStack(spacing: 6) {
+                        VStack(spacing: Brand.Space.s4) {
                             ForEach(shotsToRender) { shot in
                                 shotRow(shot)
                             }
@@ -99,7 +101,7 @@ struct RenderFinalSheetView: View {
                         .padding(Brand.Space.s8)
                     }
                     .frame(maxHeight: 180)
-                    .brandField(fill: Brand.Colors.bg)
+                    .brandRow(fill: Brand.Colors.bg)
                 }
 
                 // Totals readout
@@ -162,15 +164,15 @@ struct RenderFinalSheetView: View {
                 }
                 .padding(.horizontal, Brand.Space.s12)
                 .padding(.vertical, Brand.Space.s8)
-                .brandField(fill: Brand.Colors.bg)
+                .brandRow(fill: Brand.Colors.bg)
 
                 Text("Each shot and the stitched film are saved with the next free _vNNN.mov suffix and never overwrite existing exports.")
                     .font(.caption)
-                    .foregroundStyle(Brand.Colors.text3)
+                    .foregroundStyle(Brand.Colors.text2)
             }
 
             // Per-film add-ons toggle
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Brand.Space.s4) {
                 Toggle("Render with my add-ons", isOn: $renderWithUserAddons)
                     .toggleStyle(.checkbox)
                     .font(.callout.weight(.medium))
@@ -179,14 +181,14 @@ struct RenderFinalSheetView: View {
 
                 Text("Off by default (--factory-startup) for faster, cleaner background renders. Enable if this film requires installed Blender add-ons at render time.")
                     .font(.caption)
-                    .foregroundStyle(Brand.Colors.text3)
+                    .foregroundStyle(Brand.Colors.text2)
                     .padding(.leading, 20)
             }
 
             // Actions
             HStack {
                 Button("Cancel", action: onCancel)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .buttonStyle(BrandGlassCapsuleButtonStyle())
                     .keyboardShortcut(.cancelAction)
 
                 Spacer()
@@ -213,11 +215,12 @@ struct RenderFinalSheetView: View {
 
     @ViewBuilder
     private func shotRow(_ shot: Shot) -> some View {
-        let needsFinal = shot.dirtyFinal || shot.finalRev == nil
+        let needsFinal = shot.needsFinal
         HStack(spacing: Brand.Space.s8) {
             Circle()
-                .fill(needsFinal ? Brand.Colors.accent : Color.green)
+                .fill(needsFinal ? Brand.Colors.accent : BrandChrome.Status.success)
                 .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
 
             Text(shot.name)
                 .font(.callout.weight(.medium))
@@ -227,15 +230,14 @@ struct RenderFinalSheetView: View {
             Text(shotStatusLabel(shot))
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(needsFinal ? Brand.Colors.accent : Brand.Colors.text2)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(BrandChrome.Inset.badge)
                 .brandBadge(fill: needsFinal ? Brand.Colors.accentSoft : Brand.Colors.raised)
 
             Spacer(minLength: Brand.Space.s8)
 
             Text("f \(shot.frameStart)–\(shot.frameEnd)")
                 .font(Brand.Font.mono(11))
-                .foregroundStyle(Brand.Colors.text3)
+                .foregroundStyle(Brand.Colors.text2)
 
             Text("\(shot.frameCount)f")
                 .font(Brand.Font.mono(11, weight: .medium))
@@ -243,8 +245,8 @@ struct RenderFinalSheetView: View {
                 .frame(width: 44, alignment: .trailing)
         }
         .padding(.horizontal, Brand.Space.s8)
-        .padding(.vertical, 6)
-        .background(BrandChrome.badgeShape().fill(Brand.Colors.surface))
+        .padding(.vertical, BrandChrome.Inset.controlVertical)
+        .background(BrandChrome.rowShape().fill(Brand.Colors.surface))
     }
 
     private func shotStatusLabel(_ shot: Shot) -> String {

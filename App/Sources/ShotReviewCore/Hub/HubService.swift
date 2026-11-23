@@ -263,9 +263,23 @@ public actor HubService {
     private struct ActiveWaiter {
         let id: UUID
         let filmId: UUID?
+        let client: WaitClient?
         let continuation: CheckedContinuation<WaitResponse, Never>
         let timeoutTask: Task<Void, Never>
     }
+
+    /// Events handed to a `shot_wait`, kept for a while so they can go back in the inbox if the
+    /// reply never reached Claude (see `requeueDelivery`).
+    private struct RecentDelivery {
+        let filmId: UUID
+        let events: [InboxEvent]
+        /// Notes this delivery moved from `sent` to `working`.
+        let workingNoteIds: [UUID]
+        let deliveredAt: Date
+    }
+
+    /// How long a delivery can still be put back in the inbox.
+    static let requeueWindow: TimeInterval = 15 * 60
 
     nonisolated public let paths: AppPaths
     public let renderQueue: RenderQueue
@@ -291,8 +305,13 @@ public actor HubService {
     private var waitingOnFinal: String?
 
     private var activeWaiters: [UUID: ActiveWaiter] = [:]
+    /// Newest `shot_wait` call seen per MCP client; older calls from that client end at once.
+    private var latestWaitSeq: [String: Int] = [:]
     private var lastWildcardWaitEndedAt: Date?
     private var graceExpiryTasks: [String: Task<Void, Never>] = [:]
+    private var recentDeliveries: [UUID: RecentDelivery] = [:]
+    /// Fingerprints of the films and notes saved on this Mac (S1).
+    private var trust = LocalTrustRecord()
     private var subscribers: [UUID: AsyncStream<HubEvent>.Continuation] = [:]
 
     public init(
@@ -319,9 +338,7 @@ public actor HubService {
             }
         )
         self.bridgeClient = resolvedBridge
-        let resolvedSnapshotProvider: any SnapshotProviding = snapshotProvider
-            ?? (resolvedBridge as? (any SnapshotProviding))
-            ?? BridgeSnapshotAdapter(bridgeClient: resolvedBridge)
+        let resolvedSnapshotProvider: any SnapshotProviding = snapshotProvider ?? resolvedBridge
         self.snapshotProvider = resolvedSnapshotProvider
         self.renderQueue = RenderQueue(
             paths: paths,
@@ -358,7 +375,17 @@ public actor HubService {
         self.token = generatedToken
         tokenBox.withLock { $0 = generatedToken }
 
-        let httpServer = HTTPServer(portRange: portRange) { [weak self] request in
+        let tokenBox = self.tokenBox
+        let httpServer = HTTPServer(
+            portRange: portRange,
+            authorizeHeaders: { headers in
+                let expected = tokenBox.withLock { $0 }
+                guard !expected.isEmpty,
+                      let presented = HubAuth.extractBearerToken(fromAuthorizationHeader: headers["authorization"])
+                else { return false }
+                return HubAuth.verifyToken(presented, expected: expected)
+            }
+        ) { [weak self] request in
             guard let self else {
                 return .error(status: 503, message: "Hub shutting down")
             }
@@ -537,9 +564,46 @@ public actor HubService {
         guard films.contains(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
-        let all = notesByFilm[filmId] ?? []
+        // Imported notes (S1) stay out of everything Claude reads until Duvan confirms them;
+        // the app shows them through `getNotes`.
+        let all = (notesByFilm[filmId] ?? []).filter { $0.imported != true }
         guard let status else { return all }
         return all.filter { $0.status == status }
+    }
+
+    /// Confirms notes that came with a `.shotreview` folder from somewhere else (S1): they become
+    /// Duvan's own notes and can reach Claude. Notes that arrived as sent or in progress go back to
+    /// draft, so they reach Claude only when Duvan sends them. `noteIds == nil` confirms all of them.
+    @discardableResult
+    public func confirmImportedNotes(filmId: UUID, noteIds: [UUID]? = nil) throws -> [Note] {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let wanted = noteIds.map(Set.init)
+        var notes = notesByFilm[filmId] ?? []
+        var confirmed: [Note] = []
+        for idx in notes.indices where notes[idx].imported == true {
+            guard wanted?.contains(notes[idx].id) ?? true else { continue }
+            notes[idx].imported = nil
+            if notes[idx].status == .sent || notes[idx].status == .working {
+                notes[idx].status = .draft
+                notes[idx].sentAt = nil
+            }
+            confirmed.append(notes[idx])
+        }
+        guard !confirmed.isEmpty else { return [] }
+        notesByFilm[filmId] = notes
+        try persistNotes(notes, film: film)
+        broadcast(.notesChanged(filmId: filmId))
+        logger.log("Duvan confirmed \(confirmed.count) imported note(s) on '\(film.name)'", category: "notes")
+        return confirmed
+    }
+
+    /// Whether `noteId` is an imported note Duvan hasn't confirmed yet.
+    public func isImportedNote(_ noteId: UUID) -> Bool {
+        notesByFilm.values.contains { notes in
+            notes.contains { $0.id == noteId && $0.imported == true }
+        }
     }
 
     public func createNote(
@@ -586,17 +650,22 @@ public actor HubService {
         var notes = notesByFilm[filmId] ?? []
         notes.append(note)
         notesByFilm[filmId] = notes
-        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        try persistNotes(notes, film: film)
         broadcast(.notesChanged(filmId: filmId))
         logger.log("Created draft note \(note.id.uuidString) on '\(film.name)' (\(shot.name) f \(blendFrame))", category: "notes")
         return note
     }
 
+    /// `allowImported: false` (Claude's calls) treats an unconfirmed imported note as missing (S1).
     public func updateNote(
         filmId: UUID? = nil,
         noteId: UUID,
-        request: UpdateNoteRequest
+        request: UpdateNoteRequest,
+        allowImported: Bool = true
     ) throws -> Note {
+        if !allowImported, isImportedNote(noteId) {
+            throw HubServiceError.noteNotFound(noteId)
+        }
         let located = try locateNote(filmId: filmId, noteId: noteId)
         let filmIndex = located.filmIndex
         let noteIndex = located.noteIndex
@@ -635,7 +704,10 @@ public actor HubService {
                 note.replies.append(NoteReply(from: .claude, text: reply))
                 note.status = .fixed
                 note.fixedAt = Date()
-                note.fixedInRev = film.revision
+                // The fix shows up in the next preview of the note's shot; that render's
+                // revision is recorded when it finishes (see `recordFixRevisions`).
+                note.fixedInRev = nil
+                note.fixedInRevRendered = nil
 
                 if let datablocks = request.changedDatablocks, !datablocks.isEmpty {
                     var merged = note.changedDatablocks ?? []
@@ -659,7 +731,7 @@ public actor HubService {
                     filmDidChange = true
                 }
 
-            case .question, .wontfix:
+            case .question, .wontfix, .noted:
                 note.status = newStatus
                 if let reply = trimmedReply, !reply.isEmpty {
                     note.replies.append(NoteReply(from: .claude, text: reply))
@@ -695,13 +767,11 @@ public actor HubService {
 
         notes[noteIndex] = note
         notesByFilm[film.id] = notes
-        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        try persistNotes(notes, film: film)
 
         if filmDidChange {
             film.updatedAt = Date()
-            try store.saveFilm(film)
-            films[filmIndex] = film
-            broadcast(.filmUpdated(film))
+            try commitFilm(film, at: filmIndex)
         }
 
         broadcast(.notesChanged(filmId: film.id))
@@ -721,12 +791,12 @@ public actor HubService {
         guard let index = notes.firstIndex(where: { $0.id == noteId }) else {
             throw HubServiceError.noteNotFound(noteId)
         }
-        guard notes[index].status == .draft else {
+        guard notes[index].status == .draft || notes[index].imported == true else {
             throw HubServiceError.validationError("Only draft notes can be deleted.")
         }
         notes.remove(at: index)
         notesByFilm[filmId] = notes
-        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        try persistNotes(notes, film: film)
         broadcast(.notesChanged(filmId: filmId))
     }
 
@@ -736,7 +806,7 @@ public actor HubService {
         }
 
         let currentNotes = notesByFilm[filmId] ?? []
-        let pendingNotes = currentNotes.filter { $0.status == .draft || $0.status == .reopened }
+        let pendingNotes = currentNotes.filter(\.isAwaitingSend)
         guard !pendingNotes.isEmpty else {
             return SendNotesResponse(filmId: filmId, sentNotes: [], imagePaths: [:])
         }
@@ -765,7 +835,7 @@ public actor HubService {
 
         for idx in notes.indices {
             guard pendingIdSet.contains(notes[idx].id),
-                  notes[idx].status == .draft || notes[idx].status == .reopened
+                  notes[idx].status.isUnsent
             else {
                 continue
             }
@@ -780,7 +850,7 @@ public actor HubService {
         }
 
         notesByFilm[filmId] = notes
-        try store.saveNotes(notes, mainBlendPath: latestFilm.mainBlendPath)
+        try persistNotes(notes, film: latestFilm)
 
         var channel = channelsByFilm[filmId] ?? ChannelState()
         channel.inbox.append(InboxEvent(kind: .notesSent, filmId: filmId, noteIds: sentIds, createdAt: now))
@@ -874,8 +944,32 @@ public actor HubService {
     }
 
     /// Long-poll wait endpoint for Claude (`shot_wait`). Clamps `seconds` to `1...100`.
-    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90) async -> WaitResponse {
+    ///
+    /// With a `client`, a newer call from the same Claude session ends older ones without handing
+    /// them events: when Duvan types in the chat, Claude Code moves the running `shot_wait` to the
+    /// background, and his Shot Review answers should reach the wait Claude starts next instead.
+    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90, client: WaitClient? = nil) async -> WaitResponse {
         let clampedSeconds = max(1, min(100, seconds))
+
+        if let client {
+            let latest = latestWaitSeq[client.id] ?? Int.min
+            if client.seq < latest {
+                return WaitResponse(
+                    hasEvents: false,
+                    filmId: filmId,
+                    message: WaitResponse.supersededMessage,
+                    endReason: "superseded"
+                )
+            }
+            if client.seq > latest {
+                latestWaitSeq[client.id] = client.seq
+                endWaiters(
+                    where: { $0.client?.id == client.id && ($0.client?.seq ?? Int.max) < client.seq },
+                    message: WaitResponse.supersededMessage,
+                    endReason: "superseded"
+                )
+            }
+        }
 
         // Immediate delivery if pending inbox events already exist for a matching film.
         if let pendingFilmId = firstFilmWithPendingInbox(matching: filmId) {
@@ -894,6 +988,7 @@ public actor HubService {
                 activeWaiters[waiterId] = ActiveWaiter(
                     id: waiterId,
                     filmId: filmId,
+                    client: client,
                     continuation: continuation,
                     timeoutTask: timeoutTask
                 )
@@ -976,22 +1071,25 @@ public actor HubService {
         var referencedNoteIds = Set(events.flatMap(\.noteIds))
         var notes = notesByFilm[filmId] ?? []
         var notesMutated = false
+        var workingNoteIds: [UUID] = []
         for idx in notes.indices {
-            if notes[idx].status == .sent {
+            if notes[idx].status == .sent, notes[idx].imported != true {
                 referencedNoteIds.insert(notes[idx].id)
                 notes[idx].status = .working
+                workingNoteIds.append(notes[idx].id)
                 notesMutated = true
             }
         }
         if notesMutated {
             notesByFilm[filmId] = notes
             if let film {
-                try? store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+                try? persistNotes(notes, film: film)
             }
             broadcast(.notesChanged(filmId: filmId))
         }
 
-        let deliveredNotes = notes.filter { referencedNoteIds.contains($0.id) }
+        // Notes from another Mac's `.shotreview` folder reach Claude only after Duvan confirms them (S1).
+        let deliveredNotes = notes.filter { referencedNoteIds.contains($0.id) && $0.imported != true }
 
         var imagePaths: [String: CompositedNoteImages] = [:]
         if let film {
@@ -1014,6 +1112,15 @@ public actor HubService {
 
         broadcast(.channelChanged(filmId: filmId))
 
+        pruneRecentDeliveries(now: now)
+        let deliveryId = UUID()
+        recentDeliveries[deliveryId] = RecentDelivery(
+            filmId: filmId,
+            events: events,
+            workingNoteIds: workingNoteIds,
+            deliveredAt: now
+        )
+
         return WaitResponse(
             hasEvents: true,
             filmId: filmId,
@@ -1021,16 +1128,63 @@ public actor HubService {
             notes: deliveredNotes,
             noteImagePaths: imagePaths,
             questions: questions,
-            message: nil
+            message: nil,
+            deliveryId: deliveryId
         )
     }
 
-    private func completeWaiterOnTimeout(waiterId: UUID) {
-        guard let waiter = activeWaiters.removeValue(forKey: waiterId) else {
-            return
+    private func pruneRecentDeliveries(now: Date) {
+        recentDeliveries = recentDeliveries.filter { now.timeIntervalSince($0.value.deliveredAt) < Self.requeueWindow }
+    }
+
+    /// Puts the events of a `shot_wait` reply that never reached Claude back in the inbox, and moves
+    /// the notes it marked `working` back to `sent`, so the next `shot_wait` gets them (B4, B5).
+    /// Returns `false` for an unknown or expired delivery.
+    @discardableResult
+    public func requeueDelivery(id deliveryId: UUID) -> Bool {
+        pruneRecentDeliveries(now: Date())
+        guard let delivery = recentDeliveries.removeValue(forKey: deliveryId) else {
+            return false
         }
+        let filmId = delivery.filmId
+        let film = films.first { $0.id == filmId }
+
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        let queuedIds = Set(channel.inbox.map(\.id))
+        channel.inbox = delivery.events.filter { !queuedIds.contains($0.id) } + channel.inbox
+        channelsByFilm[filmId] = channel
+        if let film {
+            try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        }
+
+        var notes = notesByFilm[filmId] ?? []
+        let reverted = Set(delivery.workingNoteIds)
+        var notesMutated = false
+        for idx in notes.indices where reverted.contains(notes[idx].id) && notes[idx].status == .working {
+            notes[idx].status = .sent
+            notesMutated = true
+        }
+        if notesMutated {
+            notesByFilm[filmId] = notes
+            if let film {
+                try? persistNotes(notes, film: film)
+            }
+            broadcast(.notesChanged(filmId: filmId))
+        }
+        broadcast(.channelChanged(filmId: filmId))
+        logger.log("Put \(delivery.events.count) undelivered event(s) back in the inbox", category: "channel")
+
+        if !channel.inbox.isEmpty {
+            wakeWaiters(for: filmId)
+        }
+        return true
+    }
+
+    /// Starts the 3 s grace period after a wait ends, so the Claude pill stays on "waiting" while
+    /// Claude starts its next `shot_wait`, and reports the real state once the grace runs out.
+    private func noteWaitEnded(filmId: UUID?) {
         let now = Date()
-        if let fid = waiter.filmId {
+        if let fid = filmId {
             var channel = channelsByFilm[fid] ?? ChannelState()
             channel.lastWaitEndedAt = now
             channelsByFilm[fid] = channel
@@ -1040,9 +1194,15 @@ public actor HubService {
         } else {
             lastWildcardWaitEndedAt = now
         }
+        scheduleGraceExpiryBroadcast(for: filmId)
+    }
 
+    private func completeWaiterOnTimeout(waiterId: UUID) {
+        guard let waiter = activeWaiters.removeValue(forKey: waiterId) else {
+            return
+        }
+        noteWaitEnded(filmId: waiter.filmId)
         broadcast(.claudeStateChanged(filmId: waiter.filmId, state: claudeConnectionState(for: waiter.filmId)))
-        scheduleGraceExpiryBroadcast(for: waiter.filmId)
 
         waiter.continuation.resume(
             returning: WaitResponse(
@@ -1053,11 +1213,43 @@ public actor HubService {
         )
     }
 
+    /// Ends a `shot_wait` call Claude cancelled, leaving any events in the inbox for the next wait.
+    public func cancelWait(client: WaitClient) {
+        // Chunks of the cancelled call that are still on their way end at once as well.
+        latestWaitSeq[client.id] = max(latestWaitSeq[client.id] ?? Int.min, client.seq + 1)
+        endWaiters(
+            where: { $0.client?.id == client.id && ($0.client?.seq ?? Int.max) <= client.seq },
+            message: WaitResponse.cancelledMessage,
+            endReason: "cancelled"
+        )
+    }
+
+    private func endWaiters(where matches: (ActiveWaiter) -> Bool, message: String, endReason: String) {
+        let ended = activeWaiters.values.filter(matches)
+        guard !ended.isEmpty else { return }
+        for waiter in ended {
+            activeWaiters.removeValue(forKey: waiter.id)
+            waiter.timeoutTask.cancel()
+            // A superseded or cancelled wait is normally followed by a new one right away (B17).
+            noteWaitEnded(filmId: waiter.filmId)
+            broadcast(.claudeStateChanged(filmId: waiter.filmId, state: claudeConnectionState(for: waiter.filmId)))
+            waiter.continuation.resume(
+                returning: WaitResponse(
+                    hasEvents: false,
+                    filmId: waiter.filmId,
+                    message: message,
+                    endReason: endReason
+                )
+            )
+        }
+    }
+
     private func cancelWaiter(waiterId: UUID) {
         guard let waiter = activeWaiters.removeValue(forKey: waiterId) else {
             return
         }
         waiter.timeoutTask.cancel()
+        noteWaitEnded(filmId: waiter.filmId)
         broadcast(.claudeStateChanged(filmId: waiter.filmId, state: claudeConnectionState(for: waiter.filmId)))
         waiter.continuation.resume(
             returning: WaitResponse(
@@ -1158,45 +1350,7 @@ public actor HubService {
     /// Resolves a film by UUID string, exact normalized `.blend` path (including symlink-resolved),
     /// film name, or filename/stem match.
     public func resolveFilm(_ identifier: String) -> Film? {
-        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        if let uuid = UUID(uuidString: trimmed),
-           let byId = films.first(where: { $0.id == uuid }) {
-            return byId
-        }
-
-        let standardized = BridgeClient.normalizedPath(trimmed)
-        if let byPath = films.first(where: { BridgeClient.normalizedPath($0.mainBlendPath) == standardized }) {
-            return byPath
-        }
-
-        let resolved = BridgeClient.resolvedPath(trimmed)
-        if let byResolved = films.first(where: { BridgeClient.resolvedPath($0.mainBlendPath) == resolved }) {
-            return byResolved
-        }
-
-        let lower = trimmed.lowercased()
-        if let byName = films.first(where: { $0.name.lowercased() == lower }) {
-            return byName
-        }
-
-        let queryFilename = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
-        let queryStem = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent.lowercased()
-
-        if let byFilename = films.first(where: {
-            URL(fileURLWithPath: $0.mainBlendPath).lastPathComponent.lowercased() == queryFilename
-        }) {
-            return byFilename
-        }
-
-        if let byStem = films.first(where: {
-            URL(fileURLWithPath: $0.mainBlendPath).deletingPathExtension().lastPathComponent.lowercased() == queryStem
-        }) {
-            return byStem
-        }
-
-        return nil
+        Film.match(identifier, in: films)
     }
 
     private func resolveFilmId(from queryValue: String) -> UUID? {
@@ -1252,29 +1406,63 @@ public actor HubService {
             targetFilm = resolveFilm(bridge.filepath)
         }
 
-        var result = try await bridgeClient.exec(bridge: bridge, code: code, label: effectiveLabel)
-        let shared = BridgeDatablockAnalyzer.sharedDatablocks(from: result.changedDatablocks)
+        // Shots that live in the .blend open in this Blender, so the bridge can tell which ones an edit
+        // touches. With a known film the list is sent even when empty (the open file holds none of its
+        // shots), so the bridge doesn't fall back to detecting shots of its own (B15).
+        let shotsInBridgeBlend = targetFilm.map { Self.shotsInBlend(bridge.filepath, of: $0) } ?? []
+        var result: BridgeExecResult
+        if targetFilm != nil {
+            let bridgeShots = shotsInBridgeBlend.map {
+                BridgeShotRef(
+                    id: $0.id.uuidString,
+                    name: $0.name,
+                    scene: $0.scene,
+                    camera: $0.camera,
+                    frameStart: $0.frameStart,
+                    frameEnd: $0.frameEnd
+                )
+            }
+            result = try await bridgeClient.exec(bridge: bridge, code: code, label: effectiveLabel, shots: bridgeShots)
+        } else {
+            result = try await bridgeClient.exec(bridge: bridge, code: code, label: effectiveLabel)
+        }
+        // Bridges from 1.1.0 report affected shots and shared changes themselves; older ones only list datablocks.
+        let bridgeReportsShots = result.affectedShots != nil
+        let shared = bridgeReportsShots
+            ? result.sharedDatablocksChanged
+            : BridgeDatablockAnalyzer.sharedDatablocks(from: result.changedDatablocks)
         result.sharedDatablocksChanged = shared
 
-        // Mark shots dirty when their camera datablock changed, and record pending shared datablocks (SPEC §9).
+        // Mark the shots the edit touched dirty, and record pending shared datablocks (SPEC §9).
         if let film = targetFilm,
            let filmIndex = films.firstIndex(where: { $0.id == film.id }),
            !result.changedDatablocks.isEmpty {
             var updatedFilm = films[filmIndex]
             var filmMutated = false
             var markedDirtyNames: [String] = []
+            let affectedReasons = Dictionary(
+                (result.affectedShots ?? []).map { ($0.id, $0.reason) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            // Only shots stored in the .blend this Blender has open can be touched by the edit (B15).
+            let editableShotIds = Set(shotsInBridgeBlend.map(\.id))
             for idx in updatedFilm.shots.indices {
-                guard let cam = updatedFilm.shots[idx].camera, !cam.isEmpty else { continue }
-                let camChanged = result.changedDatablocks.contains {
-                    BridgeDatablockAnalyzer.matchesCamera($0, cameraName: cam)
+                let shot = updatedFilm.shots[idx]
+                guard editableShotIds.contains(shot.id) else { continue }
+                // Ids, or shot names when the bridge fell back to its own shot detection.
+                var reason = affectedReasons[shot.id.uuidString] ?? affectedReasons[shot.name]
+                // Bridges before 1.1.0 report no shots: guess from changed camera names. A bridge
+                // that reports shots already covers cameras, so no guessing then.
+                if reason == nil, !bridgeReportsShots, let cam = shot.camera, !cam.isEmpty,
+                   result.changedDatablocks.contains(where: { BridgeDatablockAnalyzer.matchesCamera($0, cameraName: cam) }) {
+                    reason = "Camera \"\(cam)\" changed"
                 }
-                if camChanged {
-                    updatedFilm.shots[idx].dirtyPreview = true
-                    updatedFilm.shots[idx].dirtyFinal = true
-                    updatedFilm.shots[idx].dirtyReason = "Camera edited: \(effectiveLabel)"
-                    markedDirtyNames.append(updatedFilm.shots[idx].name)
-                    filmMutated = true
-                }
+                guard let reason else { continue }
+                updatedFilm.shots[idx].dirtyPreview = true
+                updatedFilm.shots[idx].dirtyFinal = true
+                updatedFilm.shots[idx].dirtyReason = "\(effectiveLabel) (\(reason))"
+                markedDirtyNames.append(shot.name)
+                filmMutated = true
             }
             if !shared.isEmpty {
                 for block in shared where !updatedFilm.pendingSharedDatablocks.contains(block) {
@@ -1284,11 +1472,8 @@ public actor HubService {
             }
             if filmMutated {
                 updatedFilm.updatedAt = Date()
-                try store.saveFilm(updatedFilm)
-                films[filmIndex] = updatedFilm
+                try commitFilm(updatedFilm, at: filmIndex)
                 result.shotsMarkedDirty = markedDirtyNames
-                broadcast(.filmUpdated(updatedFilm))
-                broadcast(.filmsChanged(films))
             }
         }
 
@@ -1306,7 +1491,7 @@ public actor HubService {
                     note.changedDatablocks = merged
                     notes[located.noteIndex] = note
                     notesByFilm[noteFilm.id] = notes
-                    try store.saveNotes(notes, mainBlendPath: noteFilm.mainBlendPath)
+                    try persistNotes(notes, film: noteFilm)
                     broadcast(.notesChanged(filmId: noteFilm.id))
                 }
             }
@@ -1314,6 +1499,16 @@ public actor HubService {
 
         logger.log("Executed bridge edit '\(effectiveLabel)' (ok=\(result.ok), datablocks=\(result.changedDatablocks.count))", category: "bridge")
         return result
+    }
+
+    /// Shots of `film` stored in the .blend at `blendPath` (all shots when the path is unknown).
+    static func shotsInBlend(_ blendPath: String, of film: Film) -> [Shot] {
+        guard !blendPath.isEmpty else { return film.shots }
+        let target = URL(fileURLWithPath: blendPath).standardizedFileURL.path
+        return film.shots.filter {
+            URL(fileURLWithPath: FilmStore.absoluteBlendPath($0.blendFile, inFolder: film.folder))
+                .standardizedFileURL.path == target
+        }
     }
 
     public func bridgeLook(
@@ -1338,14 +1533,11 @@ public actor HubService {
 
         // 1. Try connected live Blender Bridge first.
         var bridgeFailureReason: String?
-        let matchedBridge: BridgeRegistration?
-        if let exact = await bridgeClient.findBridge(forFilmPath: shotBlendPath) {
-            matchedBridge = exact
-        } else if let mainMatch = await bridgeClient.findBridge(forFilmPath: film.mainBlendPath) {
-            matchedBridge = mainMatch
-        } else {
-            matchedBridge = await bridgeClient.findBridge(forFilmPath: nil)
-        }
+        // One look at the bridges folder: the shot's file, else the film's main file, else the only bridge.
+        let bridges = await bridgeClient.listBridges()
+        let matchedBridge = BridgeClient.match(in: bridges, forFilmPath: shotBlendPath)
+            ?? BridgeClient.match(in: bridges, forFilmPath: film.mainBlendPath)
+            ?? BridgeClient.match(in: bridges, forFilmPath: nil)
 
         if let bridge = matchedBridge {
             do {
@@ -1584,6 +1776,37 @@ public actor HubService {
         return try await detector.detect(blendPath: blendPath, blenderPath: settings.blenderPath)
     }
 
+    /// Detects the shots of a film's main `.blend` and of each extra `.blend` that still exists.
+    private func detectFilmShots(
+        mainBlendPath: String,
+        folder: String,
+        extraBlendFiles: [String]
+    ) async throws -> (main: DetectedFilmInfo, byFile: [(blendFile: String, shots: [DetectedShot])]) {
+        let main = try await detectShotsForBlend(at: mainBlendPath)
+        var byFile: [(blendFile: String, shots: [DetectedShot])] = [
+            (blendFile: FilmStore.relativeBlendPath(mainBlendPath, relativeToFolder: folder), shots: main.shots)
+        ]
+        for extraRel in extraBlendFiles {
+            let absExtra = FilmStore.absoluteBlendPath(extraRel, inFolder: folder)
+            if FileManager.default.fileExists(atPath: absExtra) {
+                byFile.append((blendFile: extraRel, shots: try await detectShotsForBlend(at: absExtra).shots))
+            }
+        }
+        return (main, byFile)
+    }
+
+    /// Applies a detection to a film: the main file's frame rate and resolution, and the detected
+    /// shots merged into the film's existing ones (ids, revisions and settings kept).
+    private static func applyDetection(
+        _ detection: (main: DetectedFilmInfo, byFile: [(blendFile: String, shots: [DetectedShot])]),
+        to film: inout Film
+    ) {
+        film.fps = detection.main.fps
+        film.fpsBase = detection.main.fpsBase
+        film.resolution = Resolution(width: detection.main.resolutionWidth, height: detection.main.resolutionHeight)
+        film.shots = FilmStore.mergeDetectedShots(existing: film.shots, detectedByFile: detection.byFile)
+    }
+
     public func openFilm(at rawPath: String, focusUI: Bool = true) async throws -> Film {
         let blendURL = URL(fileURLWithPath: rawPath).standardizedFileURL
         let standardizedPath = blendURL.path
@@ -1595,70 +1818,48 @@ public actor HubService {
 
         let folderPath = blendURL.deletingLastPathComponent().path
         let filmName = blendURL.deletingPathExtension().lastPathComponent
-        let mainRelative = FilmStore.relativeBlendPath(standardizedPath, relativeToFolder: folderPath)
 
         // Check in-memory first, then on-disk `.shotreview/<stem>/film.json`.
         var existingFilm = films.first { $0.mainBlendPath == standardizedPath }
-        if existingFilm == nil {
-            existingFilm = try store.loadFilm(mainBlendPath: standardizedPath)
+        var loadedFromDisk = false
+        var foreignFilm = false
+        if existingFilm == nil, let diskFilm = try store.loadFilm(mainBlendPath: standardizedPath) {
+            let adopted = adoptLoadedFilm(diskFilm, mainBlendPath: standardizedPath)
+            existingFilm = adopted.film
+            foreignFilm = adopted.foreign
+            loadedFromDisk = true
         }
 
-        let detectedMain = try await detectShotsForBlend(at: standardizedPath)
-
-        var detectedByFile: [(blendFile: String, shots: [DetectedShot])] = [
-            (blendFile: mainRelative, shots: detectedMain.shots)
-        ]
-
-        let extraBlends = existingFilm?.extraBlendFiles ?? []
-        for extraRel in extraBlends {
-            let absExtra = FilmStore.absoluteBlendPath(extraRel, inFolder: folderPath)
-            if FileManager.default.fileExists(atPath: absExtra) {
-                let extraInfo = try await detectShotsForBlend(at: absExtra)
-                detectedByFile.append((blendFile: extraRel, shots: extraInfo.shots))
-            }
-        }
+        let detection = try await detectFilmShots(
+            mainBlendPath: standardizedPath,
+            folder: folderPath,
+            extraBlendFiles: existingFilm?.extraBlendFiles ?? []
+        )
 
         let now = Date()
-        var film: Film
-        if var prior = existingFilm {
-            prior.fps = detectedMain.fps
-            prior.fpsBase = detectedMain.fpsBase
-            prior.resolution = Resolution(width: detectedMain.resolutionWidth, height: detectedMain.resolutionHeight)
-            prior.shots = FilmStore.mergeDetectedShots(existing: prior.shots, detectedByFile: detectedByFile)
-            prior.updatedAt = now
-            film = prior
-        } else {
-            let shots = FilmStore.mergeDetectedShots(existing: [], detectedByFile: detectedByFile)
-            film = Film(
-                id: UUID(),
-                name: filmName,
-                mainBlendPath: standardizedPath,
-                extraBlendFiles: [],
-                folder: folderPath,
-                rendersFolder: nil,
-                fps: detectedMain.fps,
-                fpsBase: detectedMain.fpsBase,
-                resolution: Resolution(width: detectedMain.resolutionWidth, height: detectedMain.resolutionHeight),
-                previewSettings: settings.defaultPreviewSettings,
-                renderWithUserAddons: false,
-                revision: 1,
-                shots: shots,
-                createdAt: now,
-                updatedAt: now
-            )
-        }
+        // A new film starts with an empty channel even if an old channel.json is lying around.
+        let channelUntrusted = foreignFilm || existingFilm == nil
+        var film = existingFilm ?? Film(
+            name: filmName,
+            mainBlendPath: standardizedPath,
+            folder: folderPath,
+            previewSettings: settings.defaultPreviewSettings,
+            renderWithUserAddons: false,
+            revision: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        Self.applyDetection(detection, to: &film)
+        film.updatedAt = now
 
-        try store.saveFilm(film)
+        try persistFilm(film)
         upsertFilmInMemoryAndLibrary(film, openedAt: now)
 
-        if notesByFilm[film.id] == nil {
-            notesByFilm[film.id] = store.loadNotes(mainBlendPath: film.mainBlendPath)
-        }
-        if channelsByFilm[film.id] == nil {
-            channelsByFilm[film.id] = store.loadChannel(mainBlendPath: film.mainBlendPath)
+        if loadedFromDisk || notesByFilm[film.id] == nil {
+            loadNotesAndChannel(for: film, foreign: channelUntrusted)
         }
 
-        logger.log("Opened film '\(film.name)' (\(film.shots.count) shots, strategy=\(detectedMain.strategy))")
+        logger.log("Opened film '\(film.name)' (\(film.shots.count) shots, strategy=\(detection.main.strategy))")
         broadcast(.filmsChanged(films))
         if focusUI {
             broadcast(.filmFocused(film))
@@ -1774,8 +1975,8 @@ public actor HubService {
         let currentChannel = channelsByFilm[film.id] ?? ChannelState()
 
         do {
-            try store.saveFilm(film)
-            try store.saveNotes(currentNotes, mainBlendPath: film.mainBlendPath)
+            try persistFilm(film)
+            try persistNotes(currentNotes, film: film)
             try store.saveChannel(currentChannel, mainBlendPath: film.mainBlendPath)
         } catch {
             if movedDataDir {
@@ -1808,8 +2009,48 @@ public actor HubService {
 
         logger.log("Relinked film '\(film.name)' -> \(film.mainBlendPath)")
         broadcast(.filmUpdated(film))
-        broadcast(.filmsChanged(films))
         return film
+    }
+
+    /// Takes a film out of the library (M6). Nothing on disk is touched: the `.blend` files and
+    /// `.shotreview/<stem>/` (film.json, notes, renders) stay, so opening the `.blend` again brings
+    /// the film back with its shots and notes.
+    ///
+    /// Refuses while one of the film's renders is queued or running, so a job never finishes
+    /// for a film the hub no longer knows. A `shot_wait` for this film ends with a message.
+    public func removeFilm(filmId: UUID) async throws {
+        guard let index = films.firstIndex(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let film = films[index]
+
+        let busyJobs = await renderQueue.getJobs().filter {
+            $0.filmId == filmId && ($0.status == .queued || $0.status == .running)
+        }
+        guard busyJobs.isEmpty else {
+            throw HubServiceError.validationError(
+                "\(film.name) still has \(busyJobs.count) render(s) queued or running. Cancel them in Renders, then remove the film."
+            )
+        }
+
+        var entries = store.loadFilmLibrary()
+        entries.removeAll { $0.id == filmId || $0.mainBlendPath == film.mainBlendPath }
+        try store.saveFilmLibrary(entries)
+
+        films.remove(at: index)
+        notesByFilm.removeValue(forKey: filmId)
+        channelsByFilm.removeValue(forKey: filmId)
+        recentDeliveries = recentDeliveries.filter { $0.value.filmId != filmId }
+        graceExpiryTasks.removeValue(forKey: filmId.uuidString)?.cancel()
+
+        endWaiters(
+            where: { $0.filmId == filmId },
+            message: "\(film.name) was removed from Shot Review's library. Ask Duvan which film to review next.",
+            endReason: "filmRemoved"
+        )
+
+        logger.log("Removed film '\(film.name)' from the library (files left on disk: \(film.mainBlendPath))")
+        broadcast(.filmsChanged(films))
     }
 
     public func addExtraBlend(filmId: UUID, rawPath: String) async throws -> Film {
@@ -1850,10 +2091,8 @@ public actor HubService {
         film.shots = combined
         film.updatedAt = Date()
 
-        try store.saveFilm(film)
-        films[index] = film
+        try commitFilm(film, at: index)
         logger.log("Added extra blend '\(relPath)' to film '\(film.name)' (+\(mergedForFile.count) shots)")
-        broadcast(.filmsChanged(films))
         return film
     }
 
@@ -1863,31 +2102,16 @@ public actor HubService {
         }
 
         var film = films[index]
-        let mainRel = FilmStore.relativeBlendPath(film.mainBlendPath, relativeToFolder: film.folder)
-        let detectedMain = try await detectShotsForBlend(at: film.mainBlendPath)
-
-        var detectedByFile: [(blendFile: String, shots: [DetectedShot])] = [
-            (blendFile: mainRel, shots: detectedMain.shots)
-        ]
-
-        for extraRel in film.extraBlendFiles {
-            let absExtra = FilmStore.absoluteBlendPath(extraRel, inFolder: film.folder)
-            if FileManager.default.fileExists(atPath: absExtra) {
-                let extraInfo = try await detectShotsForBlend(at: absExtra)
-                detectedByFile.append((blendFile: extraRel, shots: extraInfo.shots))
-            }
-        }
-
-        film.fps = detectedMain.fps
-        film.fpsBase = detectedMain.fpsBase
-        film.resolution = Resolution(width: detectedMain.resolutionWidth, height: detectedMain.resolutionHeight)
-        film.shots = FilmStore.mergeDetectedShots(existing: film.shots, detectedByFile: detectedByFile)
+        let detection = try await detectFilmShots(
+            mainBlendPath: film.mainBlendPath,
+            folder: film.folder,
+            extraBlendFiles: film.extraBlendFiles
+        )
+        Self.applyDetection(detection, to: &film)
         film.updatedAt = Date()
 
-        try store.saveFilm(film)
-        films[index] = film
+        try commitFilm(film, at: index)
         logger.log("Re-detected shots for '\(film.name)' (\(film.shots.count) shots)")
-        broadcast(.filmsChanged(films))
         return film
     }
 
@@ -1962,9 +2186,7 @@ public actor HubService {
         }
 
         film.updatedAt = Date()
-        try store.saveFilm(film)
-        films[filmIndex] = film
-        broadcast(.filmsChanged(films))
+        try commitFilm(film, at: filmIndex)
         return film
     }
 
@@ -2017,10 +2239,7 @@ public actor HubService {
         }
 
         film.updatedAt = Date()
-        try store.saveFilm(film)
-        films[filmIndex] = film
-        broadcast(.filmUpdated(film))
-        broadcast(.filmsChanged(films))
+        try commitFilm(film, at: filmIndex)
         logger.log("Updated film settings for '\(film.name)' (rendersFolder=\(film.rendersFolder ?? "default"), userAddons=\(film.renderWithUserAddons))")
         return film
     }
@@ -2084,10 +2303,7 @@ public actor HubService {
         var updatedFilm = films[filmIndex]
         updatedFilm.lastFinalFilmExportPath = outputURL.path
         updatedFilm.updatedAt = Date()
-        try store.saveFilm(updatedFilm)
-        films[filmIndex] = updatedFilm
-        broadcast(.filmUpdated(updatedFilm))
-        broadcast(.filmsChanged(films))
+        try commitFilm(updatedFilm, at: filmIndex)
         logger.log(
             "Assembled final film '\(updatedFilm.name)' (\(enabledShots.count) shots) -> \(outputURL.lastPathComponent)",
             category: "render"
@@ -2157,94 +2373,23 @@ public actor HubService {
         filmId: UUID,
         shotIdentifiers: [String]? = nil
     ) async throws -> [RenderJob] {
-        guard let initialFilm = films.first(where: { $0.id == filmId }) else {
-            throw HubServiceError.filmNotFound(filmId)
-        }
-
-        let targetShots = selectTargetShots(
-            in: initialFilm,
-            identifiers: shotIdentifiers,
-            includeAllEnabled: false,
-            kind: .preview
-        )
-        guard !targetShots.isEmpty else {
-            return []
-        }
-
-        let existingPreviewJobs = await renderQueue.getJobs().filter { $0.filmId == filmId && $0.kind == .preview }
-
-        // Re-fetch film after awaiting renderQueue for actor-reentrancy safety.
-        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
-            throw HubServiceError.filmNotFound(filmId)
-        }
-        var film = films[filmIndex]
-
-        let maxShotPreviewRev = film.shots.compactMap(\.previewRev).max() ?? 0
-        let maxJobPreviewRev = existingPreviewJobs.map(\.revision).max() ?? 0
-        let maxExistingRev = max(maxShotPreviewRev, maxJobPreviewRev)
-        let targetRev: Int
-        if maxExistingRev == 0 {
-            film.revision = max(1, film.revision)
-            targetRev = film.revision
-        } else {
-            film.revision = max(film.revision + 1, maxExistingRev + 1)
-            targetRev = film.revision
-        }
-        film.updatedAt = Date()
-        try store.saveFilm(film)
-        films[filmIndex] = film
-        broadcast(.filmUpdated(film))
-        broadcast(.filmsChanged(films))
-
-        let snapshotsByBlend = await captureBatchSnapshots(for: film, shots: targetShots, revision: targetRev)
-
-        let newJobs = targetShots.map { shot -> RenderJob in
-            let absBlend = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
-            return RenderJob(
-                filmId: film.id,
-                shotId: shot.id,
-                shotName: shot.name,
-                kind: .preview,
-                revision: targetRev,
-                status: .queued,
-                priority: settings.previewPriority,
-                totalFrames: shot.frameCount,
-                snapshotPath: snapshotsByBlend[absBlend]
-            )
-        }
-
-        let enqueued = await renderQueue.enqueue(newJobs)
-        logger.log("Queued \(enqueued.count) preview job(s) for '\(film.name)' (rev \(targetRev))", category: "render")
-        return enqueued
+        try await enqueueBatch(kind: .preview, filmId: filmId, shotIdentifiers: shotIdentifiers, includeAllEnabled: false)
     }
 
     /// Marks every enabled shot dirty, clears pending shared datablocks, and queues a fresh preview batch.
+    /// The marks and the new revision are saved together, once.
     public func markAllShotsDirtyAndPreview(filmId: UUID) async throws -> [RenderJob] {
-        guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
-            throw HubServiceError.filmNotFound(filmId)
+        try await enqueueBatch(kind: .preview, filmId: filmId, shotIdentifiers: nil, includeAllEnabled: false) { film in
+            let reason = film.pendingSharedDatablocks.isEmpty
+                ? "Re-render all shots"
+                : "Shared datablocks changed: \(film.pendingSharedDatablocks.joined(separator: ", "))"
+            for idx in film.shots.indices where film.shots[idx].enabled {
+                film.shots[idx].dirtyPreview = true
+                film.shots[idx].dirtyFinal = true
+                film.shots[idx].dirtyReason = reason
+            }
+            film.pendingSharedDatablocks = []
         }
-
-        var film = films[filmIndex]
-        let reason: String
-        if !film.pendingSharedDatablocks.isEmpty {
-            reason = "Shared datablocks changed: \(film.pendingSharedDatablocks.joined(separator: ", "))"
-        } else {
-            reason = "Re-render all shots"
-        }
-
-        for idx in film.shots.indices where film.shots[idx].enabled {
-            film.shots[idx].dirtyPreview = true
-            film.shots[idx].dirtyFinal = true
-            film.shots[idx].dirtyReason = reason
-        }
-        film.pendingSharedDatablocks = []
-        film.updatedAt = Date()
-        try store.saveFilm(film)
-        films[filmIndex] = film
-        broadcast(.filmUpdated(film))
-        broadcast(.filmsChanged(films))
-
-        return try await queuePreviews(filmId: filmId)
     }
 
     /// Dismisses the pending shared-datablock re-render banner without marking untouched shots dirty.
@@ -2257,10 +2402,7 @@ public actor HubService {
         if !film.pendingSharedDatablocks.isEmpty {
             film.pendingSharedDatablocks = []
             film.updatedAt = Date()
-            try store.saveFilm(film)
-            films[filmIndex] = film
-            broadcast(.filmUpdated(film))
-            broadcast(.filmsChanged(films))
+            try commitFilm(film, at: filmIndex)
         }
         return film
     }
@@ -2272,49 +2414,52 @@ public actor HubService {
         shotIdentifiers: [String]? = nil,
         all: Bool = false
     ) async throws -> [RenderJob] {
-        guard let initialFilm = films.first(where: { $0.id == filmId }) else {
+        try await enqueueBatch(kind: .final, filmId: filmId, shotIdentifiers: shotIdentifiers, includeAllEnabled: all)
+    }
+
+    /// Shared by preview and final batches: picks the shots, gives the batch a new film revision,
+    /// saves the film once (with `prepare`'s changes, if any), takes one live snapshot per `.blend`
+    /// and queues one job per shot.
+    private func enqueueBatch(
+        kind: RenderJobKind,
+        filmId: UUID,
+        shotIdentifiers: [String]?,
+        includeAllEnabled: Bool,
+        prepare: ((inout Film) -> Void)? = nil
+    ) async throws -> [RenderJob] {
+        guard films.contains(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        let existingJobs = await renderQueue.getJobs().filter { $0.filmId == filmId && $0.kind == kind }
 
-        let targetShots = selectTargetShots(
-            in: initialFilm,
-            identifiers: shotIdentifiers,
-            includeAllEnabled: all,
-            kind: .final
-        )
-        guard !targetShots.isEmpty else {
-            return []
-        }
-
-        let existingFinalJobs = await renderQueue.getJobs().filter { $0.filmId == filmId && $0.kind == .final }
-
-        // Re-fetch film after awaiting renderQueue for actor-reentrancy safety.
+        // Read the film after awaiting the render queue (actor reentrancy); nothing below awaits
+        // until the film is saved.
         guard let filmIndex = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
         var film = films[filmIndex]
+        prepare?(&film)
 
-        let targetShotIds = Set(targetShots.map(\.id))
-        let maxShotFinalRev = targetShots.compactMap(\.finalRev).max() ?? 0
-        let maxNonQueuedJobRev = existingFinalJobs
-            .filter { targetShotIds.contains($0.shotId) && $0.status != .queued }
-            .map(\.revision)
-            .max() ?? 0
-        let maxExistingRev = max(maxShotFinalRev, maxNonQueuedJobRev)
-        let targetRev: Int
-        if film.revision <= maxExistingRev {
-            film.revision = maxExistingRev + 1
-            targetRev = film.revision
-        } else {
-            targetRev = film.revision
+        let targetShots = selectTargetShots(
+            in: film,
+            identifiers: shotIdentifiers,
+            includeAllEnabled: includeAllEnabled,
+            kind: kind
+        )
+        guard !targetShots.isEmpty else {
+            if prepare != nil {
+                film.updatedAt = Date()
+                try commitFilm(film, at: filmIndex)
+            }
+            return []
         }
+
+        let targetRev = Self.advanceRevision(of: &film, for: kind, targetShots: targetShots, existingJobs: existingJobs)
         film.updatedAt = Date()
-        try store.saveFilm(film)
-        films[filmIndex] = film
-        broadcast(.filmUpdated(film))
-        broadcast(.filmsChanged(films))
+        try commitFilm(film, at: filmIndex)
 
         let snapshotsByBlend = await captureBatchSnapshots(for: film, shots: targetShots, revision: targetRev)
+        let priority = kind == .preview ? settings.previewPriority : settings.finalPriority
 
         let newJobs = targetShots.map { shot -> RenderJob in
             let absBlend = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
@@ -2322,18 +2467,51 @@ public actor HubService {
                 filmId: film.id,
                 shotId: shot.id,
                 shotName: shot.name,
-                kind: .final,
+                kind: kind,
                 revision: targetRev,
                 status: .queued,
-                priority: settings.finalPriority,
+                priority: priority,
                 totalFrames: shot.frameCount,
                 snapshotPath: snapshotsByBlend[absBlend]
             )
         }
 
         let enqueued = await renderQueue.enqueue(newJobs)
-        logger.log("Queued \(enqueued.count) final job(s) for '\(film.name)' (rev \(targetRev))", category: "render")
+        logger.log("Queued \(enqueued.count) \(kind.rawValue) job(s) for '\(film.name)' (rev \(targetRev))", category: "render")
         return enqueued
+    }
+
+    /// Picks the revision for a new batch and bumps `film.revision` to it.
+    /// Previews: above every preview revision of the film's shots and preview jobs (the first batch
+    /// uses the film's revision). Finals: above the target shots' final revisions and their
+    /// non-queued final jobs, else the film's current revision.
+    private static func advanceRevision(
+        of film: inout Film,
+        for kind: RenderJobKind,
+        targetShots: [Shot],
+        existingJobs: [RenderJob]
+    ) -> Int {
+        switch kind {
+        case .preview:
+            let maxShotRev = film.shots.compactMap(\.previewRev).max() ?? 0
+            let maxJobRev = existingJobs.map(\.revision).max() ?? 0
+            let maxExistingRev = max(maxShotRev, maxJobRev)
+            film.revision = maxExistingRev == 0
+                ? max(1, film.revision)
+                : max(film.revision + 1, maxExistingRev + 1)
+        case .final:
+            let targetShotIds = Set(targetShots.map(\.id))
+            let maxShotRev = targetShots.compactMap(\.finalRev).max() ?? 0
+            let maxNonQueuedJobRev = existingJobs
+                .filter { targetShotIds.contains($0.shotId) && $0.status != .queued }
+                .map(\.revision)
+                .max() ?? 0
+            let maxExistingRev = max(maxShotRev, maxNonQueuedJobRev)
+            if film.revision <= maxExistingRev {
+                film.revision = maxExistingRev + 1
+            }
+        }
+        return film.revision
     }
 
     public func cancelJob(id: UUID) async throws -> RenderJob {
@@ -2385,9 +2563,9 @@ public actor HubService {
 
         switch kind {
         case .preview:
-            return enabled.filter { $0.dirtyPreview || $0.previewRev == nil }
+            return enabled.filter(\.needsPreview)
         case .final:
-            return enabled.filter { $0.dirtyFinal || $0.finalRev == nil }
+            return enabled.filter(\.needsFinal)
         }
     }
 
@@ -2419,13 +2597,14 @@ public actor HubService {
         film.updatedAt = Date()
 
         do {
-            try store.saveFilm(film)
-            films[filmIndex] = film
-            broadcast(.filmUpdated(film))
-            broadcast(.filmsChanged(films))
+            try commitFilm(film, at: filmIndex)
         } catch {
             logger.log("Failed saving film.json after render for \(film.name): \(error.localizedDescription)", category: "render")
             return
+        }
+
+        if event.kind == .preview {
+            recordFixRevisions(film: film, event: event)
         }
 
         // Automatically assemble the stitched full film once all enabled shots have final movies
@@ -2440,6 +2619,34 @@ public actor HubService {
                 )
             }
         }
+    }
+
+    /// Stamps `fixedInRev` on fixed notes of this shot with the first preview queued after the fix,
+    /// so Check Fixes compares the frame the note was made on with the render that shows the fix.
+    private func recordFixRevisions(film: Film, event: ShotRenderedEvent) {
+        var notes = notesByFilm[film.id] ?? []
+        var changed = false
+        for idx in notes.indices {
+            let note = notes[idx]
+            guard note.shotId == event.shotId,
+                  note.status == .fixed || note.status == .approved,
+                  note.fixedInRev == nil,
+                  let fixedAt = note.fixedAt,
+                  event.jobCreatedAt >= fixedAt,
+                  event.revision > note.madeOnRev
+            else { continue }
+            notes[idx].fixedInRev = event.revision
+            notes[idx].fixedInRevRendered = true
+            changed = true
+        }
+        guard changed else { return }
+        notesByFilm[film.id] = notes
+        do {
+            try persistNotes(notes, film: film)
+        } catch {
+            logger.log("Failed saving notes.json after preview for \(film.name): \(error.localizedDescription)", category: "notes")
+        }
+        broadcast(.notesChanged(filmId: film.id))
     }
 
     private func allEnabledShotsHaveFinalMovies(in film: Film) -> Bool {
@@ -2464,16 +2671,171 @@ public actor HubService {
         settings = store.loadSettings()
         jobs = store.loadJobs()
 
+        // First run of a build with the S1 check: the films already in this Mac's library (and
+        // their notes) were made here, so adopt them as local before anything is checked.
+        let storedTrust = store.loadTrust()
+        trust = storedTrust ?? LocalTrustRecord()
+        let adoptLegacyData = !trust.legacyDataAdopted
+
         let entries = store.loadFilmLibrary()
-        var loaded: [Film] = []
+        films = []
         for entry in entries {
-            if let film = try? store.loadFilm(mainBlendPath: entry.mainBlendPath) {
-                loaded.append(film)
-                notesByFilm[film.id] = store.loadNotes(mainBlendPath: film.mainBlendPath)
-                channelsByFilm[film.id] = store.loadChannel(mainBlendPath: film.mainBlendPath)
+            guard let diskFilm = try? store.loadFilm(mainBlendPath: entry.mainBlendPath) else { continue }
+            if adoptLegacyData {
+                for note in store.loadNotes(mainBlendPath: entry.mainBlendPath) {
+                    var adopted = note
+                    adopted.imported = nil
+                    trust.record(adopted)
+                }
+            }
+            let (film, foreign) = adoptLoadedFilm(
+                diskFilm,
+                mainBlendPath: entry.mainBlendPath,
+                adoptAsLocal: adoptLegacyData
+            )
+            films.append(film)
+            loadNotesAndChannel(for: film, foreign: foreign)
+            if foreign || film != diskFilm {
+                try? persistFilm(film)
             }
         }
-        films = loaded
+
+        if adoptLegacyData {
+            trust.legacyDataAdopted = true
+        }
+        if adoptLegacyData || storedTrust == nil {
+            saveTrustQuietly()
+        }
+    }
+
+    // MARK: - Local Trust (S1) & Legacy Fix Revisions (B8)
+
+    private func saveTrustQuietly() {
+        do {
+            try store.saveTrust(trust)
+        } catch {
+            logger.log("Failed saving trust.json: \(error.localizedDescription)", category: "hub")
+        }
+    }
+
+    /// Saves `film.json` and records it as saved on this Mac.
+    private func persistFilm(_ film: Film) throws {
+        try store.saveFilm(film)
+        if trust.record(film) {
+            saveTrustQuietly()
+        }
+    }
+
+    /// Saves a changed film, stores it in memory, and tells the app about this one film (P2).
+    /// `.filmsChanged` (which makes the app reload every film) is only for films added or removed.
+    private func commitFilm(_ film: Film, at index: Int) throws {
+        try persistFilm(film)
+        films[index] = film
+        broadcast(.filmUpdated(film))
+    }
+
+    /// Saves `notes.json` and records every note except unconfirmed imports as saved on this Mac.
+    private func persistNotes(_ notes: [Note], film: Film) throws {
+        try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
+        var changed = false
+        for note in notes where trust.record(note) {
+            changed = true
+        }
+        if changed {
+            saveTrustQuietly()
+        }
+    }
+
+    /// Makes a `film.json` read from disk safe to use (S1):
+    /// - the film always lives where it was opened (`mainBlendPath`, `folder`), so a planted path
+    ///   can't redirect where Shot Review saves;
+    /// - an id that another open film already uses gets a new one;
+    /// - a film this Mac didn't save (fingerprint mismatch) gets safe defaults: default renders
+    ///   folder, factory-startup renders, its file name as its name, extra `.blend` files only
+    ///   inside its folder, and no delivery path. Its `channel.json` is ignored (see callers).
+    private func adoptLoadedFilm(
+        _ diskFilm: Film,
+        mainBlendPath: String,
+        adoptAsLocal: Bool = false
+    ) -> (film: Film, foreign: Bool) {
+        let blendURL = URL(fileURLWithPath: mainBlendPath).standardizedFileURL
+        var film = diskFilm
+        film.mainBlendPath = blendURL.path
+        film.folder = blendURL.deletingLastPathComponent().path
+        if adoptAsLocal {
+            trust.record(film)
+        }
+
+        let foreign = !trust.trusts(film)
+        if foreign {
+            film.name = blendURL.deletingPathExtension().lastPathComponent
+            film.rendersFolder = nil
+            film.renderWithUserAddons = false
+            film.lastFinalFilmExportPath = nil
+            film.extraBlendFiles = film.extraBlendFiles.filter { path in
+                !path.hasPrefix("/") && !path.split(separator: "/").contains("..")
+            }
+            for idx in film.shots.indices {
+                film.shots[idx].dirtyReason = nil
+            }
+            logger.log("Film '\(film.name)' was not saved on this Mac: using safe defaults and asking before its notes reach Claude", category: "hub")
+        }
+
+        if films.contains(where: { $0.id == film.id && $0.mainBlendPath != film.mainBlendPath }) {
+            film.id = UUID()
+            logger.log("Film '\(film.name)' had the same id as another film: gave it a new one", category: "hub")
+        }
+        return (film, foreign)
+    }
+
+    /// Loads a film's notes (flagging the ones not saved on this Mac as imported, and fixing
+    /// fix revisions written by older builds) and its channel (empty for a foreign film).
+    private func loadNotesAndChannel(for film: Film, foreign: Bool) {
+        var notes = store.loadNotes(mainBlendPath: film.mainBlendPath)
+        for idx in notes.indices {
+            notes[idx].imported = trust.trusts(notes[idx]) ? nil : true
+        }
+        let migrated = migrateLegacyFixRevisions(notes, filmId: film.id)
+        notesByFilm[film.id] = migrated
+        if migrated != notes {
+            try? persistNotes(migrated, film: film)
+        }
+
+        if foreign {
+            // Questions and inbox events in someone else's channel.json must not reach Claude.
+            let channel = ChannelState()
+            channelsByFilm[film.id] = channel
+            try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        } else {
+            channelsByFilm[film.id] = store.loadChannel(mainBlendPath: film.mainBlendPath)
+        }
+    }
+
+    /// Older builds stored the film revision at fix time as `fixedInRev`, which can be a render
+    /// without the fix (B8). Such values are replaced by the first preview of the note's shot that
+    /// was queued after the fix (from `jobs.json`), or cleared so the next preview records it.
+    private func migrateLegacyFixRevisions(_ notes: [Note], filmId: UUID) -> [Note] {
+        var result = notes
+        for idx in result.indices {
+            let note = result[idx]
+            guard note.fixedInRev != nil, note.fixedInRevRendered != true else { continue }
+            let firstPreviewAfterFix = jobs
+                .filter { job in
+                    job.filmId == filmId &&
+                        job.shotId == note.shotId &&
+                        job.kind == .preview &&
+                        job.status == .completed &&
+                        job.revision > note.madeOnRev &&
+                        // Strictly later: stored dates have whole seconds, and counting a preview
+                        // queued in the same second as the fix could show one without it.
+                        note.fixedAt.map { job.createdAt > $0 } == true
+                }
+                .map(\.revision)
+                .min()
+            result[idx].fixedInRev = firstPreviewAfterFix
+            result[idx].fixedInRevRendered = firstPreviewAfterFix == nil ? nil : true
+        }
+        return result
     }
 
     private func upsertFilmInMemoryAndLibrary(_ film: Film, openedAt: Date) {
@@ -2509,10 +2871,7 @@ public actor HubService {
     }
 
     private func openNoteCount(for filmId: UUID) -> Int {
-        let notes = notesByFilm[filmId] ?? []
-        return notes.filter {
-            $0.status == .draft || $0.status == .sent || $0.status == .working || $0.status == .reopened || $0.status == .question
-        }.count
+        (notesByFilm[filmId] ?? []).filter(\.status.isOpen).count
     }
 
     // MARK: - HTTP Router
@@ -2564,6 +2923,14 @@ public actor HubService {
                         claudeState: claudeState(for: film.id)
                     )
                 )
+            }
+
+            if request.method == "DELETE", segments.count == 3, segments[0] == "api", segments[1] == "films" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                try await removeFilm(filmId: filmId)
+                return .empty(status: 204)
             }
 
             if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "films", segments[3] == "relink" {
@@ -2756,8 +3123,20 @@ public actor HubService {
                     return .error(status: 400, message: "Invalid film or note UUID")
                 }
                 let body = try decodeBody(UpdateNoteRequest.self, from: request.body)
-                let updated = try updateNote(filmId: filmId, noteId: noteId, request: body)
+                let updated = try updateNote(filmId: filmId, noteId: noteId, request: body, allowImported: false)
                 return .json(value: updated)
+            }
+
+            if request.method == "POST", segments.count == 5, segments[0] == "api", segments[1] == "films",
+               segments[3] == "notes", segments[4] == "confirm-imported" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = request.body.isEmpty
+                    ? ConfirmImportedNotesRequest()
+                    : try decodeBody(ConfirmImportedNotesRequest.self, from: request.body)
+                let confirmed = try confirmImportedNotes(filmId: filmId, noteIds: body.noteIds)
+                return .json(value: confirmed)
             }
 
             if request.method == "PATCH", segments.count == 3, segments[0] == "api", segments[1] == "notes" {
@@ -2765,7 +3144,7 @@ public actor HubService {
                     return .error(status: 400, message: "Invalid note UUID")
                 }
                 let body = try decodeBody(UpdateNoteRequest.self, from: request.body)
-                let updated = try updateNote(filmId: nil, noteId: noteId, request: body)
+                let updated = try updateNote(filmId: nil, noteId: noteId, request: body, allowImported: false)
                 return .json(value: updated)
             }
 
@@ -2840,8 +3219,26 @@ public actor HubService {
                     seconds = 90
                 }
 
-                let response = await waitForEvents(filmId: targetFilmId, seconds: seconds)
+                let client: WaitClient? = {
+                    guard let id = request.queryItems["client"], !id.isEmpty,
+                          let rawSeq = request.queryItems["seq"], let seq = Int(rawSeq)
+                    else { return nil }
+                    return WaitClient(id: id, seq: seq)
+                }()
+                let response = await waitForEvents(filmId: targetFilmId, seconds: seconds, client: client)
                 return .json(value: response)
+            }
+
+            if request.method == "POST", segments == ["api", "wait", "requeue"] {
+                let body = try decodeBody(RequeueDeliveryRequest.self, from: request.body)
+                let requeued = requeueDelivery(id: body.deliveryId)
+                return .json(value: ["ok": requeued])
+            }
+
+            if request.method == "POST", segments == ["api", "wait", "cancel"] {
+                let client = try decodeBody(WaitClient.self, from: request.body)
+                cancelWait(client: client)
+                return .json(value: ["ok": true])
             }
 
             if request.method == "GET", segments == ["api", "bridge", "scene"] {
@@ -2881,12 +3278,6 @@ public actor HubService {
                     : try decodeBody(BridgeSaveRequest.self, from: request.body)
                 let saveResult = try await bridgeSave(filmIdentifier: body.film)
                 return .json(value: saveResult)
-            }
-
-            if request.method == "POST", segments == ["api", "open"] {
-                let body = try decodeBody(OpenFilmRequest.self, from: request.body)
-                let film = try await openFilm(at: body.path, focusUI: true)
-                return .json(value: film)
             }
 
             if request.method == "GET", segments == ["api", "settings"] {

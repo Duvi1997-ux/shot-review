@@ -46,10 +46,16 @@ struct RendersView: View {
                     .font(.system(size: 36, weight: .regular))
                     .foregroundStyle(Brand.Colors.text3)
                     .accessibilityHidden(true)
-                Text("No renders queued yet.")
+                Text("No renders yet")
+                    .font(.headline)
+                    .foregroundStyle(Brand.Colors.text)
+                Text("Use Render Previews or Render Final… in a film's toolbar. Progress, logs and finished files show up here.")
                     .font(.body)
                     .foregroundStyle(Brand.Colors.text2)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
             }
+            .padding(Brand.Space.s24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
@@ -76,7 +82,7 @@ struct RendersView: View {
                                 .foregroundStyle(Brand.Colors.text)
                             Spacer()
                             if let activeJob, activeJob.kind == .final {
-                                Button("Pause final") {
+                                Button("Pause Final") {
                                     onPauseJob(activeJob.id)
                                 }
                                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
@@ -141,7 +147,7 @@ struct RendersView: View {
                                         AssembledFilmDeliveryRow(
                                             film: film,
                                             exportPath: exportPath,
-                                            canReassemble: allEnabledShotsHaveFinalRev(film),
+                                            canReassemble: film.canAssembleFinal,
                                             onReveal: { onRevealPath(exportPath) },
                                             onReassemble: { onAssembleFilm(film.id) }
                                         )
@@ -194,11 +200,6 @@ struct RendersView: View {
         films.first(where: { $0.id == filmId })?.name ?? "Film"
     }
 
-    private func allEnabledShotsHaveFinalRev(_ film: Film) -> Bool {
-        let enabled = film.enabledShots
-        guard !enabled.isEmpty else { return false }
-        return enabled.allSatisfy { $0.finalRev != nil }
-    }
 }
 
 // MARK: - Active Job Card
@@ -225,8 +226,7 @@ private struct ActiveRenderJobCard: View {
                         Text(job.priority.displayName)
                             .font(.caption)
                             .foregroundStyle(Brand.Colors.text2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(BrandChrome.Inset.badge)
                             .brandBadge()
                     }
 
@@ -251,21 +251,14 @@ private struct ActiveRenderJobCard: View {
                     .controlSize(.small)
 
                     if job.kind == .final {
-                        Button("Pause final", action: onPause)
+                        Button("Pause Final", action: onPause)
                             .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                             .controlSize(.small)
                     }
 
-                    Button(role: .destructive, action: onStop) {
-                        Text("Stop")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(Color.red)
-                            .padding(.horizontal, Brand.Space.s12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.red.opacity(0.14)))
-                            .overlay(Capsule().strokeBorder(Color.red.opacity(0.4), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
+                    Button("Stop", role: .destructive, action: onStop)
+                        .buttonStyle(BrandDestructiveCapsuleButtonStyle())
+                        .controlSize(.small)
                 }
             }
 
@@ -283,7 +276,7 @@ private struct ActiveRenderJobCard: View {
                     .foregroundStyle(Brand.Colors.accent)
 
                 if let current = job.currentFrame {
-                    Text("Fra:\(current)")
+                    Text("Frame \(current)")
                         .font(Brand.Font.mono(12))
                         .foregroundStyle(Brand.Colors.text2)
                 }
@@ -319,6 +312,7 @@ private struct QueuedRenderJobRow: View {
         HStack(spacing: Brand.Space.s12) {
             Image(systemName: job.status == .paused ? "pause.circle.fill" : "clock")
                 .foregroundStyle(job.status == .paused ? Brand.Colors.accent : Brand.Colors.text2)
+                .accessibilityLabel(job.status == .paused ? "Paused" : "Queued")
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Brand.Space.s8) {
@@ -348,18 +342,20 @@ private struct QueuedRenderJobRow: View {
             }
             .buttonStyle(BrandCircleIconButtonStyle(size: 26))
             .help("Reveal in Finder")
+            .accessibilityLabel("Reveal in Finder")
 
             Button(action: onCancel) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.red)
+                    .foregroundStyle(BrandChrome.Status.destructive)
             }
             .buttonStyle(BrandCircleIconButtonStyle(size: 26))
-            .help("Cancel job")
+            .help("Cancel render")
+            .accessibilityLabel("Cancel render")
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)
-        .brandField()
+        .brandRow()
     }
 }
 
@@ -388,8 +384,7 @@ private struct AssembledFilmDeliveryRow: View {
                     Text("ProRes 422 HQ")
                         .font(Brand.Font.mono(11, weight: .medium))
                         .foregroundStyle(Brand.Colors.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .padding(BrandChrome.Inset.badge)
                         .brandBadge(fill: Brand.Colors.accentSoft)
 
                     Text("\(film.enabledShots.count) shots · \(film.totalFrames)f")
@@ -408,7 +403,7 @@ private struct AssembledFilmDeliveryRow: View {
             Spacer()
 
             if canReassemble {
-                Button("Re-assemble", action: onReassemble)
+                Button("Reassemble", action: onReassemble)
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                     .controlSize(.small)
                     .help("Assemble a new _vNNN.mov of all enabled final shots")
@@ -423,7 +418,7 @@ private struct AssembledFilmDeliveryRow: View {
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)
-        .brandField()
+        .brandRow()
     }
 }
 
@@ -445,6 +440,7 @@ private struct HistoryRenderJobRow: View {
     var body: some View {
         HStack(spacing: Brand.Space.s12) {
             statusIcon
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Brand.Space.s8) {
@@ -459,7 +455,7 @@ private struct HistoryRenderJobRow: View {
                 if let error = job.errorMessage, !error.isEmpty {
                     Text(error)
                         .font(.caption)
-                        .foregroundStyle(Color.red)
+                        .foregroundStyle(BrandChrome.Status.destructive)
                         .lineLimit(2)
                 } else if let deliveredPath {
                     Text("\(filmName) · \(job.totalFrames) frames\(durationSuffix)")
@@ -512,6 +508,7 @@ private struct HistoryRenderJobRow: View {
             }
             .buttonStyle(BrandCircleIconButtonStyle(size: 26))
             .help("View render log")
+            .accessibilityLabel("View render log")
 
             if deliveredPath == nil {
                 Button(action: onReveal) {
@@ -520,11 +517,12 @@ private struct HistoryRenderJobRow: View {
                 }
                 .buttonStyle(BrandCircleIconButtonStyle(size: 26))
                 .help("Reveal output in Finder")
+                .accessibilityLabel("Reveal output in Finder")
             }
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)
-        .brandField()
+        .brandRow()
     }
 
     @ViewBuilder
@@ -532,16 +530,16 @@ private struct HistoryRenderJobRow: View {
         switch job.status {
         case .completed:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(Color.green)
+                .foregroundStyle(BrandChrome.Status.success)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.red)
+                .foregroundStyle(BrandChrome.Status.destructive)
         case .cancelled:
             Image(systemName: "xmark.circle")
-                .foregroundStyle(Brand.Colors.text3)
+                .foregroundStyle(Brand.Colors.text2)
         default:
             Image(systemName: "circle")
-                .foregroundStyle(Brand.Colors.text3)
+                .foregroundStyle(Brand.Colors.text2)
         }
     }
 
@@ -556,9 +554,9 @@ private struct HistoryRenderJobRow: View {
 
     private var statusColor: Color {
         switch job.status {
-        case .completed: .green
-        case .failed: .red
-        default: Brand.Colors.text3
+        case .completed: BrandChrome.Status.success
+        case .failed: BrandChrome.Status.destructive
+        default: Brand.Colors.text2
         }
     }
 
@@ -577,8 +575,7 @@ private struct RenderKindPill: View {
         Text("\(kind == .final ? "Final" : "Preview") v\(revision)")
             .font(Brand.Font.mono(11, weight: .medium))
             .foregroundStyle(kind == .final ? Brand.Colors.accent : Brand.Colors.text2)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(BrandChrome.Inset.badge)
             .brandBadge(fill: kind == .final ? Brand.Colors.accentSoft : Brand.Colors.raised)
     }
 }
@@ -595,14 +592,16 @@ private struct RenderLogSheet: View {
         VStack(alignment: .leading, spacing: Brand.Space.s12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Render Log — \(job.shotName)")
+                    Text("Render log: \(job.shotName)")
                         .font(.headline)
                         .foregroundStyle(Brand.Colors.text)
                     if let path = job.logPath {
                         Text(path)
                             .font(Brand.Font.mono(11))
-                            .foregroundStyle(Brand.Colors.text3)
+                            .foregroundStyle(Brand.Colors.text2)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(path)
                     }
                 }
                 Spacer()
@@ -619,7 +618,7 @@ private struct RenderLogSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(Brand.Space.s12)
             }
-            .brandField(fill: Brand.Colors.bg)
+            .brandRow(fill: Brand.Colors.bg)
         }
         .padding(Brand.Space.s24)
         .frame(minWidth: 640, minHeight: 420)
@@ -630,9 +629,23 @@ private struct RenderLogSheet: View {
                 return
             }
             let content = await Task.detached(priority: .utility) {
-                (try? String(contentsOfFile: path, encoding: .utf8)) ?? "Log file not yet written at \(path)."
+                guard let full = try? String(contentsOfFile: path, encoding: .utf8) else {
+                    return "The log hasn't been written yet. It will be saved to \(path)."
+                }
+                return Self.tail(of: full, maxLines: Self.maxShownLines)
             }.value
-            logText = content.isEmpty ? "(Empty log)" : content
+            logText = content.isEmpty ? "The log is empty." : content
         }
+    }
+
+    /// Blender logs can run to many MB; one `Text` that size stalls the sheet, so only the end is
+    /// shown (where errors are). The full file stays at the path shown above.
+    private nonisolated static let maxShownLines = 2_000
+
+    private nonisolated static func tail(of text: String, maxLines: Int) -> String {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count > maxLines else { return text }
+        let shown = lines.suffix(maxLines).joined(separator: "\n")
+        return "Showing the last \(maxLines.formatted()) of \(lines.count.formatted()) lines. The full log is at the path above.\n\n" + shown
     }
 }

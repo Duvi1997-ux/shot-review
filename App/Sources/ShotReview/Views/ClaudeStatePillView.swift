@@ -11,15 +11,15 @@ struct ClaudeStatePillView: View {
 
     private var label: String {
         switch state {
-        case .waiting: "Claude waiting"
+        case .waiting: "Claude ready"
         case .working: "Claude working"
-        case .disconnected: "No Claude connected"
+        case .disconnected: "Claude not connected"
         }
     }
 
     private var dotColor: Color {
         switch state {
-        case .waiting: Color(nsColor: .brandDynamic(dark: BrandAccent.green.dark, light: BrandAccent.green.light))
+        case .waiting: BrandChrome.Status.success
         case .working: Brand.Colors.accent
         case .disconnected: Brand.Colors.text3
         }
@@ -31,12 +31,13 @@ struct ClaudeStatePillView: View {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
                 Text(label)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(state == .disconnected ? Brand.Colors.text2 : Brand.Colors.text)
             }
             .padding(.horizontal, Brand.Space.s12)
-            .padding(.vertical, 6)
+            .padding(.vertical, BrandChrome.Inset.controlVertical)
             .background(Capsule().fill(Brand.Colors.raised))
             .overlay(Capsule().strokeBorder(Brand.Colors.line, lineWidth: 1))
             .contentShape(Capsule())
@@ -78,6 +79,7 @@ struct ClaudeConnectSheet: View {
                 }
                 .buttonStyle(BrandCircleIconButtonStyle(size: 26))
                 .keyboardShortcut(.cancelAction)
+                .help("Close")
                 .accessibilityLabel("Close")
             }
 
@@ -91,12 +93,13 @@ struct ClaudeConnectSheet: View {
                 .textSelection(.enabled)
                 .padding(Brand.Space.s12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .brandField()
+                .brandRow()
 
             if let openError {
                 Text(openError)
                     .font(.caption)
-                    .foregroundStyle(Color.red)
+                    .foregroundStyle(BrandChrome.Status.destructive)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: Brand.Space.s12) {
@@ -105,7 +108,7 @@ struct ClaudeConnectSheet: View {
                 } label: {
                     Label(didCopy ? "Copied" : "Copy", systemImage: didCopy ? "checkmark" : "doc.on.doc")
                 }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .buttonStyle(BrandGlassCapsuleButtonStyle())
 
                 Button {
                     openClaudeApp()
@@ -118,7 +121,7 @@ struct ClaudeConnectSheet: View {
                 Spacer()
 
                 Button("Done", action: onDismiss)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .buttonStyle(BrandGlassCapsuleButtonStyle())
             }
         }
         .padding(Brand.Space.s24)
@@ -155,32 +158,22 @@ struct ClaudeConnectSheet: View {
                     _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
                     onDismiss()
                 } catch {
-                    openError = "Could not launch Claude: \(error.localizedDescription)"
+                    openError = "Claude didn't open (\(error.localizedDescription)). Copy the prompt and paste it into any Claude Code chat instead."
                 }
             } else {
-                openError = "Claude app was not found on this Mac. Paste the prompt into any Claude Code chat."
+                openError = "The Claude app isn't on this Mac. Copy the prompt and paste it into any Claude Code chat instead."
             }
         }
     }
 
     private nonisolated static func resolveClaudeBundleId() -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "id of app \"Claude\""]
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let bundleId = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return (bundleId?.isEmpty == false) ? bundleId : nil
-        } catch {
+        guard let result = try? ProcessRunner.runBlocking(
+            executable: "/usr/bin/osascript",
+            arguments: ["-e", "id of app \"Claude\""]
+        ), result.exitCode == 0 else {
             return nil
         }
+        let bundleId = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return bundleId.isEmpty ? nil : bundleId
     }
 }

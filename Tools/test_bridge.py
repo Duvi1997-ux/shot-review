@@ -85,9 +85,57 @@ class _NamedCollection(list):
         return super().__getitem__(key)
 
 
+class _MockIDProps:
+    """Custom properties (`obj["key"] = value`)."""
+
+    __iter__ = None  # like bpy_struct: [] reads custom properties, but it isn't a sequence
+
+    def _props(self) -> dict[str, Any]:
+        if "_idprops" not in self.__dict__:
+            self.__dict__["_idprops"] = {}
+        return self.__dict__["_idprops"]
+
+    def keys(self) -> list[str]:
+        return list(self._props().keys())
+
+    def __getitem__(self, key: str) -> Any:
+        return self._props()[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._props()[key] = value
+
+
 class _MockImageSettings:
+    """Blender 5 image settings: file_format must match media_type (PNG is refused for VIDEO)."""
+
+    _FORMATS = {"IMAGE": {"PNG", "JPEG", "OPEN_EXR"}, "MULTI_LAYER_IMAGE": {"OPEN_EXR_MULTILAYER"}, "VIDEO": {"FFMPEG"}}
+    _DEFAULT = {"IMAGE": "PNG", "MULTI_LAYER_IMAGE": "OPEN_EXR_MULTILAYER", "VIDEO": "FFMPEG"}
+
     def __init__(self) -> None:
-        self.file_format = "PNG"
+        self._media_type = "IMAGE"
+        self._file_format = "PNG"
+        self.color_mode = "RGBA"
+        self.color_depth = "8"
+
+    @property
+    def media_type(self) -> str:
+        return self._media_type
+
+    @media_type.setter
+    def media_type(self, value: str) -> None:
+        self._media_type = value
+        if self._file_format not in self._FORMATS[value]:
+            self._file_format = self._DEFAULT[value]
+
+    @property
+    def file_format(self) -> str:
+        return self._file_format
+
+    @file_format.setter
+    def file_format(self, value: str) -> None:
+        if value not in self._FORMATS[self._media_type]:
+            raise TypeError(f'bpy_struct: item.attr = val: enum "{value}" not found in {sorted(self._FORMATS[self._media_type])}')
+        self._file_format = value
 
 
 class _MockRenderSettings:
@@ -131,7 +179,7 @@ class _MockAnimData:
         self.action = action
 
 
-class _MockMaterial:
+class _MockMaterial(_MockIDProps):
     def __init__(self, name: str) -> None:
         self.name = name
         self.id_type = "MATERIAL"
@@ -213,7 +261,69 @@ class _MockMeshData:
         self.original = self
 
 
-class _MockObject:
+class _MockProp:
+    def __init__(self, identifier: str, prop_type: str) -> None:
+        self.identifier = identifier
+        self.type = prop_type
+
+
+class _MockRNA:
+    def __init__(self, props: list[tuple[str, str]]) -> None:
+        self.properties = [_MockProp(*p) for p in props]
+
+
+class _MockPoseBone(_MockIDProps):
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.rotation_mode = "QUATERNION"
+        self.location = [0.0, 0.0, 0.0]
+        self.rotation_quaternion = [1.0, 0.0, 0.0, 0.0]
+        self.rotation_euler = [0.0, 0.0, 0.0]
+        self.rotation_axis_angle = [0.0, 0.0, 1.0, 0.0]
+        self.scale = [1.0, 1.0, 1.0]
+        self.constraints: list[Any] = []
+
+
+class _MockPose:
+    def __init__(self, bone_names: list[str]) -> None:
+        self.bones = _NamedCollection(_MockPoseBone(n) for n in bone_names)
+
+
+class _MockCollection(_MockIDProps):
+    def __init__(self, name: str, objects: list[Any] | None = None) -> None:
+        self.name = name
+        self.id_type = "COLLECTION"
+        self.hide_render = False
+        self.objects = _NamedCollection(objects or [])
+        self.children = _NamedCollection()
+        self.original = self
+
+    @property
+    def all_objects(self) -> list[Any]:
+        return list(self.objects)
+
+
+class _MockViewLayer:
+    bl_rna = _MockRNA([("name", "STRING"), ("use", "BOOLEAN"), ("samples", "INT"), ("active_aov_index", "INT")])
+
+    def __init__(self, name: str = "ViewLayer") -> None:
+        self.name = name
+        self.use = True
+        self.samples = 0
+        self.active_aov_index = 0
+
+
+class _MockObject(_MockIDProps):
+    bl_rna = _MockRNA(
+        [
+            ("location", "FLOAT"),
+            ("rotation_euler", "FLOAT"),
+            ("scale", "FLOAT"),
+            ("hide_render", "BOOLEAN"),
+            ("hide_viewport", "BOOLEAN"),
+        ]
+    )
+
     def __init__(
         self,
         name: str,
@@ -277,6 +387,8 @@ class _MockScene:
         self.render = _MockRenderSettings()
         self.timeline_markers: list[_MockMarker] = []
         self.objects = _NamedCollection()
+        self.view_layers = _NamedCollection([_MockViewLayer()])
+        self.rigidbody_world = None
         self.sequence_editor = None
         self.world = _MockWorld("World")
         self.view_settings = _MockViewSettings()
@@ -284,18 +396,36 @@ class _MockScene:
         self.eevee = _MockEEVEESettings()
         self.original = self
 
+    # Set by build_mock_bpy: bpy.app.handlers (frame_set runs frame_change_pre like Blender).
+    handlers: Any = None
+    frame_set_calls = 0
+
     def frame_set(self, frame: int) -> None:
+        type(self).frame_set_calls += 1
+        if self.handlers is not None:
+            for fn in list(self.handlers.frame_change_pre):
+                fn(self, None)
         self.frame_current = int(frame)
+        # Like Blender: camera-bound markers switch the scene camera on frame change.
+        bound = [m for m in self.timeline_markers if m.camera is not None and m.frame <= self.frame_current]
+        if bound:
+            self.camera = max(bound, key=lambda m: m.frame).camera
 
 
 class _MockDepsgraphUpdate:
-    def __init__(self, id_obj: Any) -> None:
+    def __init__(self, id_obj: Any, content: bool = True) -> None:
         self.id = id_obj
+        self.is_updated_transform = True
+        self.is_updated_geometry = False
+        self.is_updated_shading = content
 
 
 class _MockDepsgraph:
     def __init__(self, ids: list[Any]) -> None:
-        self.updates = [_MockDepsgraphUpdate(obj) for obj in ids]
+        self.updates = [
+            _MockDepsgraphUpdate(*item) if isinstance(item, tuple) else _MockDepsgraphUpdate(item)
+            for item in ids
+        ]
 
 
 class _MockRegion3D:
@@ -303,9 +433,16 @@ class _MockRegion3D:
         self.view_perspective = "PERSP"
 
 
+class _MockOverlay:
+    def __init__(self) -> None:
+        self.show_overlays = True
+
+
 class _MockSpace3D:
     def __init__(self) -> None:
         self.region_3d = _MockRegion3D()
+        self.overlay = _MockOverlay()
+        self.show_gizmo = True
 
 
 class _MockSpaces:
@@ -350,6 +487,7 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
         "timers": [],
         "override_depth": 0,
         "pending_depsgraph_ids": [],
+        "session_ops": [],
     }
 
     cam1 = _MockObject("Cam_sh010", "CAMERA", _MockCameraData("Cam_sh010", 50.0), (0, -6, 2))
@@ -382,12 +520,14 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
             self.load_post: list[Any] = []
             self.save_post: list[Any] = []
             self.depsgraph_update_post: list[Any] = []
+            self.frame_change_pre: list[Any] = []
 
         @staticmethod
         def persistent(fn: Any) -> Any:
             return fn
 
     handlers = _MockHandlers()
+    _MockScene.handlers = handlers
 
     class _MockTimers:
         @staticmethod
@@ -418,7 +558,9 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
             self.scenes = _NamedCollection([scene])
             self.objects = _NamedCollection([cam1, cam2, cam3, key_light, hero])
             self.materials = _NamedCollection([mat_alu])
+            self.actions = _NamedCollection([hero.animation_data.action])
             self.worlds = _NamedCollection([scene.world])
+            self.collections = _NamedCollection()
 
     data_obj = _MockData()
     app_obj = _MockApp()
@@ -490,6 +632,8 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
                     "res_x": sc.render.resolution_x,
                     "res_y": sc.render.resolution_y,
                     "view_perspective": view3d_area.spaces.active.region_3d.view_perspective,
+                    "show_overlays": view3d_area.spaces.active.overlay.show_overlays,
+                    "show_gizmo": view3d_area.spaces.active.show_gizmo,
                     "in_override": recorder["override_depth"] > 0,
                 }
             )
@@ -497,10 +641,62 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
                 Path(out_path).write_bytes(TINY_PNG)
             return {"FINISHED"}
 
+    def _mock_recover(**_kw: Any) -> set[str]:
+        recorder["session_ops"].append("recover")
+        return {"FINISHED"}
+
+    def _mock_open_mainfile(filepath: str = "", **_kw: Any) -> set[str]:
+        recorder["session_ops"].append(("open_mainfile", filepath))
+        return {"FINISHED"}
+
+    op_impls: dict[tuple[str, str], Any] = {
+        ("ed", "undo_push"): _MockEdOps.undo_push,
+        ("wm", "save_as_mainfile"): _MockWmOps.save_as_mainfile,
+        ("wm", "save_mainfile"): _MockWmOps.save_mainfile,
+        ("wm", "open_mainfile"): _mock_open_mainfile,
+        ("wm", "recover_last_session"): _mock_recover,
+        ("wm", "recover_auto_save"): _mock_recover,
+        ("render", "opengl"): _MockRenderOps.opengl,
+    }
+
+    class _MockOpFunction:
+        """Like Blender's C `BPyOpFunction`: no Python attributes can be patched on it."""
+
+        __slots__ = ("_impl", "_idname")
+
+        def __init__(self, module: str, func: str) -> None:
+            self._impl = op_impls[(module, func)]
+            self._idname = f"{module}.{func}"
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return self._impl(**kwargs)
+
+        def idname_py(self) -> str:
+            return self._idname
+
+    def _op_create_function(module: str, func: str) -> Any:
+        return _MockOpFunction(module, func)
+
+    class _MockOpsSubmodule:
+        def __init__(self, ops_obj: Any, module: str) -> None:
+            self._ops_obj = ops_obj
+            self._module = module
+
+        def __getattr__(self, func: str) -> Any:
+            if func.startswith("__"):
+                raise AttributeError(func)
+            # Looked up at call time, like bpy/ops.py's module global.
+            return self._ops_obj._op_create_function(self._module, func)
+
     class _MockOps:
-        ed = _MockEdOps()
-        wm = _MockWmOps()
-        render = _MockRenderOps()
+        def __getattr__(self, module: str) -> Any:
+            if module.startswith("__"):
+                raise AttributeError(module)
+            return _MockOpsSubmodule(self, module)
+
+    ops_obj = _MockOps()
+    ops_obj._op_create_function = _op_create_function
+    recorder["original_op_create_function"] = _op_create_function
 
     class _MockOperator:
         def __init__(self) -> None:
@@ -530,7 +726,7 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
         app = app_obj
         data = data_obj
         context = context_obj
-        ops = _MockOps()
+        ops = ops_obj
         types = _MockTypes()
         utils = _MockUtils()
 
@@ -542,7 +738,10 @@ def build_mock_bpy(background: bool = False, filepath: str = "/tmp/mock_film.ble
         Vector = _MockVector
 
     recorder["view3d_area"] = view3d_area
+    recorder["cam1"] = cam1
     recorder["cam2"] = cam2
+    recorder["hero"] = hero
+    recorder["key_light"] = key_light
     recorder["mat_alu"] = mat_alu
     return _MockBpy(), _MockMathutils(), recorder
 
@@ -552,7 +751,9 @@ def load_bridge_module(mock_bpy: Any, mock_mathutils: Any, module_name: str = "s
     sys.modules["mathutils"] = mock_mathutils
     if module_name in sys.modules:
         del sys.modules[module_name]
-    spec = importlib.util.spec_from_file_location(module_name, str(INIT_PATH))
+    spec = importlib.util.spec_from_file_location(
+        module_name, str(INIT_PATH), submodule_search_locations=[str(ADDON_DIR)]
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
@@ -565,10 +766,22 @@ def load_bridge_module(mock_bpy: Any, mock_mathutils: Any, module_name: str = "s
 # ---------------------------------------------------------------------------
 
 
+class _KeepOpenBytesIO(io.BytesIO):
+    """The handler closes rfile when done; keep it readable so tests can check how far it read."""
+
+    def close(self) -> None:
+        pass
+
+
 class _FakeSocket:
     def __init__(self, request_bytes: bytes) -> None:
-        self._rfile = io.BytesIO(request_bytes)
+        self._rfile = _KeepOpenBytesIO(request_bytes)
         self._wfile = io.BytesIO()
+
+    timeout: float | None = None
+
+    def settimeout(self, value: float | None) -> None:
+        self.timeout = value
 
     def makefile(self, mode: str, *_args: Any, **_kwargs: Any) -> io.BytesIO:
         if "r" in mode:
@@ -641,13 +854,15 @@ def send_tcp_http(
 
 
 def test_manifest_and_zip() -> None:
-    print("[1/4] Checking blender_manifest.toml & extension zip...")
+    print("[1/5] Checking blender_manifest.toml & extension zip...")
     assert MANIFEST_PATH.exists(), f"Missing {MANIFEST_PATH}"
     manifest = tomllib.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
     assert manifest["schema_version"] == "1.0.0"
     assert manifest["id"] == "shot_review_bridge"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.2.0"
+    init_text = INIT_PATH.read_text(encoding="utf-8")
+    assert f'BRIDGE_VERSION = "{manifest["version"]}"' in init_text, "BRIDGE_VERSION must match the manifest"
     assert manifest["name"] == "Shot Review Bridge"
     assert manifest["type"] == "add-on"
     assert manifest["blender_version_min"] == "4.2.0"
@@ -663,6 +878,7 @@ def test_manifest_and_zip() -> None:
             names = zf.namelist()
             assert "blender_manifest.toml" in names
             assert "__init__.py" in names
+            assert "shot_detection.py" in names, f"shared shot detection missing from zip: {names}"
             assert all("__pycache__" not in n and ".DS_Store" not in n for n in names)
 
         if BLENDER_EXT_CLI_DIR.exists():
@@ -677,7 +893,7 @@ def test_manifest_and_zip() -> None:
 
 
 def test_background_guard() -> None:
-    print("[2/4] Checking bpy.app.background == True refusal...")
+    print("[2/5] Checking bpy.app.background == True refusal...")
     with tempfile.TemporaryDirectory() as tmp:
         old_env = os.environ.get("SHOTREVIEW_DATA_DIR")
         os.environ["SHOTREVIEW_DATA_DIR"] = tmp
@@ -706,7 +922,7 @@ def test_background_guard() -> None:
 
 
 def test_full_mocked_bridge(use_live_loopback: bool = False) -> None:
-    print("[3/4] Running full mocked-bpy bridge integration tests...")
+    print("[3/5] Running full mocked-bpy bridge integration tests...")
     with tempfile.TemporaryDirectory() as tmp:
         data_dir = Path(tmp) / "data"
         work_dir = Path(tmp) / "work"
@@ -716,6 +932,7 @@ def test_full_mocked_bridge(use_live_loopback: bool = False) -> None:
         old_env = os.environ.get("SHOTREVIEW_DATA_DIR")
         os.environ["SHOTREVIEW_DATA_DIR"] = str(data_dir)
         pump_stop = threading.Event()
+        pump_pause = threading.Event()
         pump_thread: threading.Thread | None = None
         mod = None
 
@@ -743,6 +960,9 @@ def test_full_mocked_bridge(use_live_loopback: bool = False) -> None:
             # Start pump thread simulating Blender main-thread timer
             def _pump_loop() -> None:
                 while not pump_stop.is_set():
+                    if pump_pause.is_set():
+                        time.sleep(0.01)
+                        continue
                     res = mod._pump_queue()
                     if res is None:
                         break
@@ -830,7 +1050,7 @@ def test_full_mocked_bridge(use_live_loopback: bool = False) -> None:
             assert [s["frameStart"] for s in shots_res["shots"]] == [1, 31, 61]
             assert [s["frameEnd"] for s in shots_res["shots"]] == [30, 60, 90]
 
-            # 5) POST /exec (normal edit with undo_push before+after, changedDatablocks, header indicator)
+            # 5) POST /exec (normal edit: one undo step, changedDatablocks, affected shot, header indicator)
             recorder["pending_depsgraph_ids"].extend([recorder["cam2"], recorder["mat_alu"]])
             exec_code = """
 print("adjusting cam and material")
@@ -848,14 +1068,16 @@ result = {"new_z": cam.location[2]}
             assert code == 200
             assert exec_res["ok"] is True
             assert "adjusting cam and material" in exec_res["stdout"]
-            assert exec_res["stderr"] == ""
+            assert exec_res["stderr"] == "", exec_res["stderr"]
             assert isinstance(exec_res["result"], str)
             assert json.loads(exec_res["result"]) == {"new_z": 2.5}
             assert exec_res["changedDatablocks"] == ['Camera "Cam_sh020"', 'Material "Aluminium"']
             assert exec_res["error"] is None
+            assert exec_res["undoStep"] is True
+            assert [s["id"] for s in exec_res["affectedShots"]] == ["sh020"]
 
-            # Verify undo_push called BEFORE and AFTER with override
-            assert len(recorder["undo_pushes"]) == 2
+            # Verify a single undo_push AFTER the edit, inside the 3D view override
+            assert len(recorder["undo_pushes"]) == 1
             assert all(u["message"] == "Claude: Raise Cam_sh020" for u in recorder["undo_pushes"])
             assert all(u["in_override"] is True for u in recorder["undo_pushes"])
 
@@ -870,6 +1092,40 @@ result = {"new_z": cam.location[2]}
             # Verify dirty flag updated in bridges/<pid>.json
             reg_after = json.loads(reg_file.read_text(encoding="utf-8"))
             assert reg_after["dirty"] is True
+
+            # 5b) Read-only exec: frame round trip + Scene depsgraph noise -> no change, no undo step,
+            #     and the playhead goes back where it was.
+            undo_before_readonly = len(recorder["undo_pushes"])
+            frame_before_readonly = mock_bpy.context.scene.frame_current
+            recorder["pending_depsgraph_ids"].append((mock_bpy.context.scene, False))
+            code, ro_res = request(
+                "POST",
+                "/exec",
+                token=token2,
+                body={"code": "C.scene.frame_set(40)\nresult = C.scene.frame_current", "label": "Read camera"},
+            )
+            assert code == 200 and ro_res["ok"] is True
+            assert ro_res["result"] == "40"
+            assert ro_res["changedDatablocks"] == []
+            assert ro_res["affectedShots"] == []
+            assert ro_res["undoStep"] is False
+            assert len(recorder["undo_pushes"]) == undo_before_readonly
+            assert mock_bpy.context.scene.frame_current == frame_before_readonly
+
+            # 5c) Keyframe edit with no depsgraph signal (frame_set swallowed it) -> Action reported
+            code, kf_res = request(
+                "POST",
+                "/exec",
+                token=token2,
+                body={
+                    "code": "D.actions['HeroAction'].fcurves[0].keyframe_points[0].co = (5.0, 1.0)",
+                    "label": "Retime hero",
+                },
+            )
+            assert code == 200 and kf_res["ok"] is True
+            assert 'Action "HeroAction"' in kf_res["changedDatablocks"]
+            assert kf_res["undoStep"] is True
+            assert len(recorder["undo_pushes"]) == undo_before_readonly + 1
 
             # 6) POST /exec runtime exception still clears header and returns ok=False + traceback
             code, err_res = request(
@@ -948,6 +1204,7 @@ result = {"new_z": cam.location[2]}
             assert gl["res_x"] == 960
             assert gl["res_y"] == 540
             assert gl["view_perspective"] == "CAMERA"
+            assert gl["show_overlays"] is False and gl["show_gizmo"] is False
             assert gl["in_override"] is True
 
             # Verify scene state fully restored
@@ -956,6 +1213,8 @@ result = {"new_z": cam.location[2]}
             assert mock_bpy.context.scene.render.resolution_x == orig_res_x
             assert mock_bpy.context.scene.render.resolution_y == orig_res_y
             assert recorder["view3d_area"].spaces.active.region_3d.view_perspective == orig_persp
+            assert recorder["view3d_area"].spaces.active.overlay.show_overlays is True
+            assert recorder["view3d_area"].spaces.active.show_gizmo is True
 
             # 10) POST /save
             code, save_res = request("POST", "/save", token=token2, body={})
@@ -990,6 +1249,15 @@ result = {"new_z": cam.location[2]}
             finally:
                 mod.subprocess.Popen = orig_popen
 
+            # 11b) Regression tests for the finish-review fixes (bridge 1.2.0)
+            regression_b1_sys_exit_and_interrupt(mod, request, token2, recorder)
+            regression_b2_timed_out_job_never_runs(mod, pump_pause)
+            regression_b3_shot_detection_failure_after_edit(mod, mock_bpy, request, token2, recorder)
+            regression_b7_change_tracking(mod, mock_bpy, request, token2, recorder)
+            regression_b12_session_guard(mod, mock_bpy, request, token2, recorder, work_dir)
+            regression_b9_b14_look(mod, mock_bpy, request, token2, recorder, work_dir)
+            regression_s3_http_limits(mod, token2)
+
             # 12) unregister() cleans up bridges/<pid>.json and shuts down server
             pump_stop.set()
             pump_thread.join(timeout=2.0)
@@ -1012,7 +1280,7 @@ result = {"new_z": cam.location[2]}
 
 
 def test_shot_detection_strategies() -> None:
-    print("[4/4] Verifying additional live shot detection strategies (multi-scene & plain markers)...")
+    print("[4/5] Verifying additional live shot detection strategies (multi-scene & plain markers)...")
     mock_bpy, mock_mu, _ = build_mock_bpy(background=True)
     mod = load_bridge_module(mock_bpy, mock_mu, "shot_review_bridge_shots_test")
 
@@ -1040,6 +1308,369 @@ def test_shot_detection_strategies() -> None:
         ("Hero", 60, 100),
     ]
     print("    ✓ Multi-scene natural sort and plain-marker oner splitting verified")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the finish-review fixes (bridge 1.2.0)
+# ---------------------------------------------------------------------------
+
+
+def _exec(request: Any, token: str, code: str, label: str) -> tuple[int, dict[str, Any]]:
+    return request("POST", "/exec", token=token, body={"code": code, "label": label})
+
+
+def regression_b1_sys_exit_and_interrupt(mod: Any, request: Any, token: str, recorder: dict[str, Any]) -> None:
+    """B1: sys.exit()/KeyboardInterrupt in Claude's code must not hang or kill the bridge."""
+    for code, needle in (
+        ("import sys\nsys.exit(3)", "sys.exit(3)"),
+        ("exit()", "sys.exit(None)"),
+        ("raise KeyboardInterrupt", "KeyboardInterrupt"),
+    ):
+        started = time.monotonic()
+        status, res = _exec(request, token, code, "Exit attempt")
+        assert status == 200, (code, status, res)
+        assert res["ok"] is False and needle in (res["error"] or ""), (code, res)
+        assert time.monotonic() - started < 5.0, "exec with sys.exit should answer at once"
+        assert recorder["view3d_area"].header_history[-1] is None
+        assert mod._STATE.active_label is None
+    # The bridge still answers afterwards.
+    status, ping = request("GET", "/ping", token=token)
+    assert status == 200 and ping["ok"] is True
+
+    # _run_job itself survives a handler that raises SystemExit.
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _exits(_payload: dict[str, Any]) -> Any:
+        raise SystemExit(1)
+
+    mod._run_job(_exits, {}, done, box, [])
+    assert done.is_set() and box["status"] == 500 and "SystemExit" in box["body"]["error"]
+    print("    ✓ B1 sys.exit / KeyboardInterrupt are contained (test: regression_b1_sys_exit_and_interrupt)")
+
+
+def regression_b2_timed_out_job_never_runs(mod: Any, pump_pause: threading.Event) -> None:
+    """B2: a request that times out while queued is cancelled and never runs later."""
+    ran: list[str] = []
+
+    def _edit(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ran.append("edit")
+        return 200, {"ok": True}
+
+    pump_pause.set()
+    time.sleep(0.05)  # let the pump finish its current tick
+    try:
+        status, body = mod._enqueue_main_thread(_edit, {}, timeout=0.1)
+        assert status == 504 and "cancelled" in body["error"] and "safe to retry" in body["error"], body
+    finally:
+        pump_pause.clear()
+    time.sleep(0.2)  # pump drains the queue
+    assert ran == [], "a cancelled (timed-out) job ran after the 504"
+
+    # A job that already started is not cancelled; the 504 says it may still finish.
+    def _slow(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        time.sleep(0.3)
+        ran.append("slow")
+        return 200, {"ok": True}
+
+    status, body = mod._enqueue_main_thread(_slow, {}, timeout=0.1)
+    assert status == 504 and "may still finish" in body["error"], body
+    time.sleep(0.4)
+    assert ran == ["slow"]
+    print("    ✓ B2 timed-out queued job is cancelled, started job reported honestly (test: regression_b2_timed_out_job_never_runs)")
+
+
+def regression_b3_shot_detection_failure_after_edit(mod: Any, mock_bpy: Any, request: Any, token: str, recorder: dict[str, Any]) -> None:
+    """B3: if shot detection fails after the undo push, the applied edit still returns 200."""
+    undo_before = len(recorder["undo_pushes"])
+    original = mod.detect_live_shots
+
+    def _broken() -> dict[str, Any]:
+        raise RuntimeError("detector exploded")
+
+    mod.detect_live_shots = _broken
+    try:
+        status, res = _exec(request, token, "D.objects['Cam_sh030'].location[0] += 1.0", "Nudge Cam_sh030")
+    finally:
+        mod.detect_live_shots = original
+    assert status == 200, (status, res)
+    assert res["ok"] is True and res["undoStep"] is True
+    assert 'Camera "Cam_sh030"' in res["changedDatablocks"]
+    assert "detector exploded" in res["stderr"]
+    assert len(recorder["undo_pushes"]) == undo_before + 1
+    assert recorder["view3d_area"].header_history[-1] is None
+    assert mod._STATE.active_label is None
+    assert mod._STATE.last_command_label == "Nudge Cam_sh030"
+    print("    ✓ B3 failing shot detection after an edit keeps 200 + undo step + header reset (test: regression_b3_shot_detection_failure_after_edit)")
+
+
+def regression_b7_change_tracking(mod: Any, mock_bpy: Any, request: Any, token: str, recorder: dict[str, Any]) -> None:
+    """B7: edits the signatures used to miss now get an undo step and mark shots."""
+    data = mock_bpy.data
+    scene = mock_bpy.context.scene
+    all_shots = ["sh010", "sh020", "sh030"]
+
+    # Collection delete: a static prop inside it leaves the scene.
+    prop = _MockObject("Prop", "MESH", _MockMeshData("PropMesh"), (0.5, 0.0, 0.0))
+    props = _MockCollection("Props", [prop])
+    prop.users_collection = [props]
+    data.collections.append(props)
+    data.objects.append(prop)
+    scene.objects.append(prop)
+    code = (
+        "coll = D.collections['Props']\n"
+        "for o in list(coll.objects):\n"
+        "    o.users_collection = []\n"
+        "    C.scene.objects.remove(o)\n"
+        "D.collections.remove(coll)\n"
+    )
+    status, res = _exec(request, token, code, "Delete Props collection")
+    assert status == 200 and res["ok"] is True, res
+    assert 'Collection "Props" (deleted)' in res["changedDatablocks"], res["changedDatablocks"]
+    assert res["undoStep"] is True
+    assert sorted(s["id"] for s in res["affectedShots"]) == all_shots, res["affectedShots"]
+
+    # Deleting an animated object: its old path is unknown, so every shot in its scene counts.
+    hero = recorder["hero"]
+    status, res = _exec(
+        request, token, "h = D.objects['HeroMesh']\nD.objects.remove(h)\nC.scene.objects.remove(h)", "Delete HeroMesh"
+    )
+    assert status == 200 and res["undoStep"] is True
+    assert 'Object "HeroMesh" (deleted)' in res["changedDatablocks"]
+    assert sorted(s["id"] for s in res["affectedShots"]) == all_shots, res["affectedShots"]
+    assert all("animated" in s["reason"] for s in res["affectedShots"]), res["affectedShots"]
+    data.objects.append(hero)
+    scene.objects.append(hero)
+
+    # Pose bone edit on an armature.
+    rig = _MockObject("Rig", "ARMATURE", None)
+    rig.pose = _MockPose(["root", "hand.L"])
+    data.objects.append(rig)
+    scene.objects.append(rig)
+    status, res = _exec(request, token, "D.objects['Rig'].pose.bones['hand.L'].rotation_quaternion[1] = 0.5", "Pose hand")
+    assert status == 200 and res["undoStep"] is True, res
+    assert 'Object "Rig"' in res["changedDatablocks"]
+
+    # Pose bone custom property.
+    status, res = _exec(request, token, "D.objects['Rig'].pose.bones['root']['ik_fk'] = 1.0", "IK switch")
+    assert res["undoStep"] is True and 'Object "Rig"' in res["changedDatablocks"], res
+
+    # Object custom property (e.g. read by a shader Attribute node).
+    status, res = _exec(request, token, "D.objects['Cam_sh030']['look'] = 2", "Camera custom prop")
+    assert res["undoStep"] is True and 'Camera "Cam_sh030"' in res["changedDatablocks"], res
+    assert [s["id"] for s in res["affectedShots"]] == ["sh030"]
+
+    # Custom property on another datablock (no depsgraph update at all).
+    status, res = _exec(request, token, "D.materials['Aluminium']['wear'] = 0.3", "Material custom prop")
+    assert res["undoStep"] is True and 'Material "Aluminium"' in res["changedDatablocks"], res
+
+    # View layer setting.
+    status, res = _exec(request, token, "C.scene.view_layers[0].use = False", "Disable view layer")
+    assert res["undoStep"] is True and 'Scene "Scene"' in res["changedDatablocks"], res
+    assert 'Scene "Scene"' in res["sharedDatablocksChanged"]
+    scene.view_layers[0].use = True
+    status, res = _exec(request, token, "C.scene.view_layers[0].active_aov_index = 3", "UI-only change")
+    assert res["undoStep"] is False, "view layer UI index is not an edit"
+
+    # Signatures see nothing but the depsgraph saw an object update (no frame change): still an edit.
+    recorder["pending_depsgraph_ids"].append((recorder["key_light"], False))
+    status, res = _exec(request, token, "D.objects['KeyLight'].show_name = True", "Unlisted property")
+    assert res["undoStep"] is True and 'Light "KeyLight"' in res["changedDatablocks"], res
+
+    # ... but with a frame change, the same depsgraph noise is ignored (read-only sampling).
+    undo_before = len(recorder["undo_pushes"])
+    recorder["pending_depsgraph_ids"].append((recorder["key_light"], False))
+    status, res = _exec(request, token, "C.scene.frame_set(12)\nresult = 1", "Sample a frame")
+    assert res["undoStep"] is False and res["changedDatablocks"] == [], res
+    assert len(recorder["undo_pushes"]) == undo_before
+
+    # The depsgraph-only fallback reports "no change" when there was none.
+    assert mod._depsgraph_only_change([])["any"] is False
+    assert mod._depsgraph_only_change([(recorder["cam1"], False)])["any"] is True
+    print("    ✓ B7 collection delete, animated delete, pose bones, custom props, view layers, depsgraph fallback (test: regression_b7_change_tracking)")
+
+
+def regression_b12_session_guard(mod: Any, mock_bpy: Any, request: Any, token: str, recorder: dict[str, Any], work_dir: Path) -> None:
+    """B12: session-replacing calls are refused by the text scan and at run time."""
+    for code in (
+        "bpy.ops.wm.recover_last_session()",
+        "bpy.ops.wm.recover_auto_save(filepath='/tmp/x.blend')",
+        "bpy.ops.wm.save_as_mainfile(filepath='/tmp/other.blend')",
+        "bpy.ops.wm.save_as_mainfile(filepath='/tmp/other.blend', copy=False)",
+    ):
+        status, res = _exec(request, token, code, "Dangerous")
+        assert status == 400 and "Refused" in (res.get("error") or ""), (code, res)
+
+    saves_before = len(recorder["save_as_calls"])
+    # The text scan can't see these; the run-time guard refuses them.
+    for code, refused in (
+        ("getattr(bpy.ops.wm, 'open_' + 'mainfile')(filepath='/tmp/a.blend')", "wm.open_mainfile"),
+        ("getattr(bpy.ops.wm, 'recover_' + 'last_session')()", "wm.recover_last_session"),
+        ("getattr(bpy.ops.wm, 'save_as_' + 'mainfile')(filepath='/tmp/b.blend')", "wm.save_as_mainfile without copy=True"),
+        ("bpy.ops.wm.save_mainfile(filepath='/tmp/c.blend')", "wm.save_mainfile to another file"),
+    ):
+        status, res = _exec(request, token, code, "Sneaky")
+        assert status == 200 and res["ok"] is False, (code, res)
+        assert f"Refused unsafe Blender call '{refused}'" in (res["error"] or ""), (code, res)
+    assert recorder["session_ops"] == [], recorder["session_ops"]
+    assert len(recorder["save_as_calls"]) == saves_before
+
+    # Save As a copy is still allowed, and the guard is gone after the code ran (even after errors).
+    copy_path = str(work_dir / "copy.blend")
+    status, res = _exec(
+        request, token, f"getattr(bpy.ops.wm, 'save_as_' + 'mainfile')(filepath={copy_path!r}, copy=True)", "Save copy"
+    )
+    assert res["ok"] is True, res
+    assert recorder["save_as_calls"][-1]["copy"] is True
+    assert mock_bpy.ops._op_create_function is recorder["original_op_create_function"]
+    status, res = _exec(request, token, "raise ValueError('boom')", "Raise")
+    assert mock_bpy.ops._op_create_function is recorder["original_op_create_function"]
+    # Outside Claude's code (e.g. /snapshot), operators aren't wrapped.
+    assert type(mock_bpy.ops.wm.open_mainfile).__name__ == "_MockOpFunction"
+    print("    ✓ B12 recover_*/save_as without copy refused by scan and at run time; guard restored (test: regression_b12_session_guard)")
+
+
+def regression_b9_b14_look(mod: Any, mock_bpy: Any, request: Any, token: str, recorder: dict[str, Any], work_dir: Path) -> None:
+    """B9: /look works when the film outputs video. B14: the asked-for camera wins over markers."""
+    scene = mock_bpy.context.scene
+    img = scene.render.image_settings
+    img.media_type = "VIDEO"
+    img.color_mode = "RGB"
+    assert img.file_format == "FFMPEG"
+    markers_before = [(m.name, m.camera) for m in scene.timeline_markers]
+    cam_before = scene.camera
+    frame_before = scene.frame_current
+
+    look_path = str(work_dir / "looks" / "sh010_f45.png")
+    status, res = request(
+        "POST", "/look", token=token, body={"camera": "Cam_sh010", "frame": 45, "width": 640, "path": look_path}
+    )
+    assert status == 200 and res["ok"] is True, res
+    gl = recorder["opengl_calls"][-1]
+    assert gl["frame"] == 45
+    # Frame 45 sits under the sh020 marker; without the fix the marker's camera won.
+    assert gl["camera"] == "Cam_sh010", gl
+    assert res["camera"] == "Cam_sh010"
+
+    assert img.media_type == "VIDEO" and img.file_format == "FFMPEG" and img.color_mode == "RGB"
+    assert [(m.name, m.camera) for m in scene.timeline_markers] == markers_before
+    assert scene.camera is cam_before and scene.frame_current == frame_before
+
+    # No camera asked: the marker camera of that frame is used and reported.
+    status, res = request("POST", "/look", token=token, body={"frame": 45, "width": 640, "path": look_path})
+    assert status == 200 and res["camera"] == "Cam_sh020", res
+    img.media_type = "IMAGE"
+    img.color_mode = "RGBA"
+    print("    ✓ B9 /look with a video output, B14 camera set after frame_set (test: regression_b9_b14_look)")
+
+
+def regression_s3_http_limits(mod: Any, token: str) -> None:
+    """S3: token checked before the body is read, body size capped, idle timeout set."""
+
+    def raw_request(headers: dict[str, str], body: bytes) -> tuple[int, dict[str, Any], _FakeSocket, int]:
+        lines = ["POST /exec HTTP/1.1", "Host: 127.0.0.1"] + [f"{k}: {v}" for k, v in headers.items()]
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock = _FakeSocket(head + body)
+        mod._BridgeRequestHandler(sock, ("127.0.0.1", 55556), None)
+        head_resp, _, body_resp = sock._wfile.getvalue().partition(b"\r\n\r\n")
+        status = int(head_resp.split(b"\r\n", 1)[0].split()[1])
+        return status, json.loads(body_resp.decode("utf-8")), sock, len(head)
+
+    body = json.dumps({"code": "result = 1", "label": "x"}).encode("utf-8")
+    status, res, sock, head_len = raw_request({"Content-Length": str(len(body))}, body)
+    assert status == 401, res
+    assert sock._rfile.tell() == head_len, "the body was read before the token was checked"
+    assert sock.timeout == mod.SOCKET_IDLE_TIMEOUT_SECONDS == 30.0
+
+    status, res, sock, head_len = raw_request(
+        {"Authorization": "Bearer wrong", "Content-Length": str(500 * 1024 * 1024)}, b""
+    )
+    assert status == 401
+
+    status, res, sock, head_len = raw_request(
+        {"Authorization": f"Bearer {token}", "Content-Length": str(mod.MAX_BODY_BYTES + 1)}, b"{}"
+    )
+    assert status == 413 and "too large" in res["error"], res
+    assert sock._rfile.tell() == head_len
+
+    status, res, _sock, _ = raw_request({"Authorization": f"Bearer {token}", "Content-Length": "-5"}, b"")
+    assert status == 400
+
+    status, res, _sock, _ = raw_request({"Authorization": f"Bearer {token}", "Content-Length": "50"}, b"{}")
+    assert status == 400 and "ended early" in res["error"], res
+
+    # The 3 s timer only re-reads hub.json when it changed on disk.
+    calls: list[int] = []
+    original = mod._read_hub_token
+    mod._read_hub_token = lambda: calls.append(1) or original()  # type: ignore[assignment]
+    try:
+        mod._refresh_hub_token()
+        mod._refresh_hub_token()
+    finally:
+        mod._read_hub_token = original
+    assert calls == [], "hub.json was re-read although it did not change"
+    print("    ✓ S3 auth before body, 8 MB cap, idle timeout, hub.json mtime check (test: regression_s3_http_limits)")
+
+
+def test_sampling_and_simulation_guard() -> None:
+    """B11: capped sampling at a set spacing, and unbaked simulations skip frame stepping."""
+    print("[5/5] Checking capped shot sampling and the unbaked-simulation fallback...")
+    mock_bpy, mock_mu, recorder = build_mock_bpy(background=True)
+    mod = load_bridge_module(mock_bpy, mock_mu, "shot_review_bridge_sampling_test")
+
+    shots3 = [{"id": f"s{i}", "frameStart": 1 + 48 * i, "frameEnd": 48 * (i + 1)} for i in range(3)]
+    plan = mod._plan_samples(shots3)
+    assert all(len(v) == 5 for v in plan.values()), plan  # 48 frames, one every 12
+    assert plan["s0"] == [1, 13, 24, 36, 48], plan["s0"]
+
+    long_shots = [{"id": f"L{i}", "frameStart": 1 + 1000 * i, "frameEnd": 1000 * (i + 1)} for i in range(20)]
+    plan = mod._plan_samples(long_shots)
+    assert sum(len(v) for v in plan.values()) <= mod._MAX_TOTAL_SAMPLES
+    assert all(len(v) >= 2 for v in plan.values())
+    assert mod._plan_samples([{"id": str(i), "frameStart": i, "frameEnd": i} for i in range(mod._MAX_TOTAL_SAMPLES + 1)]) is None
+    assert mod._plan_samples([{"id": "one", "frameStart": 10, "frameEnd": 10}]) == {"one": [10]}
+
+    scene = mock_bpy.context.scene
+    box = _MockObject("Box", "MESH", _MockMeshData("Box"))
+    scene.objects.append(box)
+    mock_bpy.data.objects.append(box)
+    shots = [
+        {"id": "sh010", "scene": "Scene", "camera": "Cam_sh010", "frameStart": 1, "frameEnd": 30},
+        {"id": "sh020", "scene": "Scene", "camera": "Cam_sh020", "frameStart": 31, "frameEnd": 60},
+    ]
+    change = {
+        "objects": {box},
+        "moved": set(),
+        "removedBounds": [],
+        "oldBounds": [],
+        "sceneWide": {},
+        "objectInfoBefore": {},
+    }
+
+    class _Cache:
+        is_baked = False
+
+    class _RigidBodyWorld:
+        enabled = True
+        point_cache = _Cache()
+
+    scene.rigidbody_world = _RigidBodyWorld()
+    assert mod._has_unbaked_simulation(scene) is True
+    _MockScene.frame_set_calls = 0
+    affected, _shared = mod._affected_shots(shots, change)
+    assert _MockScene.frame_set_calls == 0, "frame_set ran with an unbaked simulation"
+    assert sorted(a["id"] for a in affected) == ["sh010", "sh020"]
+    assert all("unbaked" in a["reason"] for a in affected)
+
+    _Cache.is_baked = True
+    assert mod._has_unbaked_simulation(scene) is False
+    _MockScene.frame_set_calls = 0
+    mod._affected_shots(shots, change)
+    # Baked: frames are stepped again (the mock has no bounds, so nothing is hit),
+    # within the plan, and the playhead is put back.
+    assert 0 < _MockScene.frame_set_calls <= mod._MAX_TOTAL_SAMPLES + 1
+    assert scene.frame_current == scene.frame_start
+    print("    ✓ B11 sample spacing + total cap, unbaked simulation marks by scene without frame_set (test: test_sampling_and_simulation_guard)")
 
 
 def run_live_blender_test(blender_path: str) -> None:
@@ -1207,6 +1838,7 @@ def main() -> int:
     test_background_guard()
     test_full_mocked_bridge(use_live_loopback=args.live_loopback)
     test_shot_detection_strategies()
+    test_sampling_and_simulation_guard()
 
     if args.live_blender:
         run_live_blender_test(args.blender)

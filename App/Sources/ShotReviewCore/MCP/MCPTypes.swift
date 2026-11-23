@@ -12,8 +12,8 @@ public enum MCPConstants: Sendable {
 
     Workflow:
     1. When Duvan asks to review a Blender film (or says "Shot Review"), call shot_status, then shot_open with the main .blend path. Tell him in one sentence to watch it in Shot Review, draw notes on frames, and press Send to Claude. Then call shot_wait instead of ending your turn.
-    2. If shot_wait returns "Nothing from Duvan yet; call shot_wait again.", call shot_wait again immediately.
-    3. For each note received: inspect its annotated image, read the live scene with blender_scene, make small labelled edits with blender_exec (each call is one undo step "Claude: <label>"; pass note id when fixing a note), verify visually with blender_look, and mark it via shot_note_update (status "fixed", 1-2 sentence reply, shots_touched). Use shot_ask for visual choices with clickable options instead of asking in chat.
+    2. If shot_wait returns "Nothing from Duvan yet; call shot_wait again.", call shot_wait again immediately. If Duvan writes in the chat while you wait, answer him, then call shot_wait again right away; an older shot_wait that reports it was replaced needs nothing.
+    3. For each note received: inspect its annotated image, read the live scene with blender_scene, make small labelled edits with blender_exec (each edit is one undo step "Claude: <label>", read-only code adds none; pass note id when fixing a note; shotsMarkedDirty lists the shots it changed), verify visually with blender_look, and mark it via shot_note_update (status "fixed" with a 1-2 sentence reply; "noted" to thank him for a note that needs no change). Use shot_ask for visual choices with clickable options instead of asking in chat.
     4. After fixing notes, call blender_save, call shot_preview for the touched shots, and call shot_wait again.
     5. Guardrails: never open another file, revert, read homefile/factory settings, or quit Duvan's Blender. Never run renders inside his open Blender. Only queue final renders via shot_render when Duvan explicitly asks, never several at once.
     """
@@ -174,6 +174,14 @@ public enum MCPContent: Codable, Equatable, Sendable {
 public struct MCPToolCallResult: Codable, Equatable, Sendable {
     public var content: [MCPContent]
     public var isError: Bool?
+    /// For a `shot_wait` result that carries events: the hub delivery to put back in the inbox if
+    /// this result never reaches Claude. Not sent to Claude.
+    public var deliveryId: UUID? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case content
+        case isError
+    }
 
     public init(content: [MCPContent], isError: Bool = false) {
         self.content = content

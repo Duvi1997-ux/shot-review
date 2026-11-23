@@ -44,7 +44,7 @@ final class PlayerHostNSView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         let rootLayer = CALayer()
-        rootLayer.backgroundColor = NSColor(hex: 0x050507, alpha: 1).cgColor
+        rootLayer.backgroundColor = BrandChrome.videoBackdrop.cgColor
         self.layer = rootLayer
 
         playerLayer.videoGravity = .resizeAspect
@@ -105,7 +105,7 @@ struct PlayerAndCanvasView: View {
     let selectedNoteId: UUID?
     @Binding var activeTool: DrawingShapeKind
     @Binding var activeColor: DrawingColor
-    @Binding var draftShapes: [DrawingShape]
+    let draftShapes: [DrawingShape]
     @Binding var draftNoteText: String
     @Binding var draftRangeEnd: Int?
     let noteFieldFocusTrigger: Int
@@ -115,6 +115,7 @@ struct PlayerAndCanvasView: View {
     let onRenderPreviews: () -> Void
     let onAddDraftNote: () -> Void
     let onSelectNote: (Note) -> Void
+    let onCommitShape: (DrawingShape) -> Void
     let onUndoShape: () -> Void
     let onClearShapes: () -> Void
 
@@ -134,6 +135,12 @@ struct PlayerAndCanvasView: View {
         }
     }
 
+    /// The last Blender frame of the playhead's shot: a frame range can't run past it.
+    private var currentShotLastBlendFrame: Int? {
+        guard let loc = playerController.currentLocation else { return nil }
+        return playerController.timeline.entries.first { $0.shotId == loc.shotId }?.blendFrameEnd
+    }
+
     private var canSubmitNote: Bool {
         playerController.currentLocation != nil &&
         (!draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftShapes.isEmpty)
@@ -151,7 +158,7 @@ struct PlayerAndCanvasView: View {
 
             // Video viewport + interactive drawing canvas aligned to exact displayed video bounds
             ZStack {
-                Color(nsColor: NSColor(hex: 0x050507, alpha: 1))
+                Color(nsColor: BrandChrome.videoBackdrop)
 
                 if playerController.hasPlayableVideo {
                     PlayerLayerHostView(player: playerController.player) { rect in
@@ -172,9 +179,7 @@ struct PlayerAndCanvasView: View {
                                     playerController.pause()
                                 }
                             },
-                            onCommitShape: { shape in
-                                draftShapes.append(shape)
-                            }
+                            onCommitShape: onCommitShape
                         )
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
@@ -217,6 +222,7 @@ struct PlayerAndCanvasView: View {
                     draftNoteText: $draftNoteText,
                     draftRangeEnd: $draftRangeEnd,
                     currentLocation: playerController.currentLocation,
+                    currentShotLastBlendFrame: currentShotLastBlendFrame,
                     hasDraftShapes: !draftShapes.isEmpty,
                     canSubmitNote: canSubmitNote,
                     isNoteFieldFocused: $isNoteFieldFocused,
@@ -279,6 +285,7 @@ private struct DrawingAndComposerBarView: View {
     @Binding var draftNoteText: String
     @Binding var draftRangeEnd: Int?
     let currentLocation: FilmFrameLocation?
+    let currentShotLastBlendFrame: Int?
     let hasDraftShapes: Bool
     let canSubmitNote: Bool
     var isNoteFieldFocused: FocusState<Bool>.Binding
@@ -316,6 +323,7 @@ private struct DrawingAndComposerBarView: View {
                     .buttonStyle(.plain)
                     .help("\(spec.title) (\(spec.key))")
                     .accessibilityLabel("\(spec.title) tool")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
 
@@ -341,7 +349,8 @@ private struct DrawingAndComposerBarView: View {
                     }
                     .buttonStyle(.plain)
                     .help(colorLabel(for: color))
-                    .accessibilityLabel(colorLabel(for: color))
+                    .accessibilityLabel("\(colorLabel(for: color)) drawing color")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
 
@@ -353,7 +362,7 @@ private struct DrawingAndComposerBarView: View {
                 }
                 .buttonStyle(BrandCircleIconButtonStyle(size: 26))
                 .disabled(!hasDraftShapes)
-                .help("Undo last shape")
+                .help("Undo last shape (⌘Z)")
                 .accessibilityLabel("Undo last shape")
 
                 Button(action: onClearShapes) {
@@ -362,16 +371,31 @@ private struct DrawingAndComposerBarView: View {
                 }
                 .buttonStyle(BrandCircleIconButtonStyle(size: 26))
                 .disabled(!hasDraftShapes && draftRangeEnd == nil)
-                .help("Clear shapes and range (Esc)")
+                .help("Clear shapes and range (Esc, undo with ⌘Z)")
                 .accessibilityLabel("Clear drawing")
             }
 
             // Optional Frame Range Chip (Shift-click on timeline)
             if let loc = currentLocation, let rangeEnd = draftRangeEnd, rangeEnd > loc.blendFrame {
-                HStack(spacing: 4) {
+                HStack(spacing: Brand.Space.s4) {
                     Text("f \(loc.blendFrame)–\(rangeEnd)")
                         .font(Brand.Font.mono(11, weight: .medium))
                         .foregroundStyle(Brand.Colors.accent)
+                        // VoiceOver: adjust the range end one frame at a time (A2).
+                        .accessibilityLabel("Frame range end")
+                        .accessibilityValue("Frames \(loc.blendFrame) to \(rangeEnd)")
+                        .accessibilityAdjustableAction { direction in
+                            let upper = currentShotLastBlendFrame ?? Int.max
+                            switch direction {
+                            case .increment:
+                                draftRangeEnd = min(upper, rangeEnd + 1)
+                            case .decrement:
+                                // Stepping below the note's own frame clears the range.
+                                draftRangeEnd = rangeEnd - 1 > loc.blendFrame ? rangeEnd - 1 : nil
+                            @unknown default:
+                                break
+                            }
+                        }
                     Button {
                         draftRangeEnd = nil
                     } label: {
@@ -383,7 +407,7 @@ private struct DrawingAndComposerBarView: View {
                     .accessibilityLabel("Clear frame range")
                 }
                 .padding(.horizontal, Brand.Space.s8)
-                .padding(.vertical, 4)
+                .padding(.vertical, Brand.Space.s4)
                 .brandBadge(fill: Brand.Colors.accentSoft)
             }
 
@@ -394,14 +418,14 @@ private struct DrawingAndComposerBarView: View {
                 .foregroundStyle(Brand.Colors.text)
                 .focused(isNoteFieldFocused)
                 .padding(.horizontal, Brand.Space.s12)
-                .padding(.vertical, 6)
+                .padding(.vertical, BrandChrome.Inset.controlVertical)
                 .brandField()
                 .onSubmit {
                     if canSubmitNote {
                         onSubmitNote()
                     }
                 }
-                .help("Press Return to save draft note (Shift-click timeline for frame range)")
+                .help("Press Return to save draft note (Shift-click the timeline, or I and O, for a frame range)")
 
             Button(action: onSubmitNote) {
                 Image(systemName: "plus")
@@ -416,7 +440,7 @@ private struct DrawingAndComposerBarView: View {
 
     private func colorLabel(for color: DrawingColor) -> String {
         switch color {
-        case .accent: "Orange Accent"
+        case .accent: "Orange"
         case .white: "White"
         case .red: "Red"
         }
@@ -438,7 +462,7 @@ private struct WaitingOnFinalBanner: View {
                 .foregroundStyle(Brand.Colors.text)
                 .lineLimit(2)
             Spacer()
-            Button("Pause final", action: onPauseFinal)
+            Button("Pause Final", action: onPauseFinal)
                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .controlSize(.small)
         }
@@ -483,9 +507,10 @@ private struct PlayerEmptyViewport: View {
                     .foregroundStyle(Brand.Colors.text3)
                     .accessibilityHidden(true)
 
-                Text("No preview rendered yet.")
+                Text("No previews yet. Render them to start watching and leaving notes.")
                     .font(.body)
                     .foregroundStyle(Brand.Colors.text2)
+                    .multilineTextAlignment(.center)
 
                 Button("Render Previews", action: onRenderPreviews)
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
@@ -494,9 +519,10 @@ private struct PlayerEmptyViewport: View {
                     .font(.system(size: 36, weight: .regular))
                     .foregroundStyle(Brand.Colors.text3)
                     .accessibilityHidden(true)
-                Text("Enable at least one shot to play.")
+                Text("All shots are turned off. Right-click a shot below and choose Enable Shot to play it.")
                     .font(.body)
                     .foregroundStyle(Brand.Colors.text2)
+                    .multilineTextAlignment(.center)
             }
         }
         .padding(Brand.Space.s24)
@@ -583,8 +609,7 @@ private struct TransportBarView: View {
                 Text(playerController.shotFrameBadgeText)
                     .font(Brand.Font.mono(12, weight: .medium))
                     .foregroundStyle(Brand.Colors.accent)
-                    .padding(.horizontal, Brand.Space.s8)
-                    .padding(.vertical, 3)
+                    .padding(BrandChrome.Inset.chip)
                     .brandBadge(fill: Brand.Colors.accentSoft)
             }
 
@@ -655,6 +680,22 @@ struct TimelineScrubberView: View {
                     BrandChrome.badgeShape()
                         .strokeBorder(Brand.Colors.line, lineWidth: 1)
                 )
+                // VoiceOver: one adjustable "Timeline" element; swipe up/down steps a frame (A2).
+                // Keyboard users have ←/→ and ↑/↓ in the Playback menu.
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Timeline")
+                .accessibilityValue(accessibilityPosition)
+                .accessibilityAdjustableAction { direction in
+                    guard timeline.totalFrames > 0 else { return }
+                    switch direction {
+                    case .increment:
+                        onSeek(min(timeline.totalFrames - 1, currentFilmFrame + 1))
+                    case .decrement:
+                        onSeek(max(0, currentFilmFrame - 1))
+                    @unknown default:
+                        break
+                    }
+                }
 
                 // Draft range highlight (when Shift-click rangeEnd is set)
                 if let rangeEnd = draftRangeEnd,
@@ -668,6 +709,7 @@ struct TimelineScrubberView: View {
                         .frame(width: rangeWidth, height: 26)
                         .offset(x: playheadX)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
 
                 // Playhead indicator
@@ -676,12 +718,14 @@ struct TimelineScrubberView: View {
                     .frame(width: 2, height: 30)
                     .offset(x: playheadX - 1)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
 
                 Circle()
                     .fill(Brand.Colors.accent)
                     .frame(width: 8, height: 8)
                     .offset(x: playheadX - 4, y: -13)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
 
                 // Note pin markers along timeline
                 ForEach(notes) { note in
@@ -695,12 +739,15 @@ struct TimelineScrubberView: View {
                             .frame(width: isSelected ? 10 : 8, height: isSelected ? 10 : 8)
                             .overlay(
                                 Circle()
-                                    .strokeBorder(Color.black.opacity(0.7), lineWidth: 1)
+                                    .strokeBorder(BrandChrome.OnVideo.pinOutline, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
                     .offset(x: pinX - (isSelected ? 5 : 4), y: 11)
                     .help(note.text.isEmpty ? "Note at f \(note.blendFrame)" : "f \(note.blendFrame): \(note.text)")
+                    .accessibilityLabel(note.text.isEmpty ? "Note at frame \(note.blendFrame)" : "Note at frame \(note.blendFrame): \(note.text)")
+                    .accessibilityValue(NoteStatusBadge.title(for: note.status))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .frame(height: 34)
@@ -721,10 +768,16 @@ struct TimelineScrubberView: View {
                         }
                     }
             )
-            .accessibilityLabel("Timeline scrubber")
-            .accessibilityValue("Frame \(currentFilmFrame + 1) of \(timeline.totalFrames)")
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Timeline and note pins")
         }
         .frame(height: 34)
+    }
+
+    private var accessibilityPosition: String {
+        let frame = "Frame \(currentFilmFrame + 1) of \(timeline.totalFrames)"
+        guard let loc = timeline.location(forFilmFrame: currentFilmFrame) else { return frame }
+        return "\(frame), shot \(loc.shotName), Blender frame \(loc.blendFrame)"
     }
 
     private func xPosition(forFilmFrame frame: Int, total: Int, width: CGFloat) -> CGFloat {
@@ -733,16 +786,8 @@ struct TimelineScrubberView: View {
         return min(width - 1, max(1, fraction * width))
     }
 
+    /// Same colors as the note badges, except a draft pin is orange so it stands out on the timeline.
     private func pinColor(for status: NoteStatus) -> Color {
-        switch status {
-        case .draft, .sent, .working, .reopened:
-            Brand.Colors.accent
-        case .fixed, .approved:
-            Color(nsColor: .brandDynamic(dark: BrandAccent.green.dark, light: BrandAccent.green.light))
-        case .question:
-            Color(nsColor: .brandDynamic(dark: BrandAccent.amber.dark, light: BrandAccent.amber.light))
-        case .wontfix:
-            Brand.Colors.text3
-        }
+        status == .draft ? Brand.Colors.accent : BrandChrome.Status.note(status)
     }
 }

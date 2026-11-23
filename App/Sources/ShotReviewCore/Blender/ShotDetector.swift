@@ -105,8 +105,8 @@ public struct ShotDetector: ShotDetecting, Sendable {
         let outURL = tmpDir.appendingPathComponent("shotreview-detect-\(UUID().uuidString).json")
         defer { try? fm.removeItem(at: outURL) }
 
-        let result = try await runBlender(
-            blenderPath: blenderPath,
+        let result = try await ProcessRunner.run(
+            executable: blenderPath,
             arguments: [
                 "-b",
                 "--factory-startup",
@@ -115,7 +115,8 @@ public struct ShotDetector: ShotDetecting, Sendable {
                 scriptURL.path,
                 "--",
                 outURL.path,
-            ]
+            ],
+            environment: ProcessRunner.blenderEnvironment()
         )
 
         guard result.exitCode == 0 else {
@@ -136,54 +137,6 @@ public struct ShotDetector: ShotDetecting, Sendable {
             return try ShotReviewJSON.makeDecoder().decode(DetectedFilmInfo.self, from: data)
         } catch {
             throw ShotDetectorError.invalidOutput(error.localizedDescription)
-        }
-    }
-
-    /// Natural comparison so `"2_scene"` sorts before `"10_scene"`.
-    public static func naturalCompare(_ lhs: String, _ rhs: String) -> Bool {
-        lhs.localizedStandardCompare(rhs) == .orderedAscending
-    }
-
-    public static func naturalSort(_ values: [String]) -> [String] {
-        values.sorted(by: naturalCompare)
-    }
-
-    private struct ProcessOutput: Sendable {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
-    }
-
-    private func runBlender(blenderPath: String, arguments: [String]) async throws -> ProcessOutput {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: blenderPath)
-            process.arguments = arguments
-
-            var env = ProcessInfo.processInfo.environment
-            if env["TMPDIR"] == nil || env["TMPDIR"]?.isEmpty == true {
-                env["TMPDIR"] = "/tmp"
-            }
-            process.environment = env
-
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-
-            process.terminationHandler = { proc in
-                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                let outStr = String(data: outData, encoding: .utf8) ?? ""
-                let errStr = String(data: errData, encoding: .utf8) ?? ""
-                continuation.resume(returning: ProcessOutput(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr))
-            }
-
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
-            }
         }
     }
 }

@@ -20,9 +20,9 @@ enum NoteFilterTab: String, CaseIterable, Identifiable {
     func matches(_ status: NoteStatus) -> Bool {
         switch self {
         case .open:
-            status == .draft || status == .sent || status == .working || status == .reopened || status == .question
+            status.isOpen
         case .fixed:
-            status == .fixed || status == .approved || status == .wontfix
+            !status.isOpen
         case .all:
             true
         }
@@ -39,6 +39,8 @@ struct NotesPanelView: View {
     let onDeleteNote: (Note) -> Void
     let onApproveNote: (Note) -> Void
     let onReopenNote: (Note, String) -> Void
+    /// Confirms one imported note (S1), or all of them when `nil`.
+    let onConfirmImported: (Note?) -> Void
     let onAnswerQuestion: (ClaudeQuestion, [String]) -> Void
     let onSendToClaude: () -> Void
     let onCopyAsMessage: () -> Void
@@ -57,11 +59,15 @@ struct NotesPanelView: View {
     }
 
     private var pendingSendCount: Int {
-        notes.filter { $0.status == .draft || $0.status == .reopened }.count
+        notes.filter(\.isAwaitingSend).count
     }
 
     private var fixedCount: Int {
-        notes.filter { $0.status == .fixed }.count
+        notes.filter { $0.status == .fixed && !$0.isUnconfirmedImport }.count
+    }
+
+    private var importedCount: Int {
+        notes.filter(\.isUnconfirmedImport).count
     }
 
     private struct ShotNoteGroup: Identifiable {
@@ -105,6 +111,8 @@ struct NotesPanelView: View {
     }
 
     var body: some View {
+        // Worked out once per redraw (P1); it was built twice before.
+        let groups = groupedNotes
         VStack(spacing: 0) {
             // Header + Segmented Filter
             VStack(alignment: .leading, spacing: Brand.Space.s12) {
@@ -139,6 +147,13 @@ struct NotesPanelView: View {
             // Scrollable Questions + Grouped Notes
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Brand.Space.s12) {
+                    if importedCount > 0 {
+                        ImportedNotesBanner(
+                            count: importedCount,
+                            onConfirmAll: { onConfirmImported(nil) }
+                        )
+                    }
+
                     // Open Claude Questions pinned at top
                     if !openQuestions.isEmpty {
                         ForEach(openQuestions) { question in
@@ -151,7 +166,7 @@ struct NotesPanelView: View {
                         }
                     }
 
-                    if groupedNotes.isEmpty {
+                    if groups.isEmpty {
                         VStack(spacing: Brand.Space.s8) {
                             Image(systemName: emptyIconName)
                                 .font(.title2)
@@ -166,7 +181,7 @@ struct NotesPanelView: View {
                         .padding(.vertical, Brand.Space.s32)
                         .padding(.horizontal, Brand.Space.s16)
                     } else {
-                        ForEach(groupedNotes) { group in
+                        ForEach(groups) { group in
                             VStack(alignment: .leading, spacing: Brand.Space.s8) {
                                 HStack(spacing: Brand.Space.s8) {
                                     Text(group.shotName)
@@ -174,7 +189,7 @@ struct NotesPanelView: View {
                                         .foregroundStyle(Brand.Colors.text2)
                                     Text("\(group.notes.count)")
                                         .font(Brand.Font.mono(10))
-                                        .foregroundStyle(Brand.Colors.text3)
+                                        .foregroundStyle(Brand.Colors.text2)
                                     Spacer()
                                 }
                                 .padding(.horizontal, Brand.Space.s4)
@@ -191,6 +206,7 @@ struct NotesPanelView: View {
                                         onSelect: { onSelectNote(note) },
                                         onDelete: { onDeleteNote(note) },
                                         onApprove: { onApproveNote(note) },
+                                        onConfirmImported: { onConfirmImported(note) },
                                         onBeginReopen: {
                                             reopeningNoteId = note.id
                                             reopenReplyText = ""
@@ -222,19 +238,18 @@ struct NotesPanelView: View {
                 Button {
                     onCheckFixes()
                 } label: {
-                    HStack(spacing: 4) {
-                        Text("Check fixes")
+                    HStack(spacing: Brand.Space.s4) {
+                        Text("Check Fixes")
                         if fixedCount > 0 {
                             Text("\(fixedCount)")
                                 .font(Brand.Font.mono(10, weight: .semibold))
                                 .foregroundStyle(Brand.Colors.accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .padding(BrandChrome.Inset.countBadge)
                                 .brandBadge(fill: Brand.Colors.accentSoft)
                         }
                     }
                 }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .buttonStyle(BrandGlassCapsuleButtonStyle())
                 .disabled(fixedCount == 0)
                 .help("Review fixed notes (⌘⌥F)")
 
@@ -244,18 +259,22 @@ struct NotesPanelView: View {
                     Button {
                         onSendToClaude()
                     } label: {
-                        Text(pendingSendCount > 0 ? "Send \(pendingSendCount)" : "Send to Claude")
+                        Text(sendButtonTitle)
                     }
                     .buttonStyle(BrandGlassPrimaryButtonStyle())
                     .disabled(pendingSendCount == 0)
-                    .help("Send all draft and reopened notes to Claude (⌘↩)")
+                    .help(
+                        importedCount > 0
+                            ? "Send all draft and reopened notes to Claude (⌘↩). Imported notes stay here until you confirm them."
+                            : "Send all draft and reopened notes to Claude (⌘↩)"
+                    )
 
                     Menu {
                         Button {
                             onCopyAsMessage()
                         } label: {
                             Label(
-                                copiedFeedback ? "Copied to Clipboard" : "Copy as message",
+                                copiedFeedback ? "Copied" : "Copy as Message",
                                 systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
                             )
                         }
@@ -266,8 +285,7 @@ struct NotesPanelView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .frame(width: 30, height: 30)
-                    .background(Circle().fill(Brand.Colors.raised))
-                    .overlay(Circle().strokeBorder(Brand.Colors.line, lineWidth: 1))
+                    .glassEffect(.regular.interactive(), in: Circle())
                     .help("More send options")
                     .accessibilityLabel("More send options")
                 }
@@ -275,6 +293,14 @@ struct NotesPanelView: View {
             .padding(Brand.Space.s12)
         }
         .brandPanel(fill: Brand.Colors.surface)
+    }
+
+    private var sendButtonTitle: String {
+        switch pendingSendCount {
+        case 0: "Send to Claude"
+        case 1: "Send 1 Note"
+        default: "Send \(pendingSendCount) Notes"
+        }
     }
 
     private func tabLabel(for tab: NoteFilterTab) -> String {
@@ -303,9 +329,9 @@ struct NotesPanelView: View {
         case .open:
             "Pause on a frame, draw, and press Return to add a note."
         case .fixed:
-            "No fixed notes yet."
+            "Notes Claude has fixed show up here. Use Check Fixes to compare them before and after."
         case .all:
-            "No notes on this film yet."
+            "No notes on this film yet. Pause on a frame, draw, and press Return to add one."
         }
     }
 }
@@ -328,9 +354,9 @@ private struct ClaudeQuestionCardView: View {
                     .foregroundStyle(Brand.Colors.accent)
                 Spacer()
                 if question.multi {
-                    Text("Multi-select")
+                    Text("Pick any")
                         .font(.caption2)
-                        .foregroundStyle(Brand.Colors.text3)
+                        .foregroundStyle(Brand.Colors.text2)
                 }
             }
 
@@ -370,17 +396,17 @@ private struct ClaudeQuestionCardView: View {
 
                             if question.multi {
                                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? Brand.Colors.accent : Brand.Colors.text3)
+                                    .foregroundStyle(isSelected ? Brand.Colors.accent : Brand.Colors.text2)
                             }
                         }
                         .padding(.horizontal, Brand.Space.s12)
                         .padding(.vertical, Brand.Space.s8)
                         .background(
-                            BrandChrome.fieldShape()
+                            BrandChrome.rowShape()
                                 .fill(isSelected ? Brand.Colors.accentSoft : Brand.Colors.surface)
                         )
                         .overlay(
-                            BrandChrome.fieldShape()
+                            BrandChrome.rowShape()
                                 .strokeBorder(isSelected ? Brand.Colors.accent : Brand.Colors.line, lineWidth: 1)
                         )
                     }
@@ -420,31 +446,38 @@ private struct NoteCardView: View {
     let onSelect: () -> Void
     let onDelete: () -> Void
     let onApprove: () -> Void
+    let onConfirmImported: () -> Void
     let onBeginReopen: () -> Void
     let onCancelReopen: () -> Void
     let onCommitReopen: () -> Void
 
-    private var thumbnailURL: URL? {
-        let fm = FileManager.default
-        let annotated = AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id)
-        if fm.fileExists(atPath: annotated.path) {
-            return annotated
-        }
+    /// Thumbnail files in order of preference: the annotated frame, the exact preview frame, then
+    /// the shot thumbnail. `AsyncThumbnailImage` checks which exists off the main thread (P1).
+    private var thumbnailCandidates: [URL] {
         let rev = shot?.previewRev ?? note.madeOnRev
-        let exactFrame = AppPaths.shotFramePNGURL(
-            forMainBlendPath: film.mainBlendPath,
-            shotId: note.shotId,
-            kind: .preview,
-            revision: rev,
-            blendFrame: note.blendFrame
-        )
-        if fm.fileExists(atPath: exactFrame.path) {
-            return exactFrame
-        }
-        if let shot {
-            return AppPaths.shotThumbnailPNGURL(for: film, shot: shot)
-        }
-        return nil
+        return [
+            AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: note.id),
+            AppPaths.shotFramePNGURL(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: note.shotId,
+                kind: .preview,
+                revision: rev,
+                blendFrame: note.blendFrame
+            ),
+        ]
+    }
+
+    /// The shot thumbnail lookup scans a folder, so it runs in the background too.
+    private var thumbnailFallback: (@Sendable () -> URL?)? {
+        guard let shot else { return nil }
+        let film = film
+        return { AppPaths.shotThumbnailPNGURL(for: film, shot: shot) }
+    }
+
+    /// Changes when one of the candidate files may have appeared (the annotated frame is written
+    /// when Claude picks the note up; preview frames when a preview finishes).
+    private var thumbnailReloadToken: String {
+        "\(note.status.rawValue)|\(note.sentAt?.timeIntervalSince1970 ?? 0)|\(shot?.previewRev ?? -1)|\(shot?.finalRev ?? -1)"
     }
 
     private var metadataLine: String {
@@ -462,14 +495,16 @@ private struct NoteCardView: View {
         note.replies.last { $0.from == .claude }
     }
 
-    var body: some View {
+    private var summary: some View {
         VStack(alignment: .leading, spacing: Brand.Space.s8) {
             // Top row: Thumbnail + metadata + status badge
             HStack(alignment: .top, spacing: Brand.Space.s8) {
                 AsyncThumbnailImage(
-                    url: thumbnailURL,
+                    candidates: thumbnailCandidates,
+                    fallback: thumbnailFallback,
                     maxPixelSize: 160,
-                    placeholderSymbol: note.drawing.isEmpty ? "photo" : "pencil.tip"
+                    placeholderSymbol: note.drawing.isEmpty ? "photo" : "pencil.tip",
+                    reloadToken: thumbnailReloadToken
                 )
                 .frame(width: 60, height: 34)
                 .clipShape(BrandChrome.badgeShape())
@@ -483,6 +518,8 @@ private struct NoteCardView: View {
                         .font(Brand.Font.mono(10.5, weight: .medium))
                         .foregroundStyle(Brand.Colors.text2)
                         .lineLimit(1)
+                        // Room for the delete button that sits over the card's top-right corner.
+                        .padding(.trailing, showsDeleteButton ? 20 : 0)
 
                     HStack(spacing: Brand.Space.s4) {
                         NoteStatusBadge(status: note.status)
@@ -494,24 +531,12 @@ private struct NoteCardView: View {
                                 Text("\(note.drawing.count)")
                                     .font(Brand.Font.mono(10))
                             }
-                            .foregroundStyle(Brand.Colors.text3)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
+                            .foregroundStyle(Brand.Colors.text2)
+                            .padding(BrandChrome.Inset.badge)
                             .brandBadge()
                         }
 
                         Spacer()
-
-                        if note.status == .draft {
-                            Button(action: onDelete) {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color.red)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Delete draft note")
-                            .accessibilityLabel("Delete draft note")
-                        }
                     }
                 }
             }
@@ -537,9 +562,43 @@ private struct NoteCardView: View {
                 }
                 .padding(Brand.Space.s8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(BrandChrome.fieldShape().fill(Brand.Colors.bg.opacity(0.6)))
-                .overlay(BrandChrome.fieldShape().strokeBorder(Brand.Colors.line, lineWidth: 1))
+                .brandRow(fill: Brand.Colors.bg.opacity(0.6))
             }
+        }
+    }
+
+    private var showsDeleteButton: Bool {
+        note.status == .draft && !note.isUnconfirmedImport
+    }
+
+    /// What VoiceOver reads for the card's select button (A1).
+    private var accessibilitySummary: String {
+        var parts = ["\(NoteStatusBadge.title(for: note.status)) note", metadataLine]
+        if !note.text.isEmpty {
+            parts.append(note.text)
+        }
+        if !note.drawing.isEmpty {
+            parts.append(note.drawing.count == 1 ? "1 drawn shape" : "\(note.drawing.count) drawn shapes")
+        }
+        if let reply = latestClaudeReply {
+            parts.append("Claude: \(reply.text)")
+        }
+        return parts.joined(separator: ". ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+            // The card's summary is a real button (A1): Tab reaches it with keyboard navigation
+            // on, and VoiceOver announces it as a button that jumps to the note's frame.
+            Button(action: onSelect) {
+                summary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilitySummary)
+            .accessibilityHint("Shows the note's frame in the player")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             // Changed datablocks badges
             if let datablocks = note.changedDatablocks, !datablocks.isEmpty {
@@ -549,23 +608,26 @@ private struct NoteCardView: View {
                             Text(block)
                                 .font(Brand.Font.mono(10))
                                 .foregroundStyle(Brand.Colors.text2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(BrandChrome.Inset.badge)
                                 .brandBadge()
                         }
                     }
                 }
             }
 
-            // Inline Approve / Reopen controls for fixed notes
-            if note.status == .fixed {
+            if note.isUnconfirmedImport {
+                ImportedNoteControls(onConfirm: onConfirmImported, onRemove: onDelete)
+            }
+
+            // Inline Approve (fixed notes) / Reopen (fixed, noted and won't-fix notes, B18)
+            if note.canBeReopened {
                 if isReopening {
                     VStack(alignment: .leading, spacing: Brand.Space.s8) {
                         TextField("What still needs fixing?", text: $reopenReplyText)
                             .textFieldStyle(.plain)
                             .font(.caption)
                             .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, BrandChrome.Inset.controlVertical)
                             .brandField()
                             .onSubmit(onCommitReopen)
 
@@ -581,12 +643,14 @@ private struct NoteCardView: View {
                     }
                 } else {
                     HStack(spacing: Brand.Space.s8) {
-                        Button(action: onApprove) {
-                            Label("Approve", systemImage: "checkmark.circle")
-                                .font(.caption.weight(.medium))
+                        if note.status == .fixed {
+                            Button(action: onApprove) {
+                                Label("Approve", systemImage: "checkmark.circle")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                            .controlSize(.small)
                         }
-                        .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                        .controlSize(.small)
 
                         Button(action: onBeginReopen) {
                             Label("Reopen", systemImage: "arrow.uturn.left")
@@ -602,15 +666,101 @@ private struct NoteCardView: View {
         }
         .padding(Brand.Space.s12)
         .background(
-            BrandChrome.panelShape()
+            BrandChrome.rowShape()
                 .fill(isSelected ? Brand.Colors.raised : Brand.Colors.raised.opacity(0.65))
         )
         .overlay(
-            BrandChrome.panelShape()
+            BrandChrome.rowShape()
                 .strokeBorder(isSelected ? Brand.Colors.accent : Brand.Colors.line, lineWidth: isSelected ? 1.5 : 1)
         )
-        .contentShape(BrandChrome.panelShape())
+        .overlay(alignment: .topTrailing) {
+            if showsDeleteButton {
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BrandChrome.Status.destructive)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete draft note (undo with ⌘Z)")
+                .accessibilityLabel("Delete draft note")
+                .padding(.top, Brand.Space.s8)
+                .padding(.trailing, Brand.Space.s8)
+            }
+        }
+        .contentShape(BrandChrome.rowShape())
         .onTapGesture(perform: onSelect)
+    }
+}
+
+// MARK: - Imported Notes (S1)
+
+/// Shown above the notes when some came with the film from another Mac or person.
+private struct ImportedNotesBanner: View {
+    let count: Int
+    let onConfirmAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+            Label(
+                count == 1 ? "1 imported note" : "\(count) imported notes",
+                systemImage: "tray.and.arrow.down"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Brand.Colors.text)
+
+            Text("These came with the film from another Mac or person. Claude won't see them until you confirm them.")
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Confirm All", action: onConfirmAll)
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .controlSize(.small)
+                    .help("Treat all imported notes as your own so you can send them to Claude")
+            }
+        }
+        .padding(Brand.Space.s12)
+        .brandPanel(fill: Brand.Colors.raised)
+    }
+}
+
+/// Badge and Confirm / Remove buttons on an imported note card.
+private struct ImportedNoteControls: View {
+    let onConfirm: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+            Label("Imported: not sent to Claude", systemImage: "tray.and.arrow.down")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(BrandChrome.Status.warning)
+                .padding(BrandChrome.Inset.badge)
+                .brandBadge()
+
+            HStack(spacing: Brand.Space.s8) {
+                Button(action: onConfirm) {
+                    Label("Confirm", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
+                .help("Treat this note as your own so it can be sent to Claude")
+
+                Button(action: onRemove) {
+                    Label("Remove", systemImage: "trash")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                .controlSize(.small)
+                .help("Delete this imported note")
+
+                Spacer()
+            }
+        }
     }
 }
 
@@ -620,6 +770,10 @@ struct NoteStatusBadge: View {
     let status: NoteStatus
 
     private var label: String {
+        Self.title(for: status)
+    }
+
+    static func title(for status: NoteStatus) -> String {
         switch status {
         case .draft: "Draft"
         case .sent: "Sent"
@@ -629,17 +783,12 @@ struct NoteStatusBadge: View {
         case .reopened: "Reopened"
         case .question: "Question"
         case .wontfix: "Won't fix"
+        case .noted: "Noted"
         }
     }
 
     private var foreground: Color {
-        switch status {
-        case .draft: Brand.Colors.text2
-        case .sent, .working, .reopened: Brand.Colors.accent
-        case .fixed, .approved: Color(nsColor: .brandDynamic(dark: BrandAccent.green.dark, light: BrandAccent.green.light))
-        case .question: Color(nsColor: .brandDynamic(dark: BrandAccent.amber.dark, light: BrandAccent.amber.light))
-        case .wontfix: Brand.Colors.text3
-        }
+        BrandChrome.Status.note(status)
     }
 
     private var fill: Color {
@@ -653,8 +802,7 @@ struct NoteStatusBadge: View {
         Text(label)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(foreground)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(BrandChrome.Inset.badge)
             .brandBadge(fill: fill)
     }
 }

@@ -62,6 +62,8 @@ cp "${ICON_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
 # Bundle Python helper scripts (detect_shots.py, render scripts, etc.)
 if [[ -f "${ROOT_DIR}/Tools/detect_shots.py" ]]; then
     cp "${ROOT_DIR}/Tools/detect_shots.py" "${RESOURCES_DIR}/Scripts/detect_shots.py"
+    # detect_shots.py loads the shot detection shared with the Blender bridge from next to itself.
+    cp "${ROOT_DIR}/BlenderAddon/shot_review_bridge/shot_detection.py" "${RESOURCES_DIR}/Scripts/shot_detection.py"
 fi
 if [[ -f "${ROOT_DIR}/Tools/render_shot.py" ]]; then
     cp "${ROOT_DIR}/Tools/render_shot.py" "${RESOURCES_DIR}/Scripts/render_shot.py"

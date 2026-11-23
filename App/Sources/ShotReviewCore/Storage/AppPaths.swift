@@ -42,6 +42,11 @@ public struct AppPaths: Sendable {
         appSupportDir.appendingPathComponent("settings.json")
     }
 
+    /// Fingerprints of films and notes saved on this Mac (`LocalTrustRecord`, S1).
+    public var trustJSONURL: URL {
+        appSupportDir.appendingPathComponent("trust.json")
+    }
+
     public var logsDir: URL {
         appSupportDir.appendingPathComponent("logs", isDirectory: true)
     }
@@ -204,14 +209,6 @@ public struct AppPaths: Sendable {
 
     public static func noteCleanPNGURL(forMainBlendPath mainBlendPath: String, noteId: UUID) -> URL {
         noteImagesDir(forMainBlendPath: mainBlendPath).appendingPathComponent("\(noteId.uuidString)-clean.png")
-    }
-
-    public static func rendersDir(forMainBlendPath mainBlendPath: String, customRendersFolder: String? = nil) -> URL {
-        if let custom = customRendersFolder?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            return URL(fileURLWithPath: custom, isDirectory: true)
-        }
-        let blendURL = URL(fileURLWithPath: mainBlendPath).standardizedFileURL
-        return blendURL.deletingLastPathComponent().appendingPathComponent("renders", isDirectory: true)
     }
 
     /// Resolves the per-film final delivery folder: `film.rendersFolder` if non-empty, else `<film.folder>/renders`.

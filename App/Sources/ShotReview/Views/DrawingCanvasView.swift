@@ -119,11 +119,11 @@ struct DrawingCanvasView: View {
     static func swiftUIColor(for color: DrawingColor) -> Color {
         switch color {
         case .accent:
-            Color(nsColor: NSColor(hex: 0xFFA35C, alpha: 1))
+            BrandChrome.Drawing.accent
         case .white:
-            Color.white
+            BrandChrome.Drawing.white
         case .red:
-            Color(nsColor: NSColor(hex: 0xFF3B30, alpha: 1))
+            BrandChrome.Drawing.red
         }
     }
 
@@ -135,7 +135,7 @@ struct DrawingCanvasView: View {
         let lineWidth = max(2.5, min(size.width, size.height) * 0.0055)
         let backingWidth = lineWidth + max(2.0, lineWidth * 0.75)
         let color = swiftUIColor(for: shape.color)
-        let backing = Color.black.opacity(0.62)
+        let backing = BrandChrome.Drawing.backing
 
         switch shape.kind {
         case .pin:
@@ -181,7 +181,7 @@ struct DrawingCanvasView: View {
             if shape.color == .white {
                 context.stroke(
                     Path(ellipseIn: innerRect.insetBy(dx: -1.0, dy: -1.0)),
-                    with: .color(Color.black.opacity(0.75)),
+                    with: .color(BrandChrome.Drawing.labelBacking),
                     lineWidth: max(1.2, lineWidth * 0.35)
                 )
             }

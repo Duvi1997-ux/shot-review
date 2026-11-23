@@ -161,9 +161,22 @@ public struct BlenderProgressParser: Sendable {
 
     // MARK: - Line Matchers
 
+    // Compiled once: the parser sees every line Blender prints during a render.
+    private static let framePattern = try! NSRegularExpression(pattern: #"Fra:(-?\d+)"#)
+    private static let savedSingleQuotedPattern = try! NSRegularExpression(pattern: #"Saved:\s*'([^']+)'"#)
+    private static let savedDoubleQuotedPattern = try! NSRegularExpression(pattern: #"Saved:\s*"([^"]+)""#)
+    private static let samplePattern = try! NSRegularExpression(pattern: #"Sample\s+(\d+)\s*/\s*(\d+)"#)
+
+    /// The range of the first match of `regex` in `line`, like `range(of:options: .regularExpression)`.
+    private static func firstMatch(of regex: NSRegularExpression, in line: String) -> Range<String.Index>? {
+        let searchRange = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = regex.firstMatch(in: line, range: searchRange) else { return nil }
+        return Range(match.range, in: line)
+    }
+
     /// Extracts `N` from `Fra:<N>` (e.g. `Fra:12 Mem:45.2M ...`).
     public static func extractFrameNumber(from line: String) -> Int? {
-        guard let range = line.range(of: #"Fra:(-?\d+)"#, options: .regularExpression) else {
+        guard let range = firstMatch(of: framePattern, in: line) else {
             return nil
         }
         let token = line[range].dropFirst(4) // drop "Fra:"
@@ -172,7 +185,7 @@ public struct BlenderProgressParser: Sendable {
 
     /// Extracts `<path>` from `Saved: '<path>'` (or double-quoted variant).
     public static func extractSavedPath(from line: String) -> String? {
-        if let range = line.range(of: #"Saved:\s*'([^']+)'"#, options: .regularExpression) {
+        if let range = firstMatch(of: savedSingleQuotedPattern, in: line) {
             let match = String(line[range])
             if let firstQuote = match.firstIndex(of: "'"),
                let lastQuote = match.lastIndex(of: "'"),
@@ -180,7 +193,7 @@ public struct BlenderProgressParser: Sendable {
                 return String(match[match.index(after: firstQuote)..<lastQuote])
             }
         }
-        if let range = line.range(of: #"Saved:\s*"([^"]+)""#, options: .regularExpression) {
+        if let range = firstMatch(of: savedDoubleQuotedPattern, in: line) {
             let match = String(line[range])
             if let firstQuote = match.firstIndex(of: "\""),
                let lastQuote = match.lastIndex(of: "\""),
@@ -193,7 +206,7 @@ public struct BlenderProgressParser: Sendable {
 
     /// Extracts `(done, total)` from `Sample <done>/<total>`.
     public static func extractSampleProgress(from line: String) -> (Int, Int)? {
-        guard let range = line.range(of: #"Sample\s+(\d+)\s*/\s*(\d+)"#, options: .regularExpression) else {
+        guard let range = firstMatch(of: samplePattern, in: line) else {
             return nil
         }
         let slice = String(line[range])

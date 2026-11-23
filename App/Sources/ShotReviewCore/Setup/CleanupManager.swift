@@ -79,8 +79,51 @@ public struct CleanupResult: Equatable, Sendable {
 
 // MARK: - Safe Storage & Clean-Up Manager
 
+/// The one rule for which `.blend` snapshots stay in `.shotreview/<stem>/snapshots/`: the newest
+/// `keepNewest` by revision (the file name), then modification date, then name. Applied by the bridge
+/// client after each new snapshot and by Clean Up (which also spares snapshots unfinished jobs need).
+public enum SnapshotRetention {
+    public static let keepNewest = 3
+
+    /// The folder's `.blend` snapshots, newest first.
+    public static func newestFirst(in snapshotsDir: URL) -> [URL] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: snapshotsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        func modified(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        }
+        return urls
+            .filter { $0.pathExtension.lowercased() == "blend" }
+            .sorted { lhs, rhs in
+                let lhsRev = Int(lhs.deletingPathExtension().lastPathComponent)
+                let rhsRev = Int(rhs.deletingPathExtension().lastPathComponent)
+                if let l = lhsRev, let r = rhsRev, l != r {
+                    return l > r
+                }
+                let lDate = modified(lhs)
+                let rDate = modified(rhs)
+                if lDate != rDate {
+                    return lDate > rDate
+                }
+                return lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedDescending
+            }
+    }
+
+    /// Deletes every snapshot beyond the newest `keepNewest`.
+    public static func prune(in snapshotsDir: URL, keepNewest: Int = SnapshotRetention.keepNewest) {
+        for stale in newestFirst(in: snapshotsDir).dropFirst(keepNewest) {
+            try? FileManager.default.removeItem(at: stale)
+        }
+    }
+}
+
 public struct CleanupManager: Sendable {
-    public static let defaultRetainedSnapshots = 3
+    public static let defaultRetainedSnapshots = SnapshotRetention.keepNewest
 
     public let retainedSnapshots: Int
 
@@ -92,8 +135,8 @@ public struct CleanupManager: Sendable {
     ///
     /// Safety guarantees (SPEC §7, §13, §14):
     /// - Keeps the newest `retainedSnapshots` (default 3) snapshots in `snapshots/`.
-    /// - Protects every shot's current `previewRev` AND every `madeOnRev` referenced by any open
-    ///   (non-approved, non-wontfix) note so Before/After Check Fixes never loses its Before frame.
+    /// - Protects every shot's current `previewRev` AND every `madeOnRev` / `fixedInRev` referenced by
+    ///   any open (non-approved, non-wontfix, non-noted) note so Check Fixes keeps its Before and After frames.
     /// - Protects every shot's current `finalRev`.
     /// - Protects the revision folder (and snapshot) of every render job that has not completed yet:
     ///   queued, running and paused jobs always, and failed or cancelled jobs (which can be resumed)
@@ -125,8 +168,12 @@ public struct CleanupManager: Sendable {
                 protectedPreviewRevs[shot.id, default: []].insert(rev)
             }
         }
-        for note in notes where note.status != .approved && note.status != .wontfix {
+        // Open notes, and fixes Duvan hasn't approved yet (Check Fixes compares their frames).
+        for note in notes where note.status.isOpen || note.status == .fixed {
             protectedPreviewRevs[note.shotId, default: []].insert(note.madeOnRev)
+            if let fixedRev = note.fixedInRev {
+                protectedPreviewRevs[note.shotId, default: []].insert(fixedRev)
+            }
         }
 
         // Build protected final revisions per shot.
@@ -163,40 +210,17 @@ public struct CleanupManager: Sendable {
 
         // 1. Old snapshots beyond the newest 3 in `.shotreview/<stem>/snapshots/`.
         let snapshotsDir = AppPaths.snapshotsDir(forMainBlendPath: film.mainBlendPath)
-        if let snapURLs = try? fm.contentsOfDirectory(
-            at: snapshotsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .totalFileAllocatedSizeKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            let blendSnaps = snapURLs.filter { $0.pathExtension.lowercased() == "blend" }
-            let sortedNewestFirst = blendSnaps.sorted { lhs, rhs in
-                let lhsRev = Int(lhs.deletingPathExtension().lastPathComponent)
-                let rhsRev = Int(rhs.deletingPathExtension().lastPathComponent)
-                if let l = lhsRev, let r = rhsRev, l != r {
-                    return l > r
-                }
-                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if lDate != rDate {
-                    return lDate > rDate
-                }
-                return lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedDescending
-            }
-
-            if sortedNewestFirst.count > retainedSnapshots {
-                for oldSnap in sortedNewestFirst.dropFirst(retainedSnapshots)
-                where !protectedSnapshotPaths.contains(oldSnap.standardizedFileURL.path) {
-                    let size = Self.fileSizeBytes(at: oldSnap)
-                    items.append(
-                        CleanupItem(
-                            url: oldSnap,
-                            category: .oldSnapshot,
-                            sizeBytes: size,
-                            description: "Old snapshot \(oldSnap.lastPathComponent)"
-                        )
-                    )
-                }
-            }
+        let snapshots = SnapshotRetention.newestFirst(in: snapshotsDir)
+        for oldSnap in snapshots.dropFirst(retainedSnapshots)
+        where !protectedSnapshotPaths.contains(oldSnap.standardizedFileURL.path) {
+            items.append(
+                CleanupItem(
+                    url: oldSnap,
+                    category: .oldSnapshot,
+                    sizeBytes: Self.fileSizeBytes(at: oldSnap),
+                    description: "Old snapshot \(oldSnap.lastPathComponent)"
+                )
+            )
         }
 
         // 2. Old preview revision folders (`previews/<shotId>/<rev>/`).

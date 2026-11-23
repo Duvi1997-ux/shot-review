@@ -13,3 +13,4 @@ Tools/real-film-tests/
 Tools/real-film-detection/
 *.xcworkspace/xcuserdata/
 *.xcodeproj/xcuserdata/
+*.blend1

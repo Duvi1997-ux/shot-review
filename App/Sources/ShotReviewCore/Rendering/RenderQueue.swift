@@ -296,11 +296,7 @@ public struct BlenderRenderExecutor: RenderExecutor, Sendable {
             process.executableURL = URL(fileURLWithPath: command.executablePath)
             process.arguments = command.arguments
 
-            var env = ProcessInfo.processInfo.environment
-            if env["TMPDIR"] == nil || env["TMPDIR"]?.isEmpty == true {
-                env["TMPDIR"] = "/tmp"
-            }
-            process.environment = env
+            process.environment = ProcessRunner.blenderEnvironment()
 
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -366,6 +362,9 @@ public struct ShotRenderedEvent: Sendable {
     public let outputMovPath: String
     public let finalExportPath: String?
     public let hasOtherPendingFinals: Bool
+    /// When the job was queued (its scene snapshot is taken right before), so a render
+    /// only counts as showing a fix that was made before it was queued.
+    public let jobCreatedAt: Date
 
     public init(
         filmId: UUID,
@@ -374,7 +373,8 @@ public struct ShotRenderedEvent: Sendable {
         revision: Int,
         outputMovPath: String,
         finalExportPath: String? = nil,
-        hasOtherPendingFinals: Bool = false
+        hasOtherPendingFinals: Bool = false,
+        jobCreatedAt: Date = .distantPast
     ) {
         self.filmId = filmId
         self.shotId = shotId
@@ -383,6 +383,7 @@ public struct ShotRenderedEvent: Sendable {
         self.outputMovPath = outputMovPath
         self.finalExportPath = finalExportPath
         self.hasOtherPendingFinals = hasOtherPendingFinals
+        self.jobCreatedAt = jobCreatedAt
     }
 }
 
@@ -921,7 +922,8 @@ public actor RenderQueue {
                     revision: job.revision,
                     outputMovPath: movURL.path,
                     finalExportPath: finalExportPath,
-                    hasOtherPendingFinals: hasOtherPendingFinals
+                    hasOtherPendingFinals: hasOtherPendingFinals,
+                    jobCreatedAt: job.createdAt
                 )
             )
 
@@ -978,10 +980,12 @@ public actor RenderQueue {
         jobs[idx].currentFrame = update.snapshot.currentFrame
         jobs[idx].etaSeconds = update.snapshot.etaSeconds
 
+        // Progress ticks are only broadcast; `jobs.json` is written on status changes (P3). A job
+        // that was running when the app quit is resumed from the frames already on disk, so the
+        // frame counters don't need to be saved on every tick.
         let now = Date()
         if update.savedPath != nil || now.timeIntervalSince(lastProgressBroadcastAt) >= 0.25 {
             lastProgressBroadcastAt = now
-            persistJobs()
             notifyJobsUpdated()
         }
     }
@@ -1026,7 +1030,11 @@ public actor RenderQueue {
         activeParser = nil
     }
 
+    /// How many times `jobs.json` was written (tests check it isn't written on progress ticks).
+    private(set) var jobsSaveCount = 0
+
     private func persistJobs() {
+        jobsSaveCount += 1
         try? store.saveJobs(jobs)
     }
 

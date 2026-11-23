@@ -659,9 +659,7 @@ public enum NoteImageCompositor {
     // MARK: - ImageIO Helpers
 
     private static func loadCGImage(from url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+        guard let image = ImageFileLoader.image(at: url) else {
             throw NoteImageCompositorError.unreadableImage(url)
         }
         return image

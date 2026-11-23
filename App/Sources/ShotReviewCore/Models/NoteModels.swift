@@ -9,6 +9,8 @@ public enum NoteStatus: String, Codable, CaseIterable, Equatable, Hashable, Send
     case reopened
     case question
     case wontfix
+    /// Claude read a note that needs no change (praise, an FYI) and said thanks.
+    case noted
 }
 
 public enum DrawingShapeKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
@@ -89,6 +91,13 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var sentAt: Date?
     public var fixedAt: Date?
     public var changedDatablocks: [String]?
+    /// `true` for a note that came with a `.shotreview` folder from somewhere else (or was edited
+    /// outside Shot Review): it is not sent or shown to Claude until Duvan confirms it (S1).
+    /// Worked out by the hub every time notes are loaded; a stored value is never trusted.
+    public var imported: Bool?
+    /// `true` once `fixedInRev` was recorded from the preview render that shows the fix. Older
+    /// builds stored the film revision at fix time instead, which is cleared on load (B8).
+    public var fixedInRevRendered: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -105,7 +114,9 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         createdAt: Date = Date(),
         sentAt: Date? = nil,
         fixedAt: Date? = nil,
-        changedDatablocks: [String]? = nil
+        changedDatablocks: [String]? = nil,
+        imported: Bool? = nil,
+        fixedInRevRendered: Bool? = nil
     ) {
         self.id = id
         self.shotId = shotId
@@ -122,5 +133,56 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.sentAt = sentAt
         self.fixedAt = fixedAt
         self.changedDatablocks = changedDatablocks
+        self.imported = imported
+        self.fixedInRevRendered = fixedInRevRendered
+    }
+}
+
+// MARK: - Note State Rules Shared by the App
+
+extension NoteStatus {
+    /// Still being worked on by Duvan or Claude: draft, sent, working, reopened or a question.
+    /// Drives the Open tab and the open-note counts.
+    public var isOpen: Bool {
+        switch self {
+        case .draft, .sent, .working, .reopened, .question:
+            true
+        case .fixed, .approved, .wontfix, .noted:
+            false
+        }
+    }
+
+    /// Not sent to Claude yet: a draft, or a note Duvan reopened.
+    public var isUnsent: Bool {
+        self == .draft || self == .reopened
+    }
+
+    /// Statuses Claude has closed that Duvan can send back with Reopen (B18): a fix he doesn't
+    /// accept, and a note Claude wrongly treated as needing no change (Noted) or won't fix.
+    public var canBeReopened: Bool {
+        switch self {
+        case .fixed, .noted, .wontfix:
+            true
+        default:
+            false
+        }
+    }
+}
+
+extension Note {
+    /// `true` for an imported note Duvan hasn't confirmed yet (S1).
+    public var isUnconfirmedImport: Bool {
+        imported == true
+    }
+
+    /// A note the next Send to Claude will deliver: a draft or reopened note of Duvan's own.
+    /// Unconfirmed imports never count; the hub's `sendNotes` skips them too (S1).
+    public var isAwaitingSend: Bool {
+        status.isUnsent && !isUnconfirmedImport
+    }
+
+    /// Whether Duvan can reopen this note from the app (B18).
+    public var canBeReopened: Bool {
+        status.canBeReopened && !isUnconfirmedImport
     }
 }

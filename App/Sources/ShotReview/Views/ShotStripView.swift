@@ -3,8 +3,9 @@ import SwiftUI
 
 struct ShotStripView: View {
     let film: Film
-    let activeShotId: UUID?
-    let currentLocation: FilmFrameLocation?
+    /// Read here (and in `SplitAtPlayheadButton`), not by the film screen, so playback only
+    /// redraws what shows the playhead (P1). `currentShotId` changes only between shots.
+    let playerController: PlayerController
     let jobs: [RenderJob]
     let onSelectShot: (Shot) -> Void
     let onRerenderPreview: (Shot) -> Void
@@ -27,8 +28,7 @@ struct ShotStripView: View {
             LazyHStack(spacing: Brand.Space.s12) {
                 ForEach(orderedShots) { shot in
                     let activeJob = runningOrQueuedJob(for: shot.id)
-                    let isSelected = activeShotId == shot.id
-                    let canSplitHere = canSplit(shot: shot)
+                    let isSelected = playerController.currentShotId == shot.id
 
                     ShotTileView(
                         film: film,
@@ -65,12 +65,12 @@ struct ShotStripView: View {
                             Label("Rename…", systemImage: "pencil")
                         }
 
-                        if let splitFrame = canSplitHere {
-                            Button {
-                                onSplitShot(shot, splitFrame)
-                            } label: {
-                                Label("Split at Playhead (f \(splitFrame))", systemImage: "scissors")
-                            }
+                        if isSelected {
+                            SplitAtPlayheadButton(
+                                shot: shot,
+                                playerController: playerController,
+                                onSplit: { frame in onSplitShot(shot, frame) }
+                            )
                         }
 
                         Button {
@@ -116,8 +116,17 @@ struct ShotStripView: View {
         return jobs.first(where: { $0.filmId == film.id && $0.shotId == shotId && $0.status == .queued })
     }
 
-    private func canSplit(shot: Shot) -> Int? {
-        guard let loc = currentLocation,
+}
+
+/// "Split at Playhead" for the shot under the playhead. Its own view, so only it follows the
+/// playhead frame by frame (P1).
+private struct SplitAtPlayheadButton: View {
+    let shot: Shot
+    let playerController: PlayerController
+    let onSplit: (Int) -> Void
+
+    private var splitFrame: Int? {
+        guard let loc = playerController.currentLocation,
               loc.shotId == shot.id,
               loc.blendFrame > shot.frameStart,
               loc.blendFrame <= shot.frameEnd
@@ -125,6 +134,16 @@ struct ShotStripView: View {
             return nil
         }
         return loc.blendFrame
+    }
+
+    var body: some View {
+        if let splitFrame {
+            Button {
+                onSplit(splitFrame)
+            } label: {
+                Label("Split at Playhead (f \(splitFrame))", systemImage: "scissors")
+            }
+        }
     }
 }
 
@@ -153,6 +172,8 @@ private struct ShotTileView: View {
                         BrandChrome.fieldShape()
                             .strokeBorder(Brand.Colors.line, lineWidth: 1)
                     )
+                    // A turned-off shot dims its picture once; its name stays readable (text2).
+                    .opacity(shot.enabled ? 1.0 : 0.45)
 
                     ShotStateBadge(shot: shot, activeJob: activeJob)
                         .padding(6)
@@ -162,7 +183,7 @@ private struct ShotTileView: View {
                 HStack(alignment: .firstTextBaseline, spacing: Brand.Space.s4) {
                     Text(shot.name)
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(shot.enabled ? Brand.Colors.text : Brand.Colors.text3)
+                        .foregroundStyle(shot.enabled ? Brand.Colors.text : Brand.Colors.text2)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -175,20 +196,21 @@ private struct ShotTileView: View {
             .padding(Brand.Space.s8)
             .frame(width: 180)
             .background(
-                BrandChrome.panelShape()
+                BrandChrome.rowShape()
                     .fill(isSelected ? Brand.Colors.accentSoft : Brand.Colors.surface)
             )
             .overlay(
-                BrandChrome.panelShape()
+                BrandChrome.rowShape()
                     .strokeBorder(
                         isSelected ? Brand.Colors.accent : Brand.Colors.line,
                         lineWidth: isSelected ? 1.5 : 1
                     )
             )
-            .opacity(shot.enabled ? 1.0 : 0.5)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(shot.name), \(shot.frameCount) frames")
+        .accessibilityLabel(shot.enabled
+            ? "\(shot.name), \(shot.frameCount) frames"
+            : "\(shot.name), \(shot.frameCount) frames, turned off")
     }
 }
 
@@ -200,7 +222,7 @@ private struct ShotStateBadge: View {
 
     var body: some View {
         if let activeJob, activeJob.status == .running {
-            HStack(spacing: 4) {
+            HStack(spacing: Brand.Space.s4) {
                 ProgressView(value: activeJob.progress)
                     .progressViewStyle(.circular)
                     .controlSize(.mini)
@@ -209,12 +231,11 @@ private struct ShotStateBadge: View {
                     .font(Brand.Font.mono(10, weight: .semibold))
                     .foregroundStyle(Brand.Colors.text)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(BrandChrome.Inset.overlayBadge)
             .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.85)))
             .overlay(BrandChrome.badgeShape().strokeBorder(Brand.Colors.accent.opacity(0.6), lineWidth: 1))
         } else if let activeJob, activeJob.status == .queued {
-            HStack(spacing: 4) {
+            HStack(spacing: Brand.Space.s4) {
                 Image(systemName: "clock")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Brand.Colors.text2)
@@ -222,46 +243,44 @@ private struct ShotStateBadge: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(Brand.Colors.text2)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(BrandChrome.Inset.overlayBadge)
             .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.85)))
         } else if !shot.enabled {
             Text("Off")
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(Brand.Colors.text3)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
+                .foregroundStyle(Brand.Colors.text2)
+                .padding(BrandChrome.Inset.overlayBadge)
                 .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.85)))
         } else if let finalRev = shot.finalRev, !shot.dirtyFinal {
             HStack(spacing: 3) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 10))
-                    .foregroundStyle(Color.green)
+                    .foregroundStyle(BrandChrome.Status.success)
                 Text("Final v\(finalRev)")
                     .font(Brand.Font.mono(10, weight: .semibold))
                     .foregroundStyle(Brand.Colors.text)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(BrandChrome.Inset.overlayBadge)
             .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.85)))
         } else if shot.finalRev != nil && shot.dirtyFinal {
-            HStack(spacing: 4) {
+            HStack(spacing: Brand.Space.s4) {
                 Circle()
                     .fill(Brand.Colors.accent)
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Text("Final outdated")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(Brand.Colors.text)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(BrandChrome.Inset.overlayBadge)
             .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.85)))
         } else if shot.previewRev != nil && !shot.dirtyPreview {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.green.opacity(0.9))
+                .foregroundStyle(BrandChrome.Status.success)
                 .padding(3)
                 .background(Circle().fill(Brand.Colors.bg.opacity(0.8)))
+                .accessibilityLabel("Preview up to date")
         } else {
             // Dirty / needs preview
             Circle()
@@ -270,6 +289,7 @@ private struct ShotStateBadge: View {
                 .padding(5)
                 .background(Circle().fill(Brand.Colors.bg.opacity(0.85)))
                 .help(shot.dirtyReason ?? "Needs preview")
+                .accessibilityLabel(shot.dirtyReason ?? "Needs preview")
         }
     }
 }
@@ -297,7 +317,7 @@ private struct RenameShotSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel", action: onCancel)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .buttonStyle(BrandGlassCapsuleButtonStyle())
                     .keyboardShortcut(.cancelAction)
 
                 Button("Rename") {

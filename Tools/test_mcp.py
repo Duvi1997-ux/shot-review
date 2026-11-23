@@ -395,6 +395,10 @@ def run_sandbox_tests(binary: Path, repo_root: Path, with_blender: bool = False)
             "questions": [],
         }
         (film_data_dir / "channel.json").write_text(json.dumps(channel_obj, indent=2))
+        # The note above was written by hand, not by the hub. Dropping the hub's trust
+        # record makes it treat this sandbox film as the user's own on next load
+        # (first-run migration), instead of flagging the note as imported (S1).
+        (data_dir / "trust.json").unlink(missing_ok=True)
 
         # 4. Stdio session 2: shot_wait (inline image) + shot_note_update + shot_ask + timeout
         client2 = MCPStdioClient([str(binary), "--in-process-hub"], env=env)

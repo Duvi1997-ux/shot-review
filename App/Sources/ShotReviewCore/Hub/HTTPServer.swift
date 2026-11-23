@@ -127,19 +127,37 @@ public enum HTTPServerError: Error, LocalizedError, Sendable {
 
 public final class HTTPServer: @unchecked Sendable {
     public typealias Handler = @Sendable (HTTPRequest) async -> HTTPResponse
+    /// Decides from the headers alone (lower-cased names) whether a request may be served; checked
+    /// before any body is read, so an unauthenticated client can't make the hub buffer data (S3).
+    public typealias HeaderAuthorizer = @Sendable (_ headers: [String: String]) -> Bool
 
     private let portRange: ClosedRange<UInt16>
     private let handler: Handler
+    private let authorizeHeaders: HeaderAuthorizer?
+    private let requestTimeout: TimeInterval
     private let queue = DispatchQueue(label: "com.duvanprieto.shotreview.httpserver", qos: .userInitiated)
     private let stateLock = OSAllocatedUnfairLock()
     private var listener: NWListener?
     private var boundPort: UInt16?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
 
-    private static let maxRequestBodyBytes = 64 * 1024 * 1024
+    /// Largest request body the hub accepts. Hub bodies are small JSON (notes with drawings, code
+    /// for Blender, questions); 8 MB leaves plenty of room.
+    public static let maxRequestBodyBytes = 8 * 1024 * 1024
 
-    public init(portRange: ClosedRange<UInt16> = 7790...7799, handler: @escaping Handler) {
+    /// - Parameters:
+    ///   - authorizeHeaders: optional early check on the request headers (the bearer token).
+    ///   - requestTimeout: a connection that hasn't sent a complete request within this many
+    ///     seconds is closed (slow or idle clients can't hold connections open).
+    public init(
+        portRange: ClosedRange<UInt16> = 7790...7799,
+        requestTimeout: TimeInterval = 30,
+        authorizeHeaders: HeaderAuthorizer? = nil,
+        handler: @escaping Handler
+    ) {
         self.portRange = portRange
+        self.requestTimeout = requestTimeout
+        self.authorizeHeaders = authorizeHeaders
         self.handler = handler
     }
 
@@ -259,7 +277,15 @@ public final class HTTPServer: @unchecked Sendable {
         }
 
         connection.start(queue: queue)
-        receiveLoop(connection: connection, buffer: Data())
+
+        // Close the connection if a full request doesn't arrive in time (S3). Long-poll waits are
+        // not affected: the clock stops once the request has been read.
+        let requestReceived = OSAllocatedUnfairLock(initialState: false)
+        queue.asyncAfter(deadline: .now() + requestTimeout) { [weak connection] in
+            guard let connection, !requestReceived.withLock({ $0 }) else { return }
+            connection.cancel()
+        }
+        receiveLoop(connection: connection, buffer: Data(), requestReceived: requestReceived)
     }
 
     private func removeConnection(_ key: ObjectIdentifier) {
@@ -268,7 +294,11 @@ public final class HTTPServer: @unchecked Sendable {
         }
     }
 
-    private func receiveLoop(connection: NWConnection, buffer: Data) {
+    private func receiveLoop(
+        connection: NWConnection,
+        buffer: Data,
+        requestReceived: OSAllocatedUnfairLock<Bool>
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, isComplete, error in
             guard let self else { return }
 
@@ -277,8 +307,9 @@ public final class HTTPServer: @unchecked Sendable {
                 accumulated.append(chunk)
             }
 
-            switch Self.parseRequest(from: accumulated) {
+            switch Self.parseRequest(from: accumulated, authorizeHeaders: self.authorizeHeaders) {
             case .complete(let request):
+                requestReceived.withLock { $0 = true }
                 let handler = self.handler
                 Task {
                     let response = await handler(request)
@@ -292,9 +323,10 @@ public final class HTTPServer: @unchecked Sendable {
                         connection.cancel()
                     }
                 } else {
-                    self.receiveLoop(connection: connection, buffer: accumulated)
+                    self.receiveLoop(connection: connection, buffer: accumulated, requestReceived: requestReceived)
                 }
             case .invalid(let status, let message):
+                requestReceived.withLock { $0 = true }
                 self.send(response: .error(status: status, message: message), on: connection)
             }
         }
@@ -317,7 +349,7 @@ public final class HTTPServer: @unchecked Sendable {
 
     private static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
 
-    public static func parseRequest(from data: Data) -> ParseResult {
+    public static func parseRequest(from data: Data, authorizeHeaders: HeaderAuthorizer? = nil) -> ParseResult {
         guard let delimiterRange = data.range(of: headerDelimiter) else {
             if data.count > 65_536 {
                 return .invalid(status: 400, message: "HTTP headers too large")
@@ -351,6 +383,14 @@ public final class HTTPServer: @unchecked Sendable {
             if !name.isEmpty {
                 headers[name] = value
             }
+        }
+
+        // Reject before looking at (or waiting for) the body.
+        if let authorizeHeaders, !authorizeHeaders(headers) {
+            return .invalid(status: 401, message: "Unauthorized")
+        }
+        if headers["transfer-encoding"] != nil {
+            return .invalid(status: 400, message: "Chunked request bodies are not supported")
         }
 
         let contentLength: Int

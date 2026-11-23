@@ -202,6 +202,16 @@ public struct Shot: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var frameCount: Int {
         max(0, frameEnd - frameStart + 1)
     }
+
+    /// Changed since its last preview, or never previewed.
+    public var needsPreview: Bool {
+        dirtyPreview || previewRev == nil
+    }
+
+    /// Changed since its last final render, or never rendered as final.
+    public var needsFinal: Bool {
+        dirtyFinal || finalRev == nil
+    }
 }
 
 // MARK: - Film
@@ -314,6 +324,56 @@ public struct Film: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     public var totalFrames: Int {
         enabledShots.reduce(0) { $0 + $1.frameCount }
+    }
+
+    /// Every enabled shot has a final render (there is at least one), so the full film can be assembled.
+    public var canAssembleFinal: Bool {
+        let enabled = enabledShots
+        return !enabled.isEmpty && enabled.allSatisfy { $0.finalRev != nil }
+    }
+
+    /// Finds a film by id, main .blend path (as typed or with symlinks resolved), name,
+    /// .blend file name, or file stem, in that order. Shared by the hub and the MCP transport.
+    public static func match(_ identifier: String, in films: [Film]) -> Film? {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let uuid = UUID(uuidString: trimmed),
+           let byId = films.first(where: { $0.id == uuid }) {
+            return byId
+        }
+
+        let standardized = BridgeClient.normalizedPath(trimmed)
+        if let byPath = films.first(where: { BridgeClient.normalizedPath($0.mainBlendPath) == standardized }) {
+            return byPath
+        }
+
+        let resolved = BridgeClient.resolvedPath(trimmed)
+        if let byResolved = films.first(where: { BridgeClient.resolvedPath($0.mainBlendPath) == resolved }) {
+            return byResolved
+        }
+
+        let lower = trimmed.lowercased()
+        if let byName = films.first(where: { $0.name.lowercased() == lower }) {
+            return byName
+        }
+
+        let queryFilename = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        let queryStem = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent.lowercased()
+
+        if let byFilename = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).lastPathComponent.lowercased() == queryFilename
+        }) {
+            return byFilename
+        }
+
+        if let byStem = films.first(where: {
+            URL(fileURLWithPath: $0.mainBlendPath).deletingPathExtension().lastPathComponent.lowercased() == queryStem
+        }) {
+            return byStem
+        }
+
+        return nil
     }
 }
 

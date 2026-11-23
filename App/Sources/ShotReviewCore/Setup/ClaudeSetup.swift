@@ -357,12 +357,15 @@ public struct ClaudeSetup: Sendable {
         let fm = FileManager.default
         let targetURL = env.claudeJSONURL
         var backupURL: URL?
+        // ~/.claude.json can hold API keys and OAuth state: the backup and the new file are only
+        // readable by Duvan (0600, or the original's mode if that is stricter) (S2).
+        let privateMode = Self.privateFileMode(forExisting: targetURL)
 
         if fm.fileExists(atPath: targetURL.path) {
             do {
                 let bURL = makeBackupURL(for: targetURL)
                 let originalData = try Data(contentsOf: targetURL)
-                try AtomicStore.writeAtomic(data: originalData, to: bURL)
+                try AtomicStore.writeAtomic(data: originalData, to: bURL, permissions: privateMode)
                 backupURL = bURL
             } catch {
                 let warn = SetupCheckStatus(
@@ -426,7 +429,7 @@ public struct ClaudeSetup: Sendable {
                 options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             )
             encoded.append(0x0A) // trailing newline
-            try AtomicStore.writeAtomic(data: encoded, to: targetURL)
+            try AtomicStore.writeAtomic(data: encoded, to: targetURL, permissions: privateMode)
         } catch {
             let warn = SetupCheckStatus(
                 state: .warning,
@@ -476,6 +479,18 @@ public struct ClaudeSetup: Sendable {
             }
         }
         return nil
+    }
+
+    /// `0600`, narrowed further to the existing file's mode when that is stricter (e.g. `0400`).
+    static func privateFileMode(forExisting url: URL) -> Int {
+        let ownerReadWrite = 0o600
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let existing = (attributes[.posixPermissions] as? NSNumber)?.intValue
+        else {
+            return ownerReadWrite
+        }
+        let narrowed = existing & ownerReadWrite
+        return narrowed == 0 ? ownerReadWrite : narrowed
     }
 
     private func makeBackupURL(for targetURL: URL) -> URL {
@@ -682,6 +697,15 @@ public struct ClaudeSetup: Sendable {
         let hasManifest = fm.fileExists(atPath: manifestFile.path)
 
         if hasInit && hasManifest {
+            let installedVersion = Self.manifestVersion(at: manifestFile)
+            // Only an older add-on needs an update; a newer one is never "updated" to an older one (B16).
+            if let installedVersion,
+               Self.compareVersions(installedVersion, ShotReviewInfo.bridgeVersion) == .orderedAscending {
+                return SetupCheckStatus(
+                    state: .needsUpdate,
+                    detail: "Version \(installedVersion) is installed; this app needs \(ShotReviewInfo.bridgeVersion). Reinstall, then restart Blender."
+                )
+            }
             return SetupCheckStatus(
                 state: .installed,
                 detail: "Installed for Blender \(majorMinor) (\(addonDir.path))."
@@ -699,6 +723,59 @@ public struct ClaudeSetup: Sendable {
             state: .missing,
             detail: "Not installed for Blender \(majorMinor)."
         )
+    }
+
+    /// The top-level `version = "x.y.z"` line of an extension's `blender_manifest.toml`.
+    /// Handles CRLF line endings, `# comments`, single or double quotes, and stops at the first
+    /// `[table]` (a `version` key there belongs to something else).
+    public static func manifestVersion(at url: URL) -> String? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return manifestVersion(fromTOML: text)
+    }
+
+    public static func manifestVersion(fromTOML text: String) -> String? {
+        for rawLine in text.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("[") { break }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard key == "version" else { continue }
+            line = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+
+            let value: String
+            if let quote = line.first, quote == "\"" || quote == "'" {
+                // A quoted string: everything up to the closing quote (a '#' inside is kept).
+                let rest = line.dropFirst()
+                guard let close = rest.firstIndex(of: quote) else { return nil }
+                value = String(rest[..<close])
+            } else {
+                // Unquoted (not valid TOML, but be lenient): cut at a comment.
+                value = String(line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    /// Compares dotted versions numerically (`1.10.0` > `1.9.2`, `1.2` == `1.2.0`). A pre-release
+    /// or build suffix (`1.2.0-beta`, `1.2.0+3`) is ignored on each part.
+    public static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func parts(_ version: String) -> [Int] {
+            let core = version.trimmingCharacters(in: .whitespaces)
+                .split(whereSeparator: { $0 == "-" || $0 == "+" }).first.map(String.init) ?? ""
+            return core.split(separator: ".").map { component in
+                Int(component.prefix(while: \.isNumber)) ?? 0
+            }
+        }
+        let a = parts(lhs)
+        let b = parts(rhs)
+        for idx in 0..<max(a.count, b.count) {
+            let x = idx < a.count ? a[idx] : 0
+            let y = idx < b.count ? b[idx] : 0
+            if x != y { return x < y ? .orderedAscending : .orderedDescending }
+        }
+        return .orderedSame
     }
 
     public func installBlenderAddon() async -> SetupActionResult {
@@ -804,84 +881,17 @@ public struct ClaudeSetup: Sendable {
         return "\(parts[0]).\(parts[1])"
     }
 
-    private struct ProcessOutput {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
-    }
-
-    /// Runs a child process, draining stdout and stderr at the same time (so a chatty child can never
-    /// block on a full pipe) and terminating it after `timeoutSeconds`.
+    /// Runs a setup command, blocking until it ends or `timeoutSeconds` pass. A command that can't
+    /// be started comes back as exit code -1 with the reason in `stderr`.
     private func runProcess(
         executable: String,
         arguments: [String],
         timeoutSeconds: TimeInterval = 120
-    ) -> ProcessOutput {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-
+    ) -> ProcessRunner.Output {
         do {
-            try process.run()
+            return try ProcessRunner.runBlocking(executable: executable, arguments: arguments, timeout: timeoutSeconds)
         } catch {
-            return ProcessOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+            return ProcessRunner.Output(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
-
-        let outBox = PipeDataBox()
-        let errBox = PipeDataBox()
-        let readers = DispatchGroup()
-        for (pipe, box) in [(outPipe, outBox), (errPipe, errBox)] {
-            readers.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.set(pipe.fileHandleForReading.readDataToEndOfFile())
-                readers.leave()
-            }
-        }
-
-        var timedOut = false
-        if exited.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            timedOut = true
-            process.terminate()
-            if exited.wait(timeout: .now() + 5) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = exited.wait(timeout: .now() + 2)
-            }
-        }
-        // A grandchild could keep the pipes open; don't wait on them forever.
-        _ = readers.wait(timeout: .now() + 5)
-
-        var stderr = String(data: errBox.get(), encoding: .utf8) ?? ""
-        if timedOut {
-            stderr += (stderr.isEmpty ? "" : "\n") + "Timed out after \(Int(timeoutSeconds)) s."
-        }
-        return ProcessOutput(
-            exitCode: timedOut ? -2 : process.terminationStatus,
-            stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
-            stderr: stderr
-        )
-    }
-}
-
-/// Thread-safe holder for data read from a pipe on a background queue.
-private final class PipeDataBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-
-    func set(_ newData: Data) {
-        lock.lock(); defer { lock.unlock() }
-        data = newData
-    }
-
-    func get() -> Data {
-        lock.lock(); defer { lock.unlock() }
-        return data
     }
 }

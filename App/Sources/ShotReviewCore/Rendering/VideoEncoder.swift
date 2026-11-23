@@ -223,6 +223,18 @@ public struct ShotTimelineMap: Equatable, Sendable {
         return max(0, min(totalFrames - 1, rawIndex))
     }
 
+    /// The frame the player is actually showing at `time`: a frame stays on screen from its own
+    /// start time until the next frame starts, so this rounds down (B10). A sliver of tolerance
+    /// absorbs timescale conversion (a frame start that arrives as 4.9999 frames is frame 5).
+    public func displayedFilmFrame(forTime time: CMTime) -> Int {
+        guard totalFrames > 0, time.isValid, !time.isIndefinite, time.isNumeric else { return 0 }
+        let dur = frameRate.frameDuration
+        guard dur.value > 0, dur.timescale > 0 else { return 0 }
+        let frames = time.seconds / (Double(dur.value) / Double(dur.timescale))
+        let index = Int((frames + 0.001).rounded(.down))
+        return max(0, min(totalFrames - 1, index))
+    }
+
     public func location(forFilmFrame filmFrame: Int) -> FilmFrameLocation? {
         guard totalFrames > 0, !entries.isEmpty else { return nil }
         let clamped = max(0, min(totalFrames - 1, filmFrame))
@@ -343,7 +355,7 @@ public enum VideoEncoder {
         }
 
         try await Task.detached(priority: .userInitiated) {
-            try Self.encodePNGSequenceSync(
+            try await Self.encodePNGSequenceDetached(
                 pngURLs: pngURLs,
                 outputURL: outputURL,
                 frameRate: frameRate,
@@ -352,112 +364,39 @@ public enum VideoEncoder {
         }.value
     }
 
-    private static func encodePNGSequenceSync(
+    private static func encodePNGSequenceDetached(
         pngURLs: [URL],
         outputURL: URL,
         frameRate: RationalFrameRate,
         codec: VideoCodec
-    ) throws {
-        let fm = FileManager.default
+    ) async throws {
         let firstImage = try loadCGImage(from: pngURLs[0])
         let width = firstImage.width
         let height = firstImage.height
-        let frameDuration = frameRate.frameDuration
-
-        let parentDir = outputURL.deletingLastPathComponent()
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
-        let tmpURL = parentDir.appendingPathComponent(".\(outputURL.lastPathComponent).\(UUID().uuidString).tmp.mov")
-        defer {
-            if fm.fileExists(atPath: tmpURL.path) {
-                try? fm.removeItem(at: tmpURL)
-            }
-        }
-
-        let writer: AVAssetWriter
-        do {
-            writer = try AVAssetWriter(outputURL: tmpURL, fileType: .mov)
-        } catch {
-            throw VideoEncoderError.writerInitializationFailed(error.localizedDescription)
-        }
-        writer.movieTimeScale = frameDuration.timescale
-
-        let outputSettings = makeVideoOutputSettings(
+        let movie = try MovieFileWriter(
+            outputURL: outputURL,
             width: width,
             height: height,
             frameRate: frameRate,
-            codec: codec
+            codec: codec,
+            cannotAddInputMessage: "Cannot add video input to AVAssetWriter."
         )
-        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
-        writerInput.expectsMediaDataInRealTime = false
-        writerInput.mediaTimeScale = frameDuration.timescale
-
-        let pixelAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: writerInput,
-            sourcePixelBufferAttributes: pixelAttributes
-        )
-
-        guard writer.canAdd(writerInput) else {
-            throw VideoEncoderError.writerInitializationFailed("Cannot add video input to AVAssetWriter.")
-        }
-        writer.add(writerInput)
-
-        guard writer.startWriting() else {
-            throw VideoEncoderError.writerInitializationFailed(
-                writer.error?.localizedDescription ?? "Unknown startWriting error"
-            )
-        }
-        writer.startSession(atSourceTime: .zero)
+        defer { movie.discardTemporaryFile() }
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-
         for (index, pngURL) in pngURLs.enumerated() {
-            try waitForInputReady(writerInput)
+            try await movie.waitUntilReady()
             let cgImage = index == 0 ? firstImage : try loadCGImage(from: pngURL)
             let pixelBuffer = try makePixelBuffer(
                 from: cgImage,
                 width: width,
                 height: height,
                 colorSpace: colorSpace,
-                pool: adaptor.pixelBufferPool
+                pool: movie.adaptor.pixelBufferPool
             )
-            let pts = CMTime(value: Int64(index) * frameDuration.value, timescale: frameDuration.timescale)
-            if !adaptor.append(pixelBuffer, withPresentationTime: pts) {
-                throw VideoEncoderError.appendFrameFailed(
-                    index,
-                    writer.error?.localizedDescription ?? "Unknown append error"
-                )
-            }
+            try movie.append(pixelBuffer, frameIndex: index)
         }
-
-        writerInput.markAsFinished()
-        let endTime = CMTime(value: Int64(pngURLs.count) * frameDuration.value, timescale: frameDuration.timescale)
-        writer.endSession(atSourceTime: endTime)
-
-        let finishSem = DispatchSemaphore(value: 0)
-        writer.finishWriting {
-            finishSem.signal()
-        }
-        finishSem.wait()
-
-        guard writer.status == .completed else {
-            throw VideoEncoderError.finishWritingFailed(
-                writer.error?.localizedDescription ?? "Writer status: \(writer.status.rawValue)"
-            )
-        }
-
-        if fm.fileExists(atPath: outputURL.path) {
-            _ = try fm.replaceItemAt(outputURL, withItemAt: tmpURL)
-        } else {
-            try fm.moveItem(at: tmpURL, to: outputURL)
-        }
+        try await movie.finish(frameCount: pngURLs.count)
     }
 
     /// Builds an `AVMutableComposition` stitching enabled shots' `.mov` files back to back
@@ -567,7 +506,7 @@ public enum VideoEncoder {
         let height = max(2, Int(naturalSize.height.rounded()))
 
         try await Task.detached(priority: .userInitiated) {
-            try Self.exportStitchedFilmSync(
+            try await Self.exportStitchedFilmDetached(
                 sources: sources,
                 outputURL: outputURL,
                 width: width,
@@ -578,67 +517,23 @@ public enum VideoEncoder {
         }.value
     }
 
-    private static func exportStitchedFilmSync(
+    private static func exportStitchedFilmDetached(
         sources: [(asset: AVURLAsset, track: AVAssetTrack, url: URL)],
         outputURL: URL,
         width: Int,
         height: Int,
         frameRate: RationalFrameRate,
         codec: VideoCodec
-    ) throws {
-        let fm = FileManager.default
-        let frameDuration = frameRate.frameDuration
-        let parentDir = outputURL.deletingLastPathComponent()
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
-        let tmpURL = parentDir.appendingPathComponent(".\(outputURL.lastPathComponent).\(UUID().uuidString).tmp.mov")
-        defer {
-            if fm.fileExists(atPath: tmpURL.path) {
-                try? fm.removeItem(at: tmpURL)
-            }
-        }
-
-        let writer: AVAssetWriter
-        do {
-            writer = try AVAssetWriter(outputURL: tmpURL, fileType: .mov)
-        } catch {
-            throw VideoEncoderError.writerInitializationFailed(error.localizedDescription)
-        }
-        writer.movieTimeScale = frameDuration.timescale
-
-        let outputSettings = makeVideoOutputSettings(
+    ) async throws {
+        let movie = try MovieFileWriter(
+            outputURL: outputURL,
             width: width,
             height: height,
             frameRate: frameRate,
-            codec: codec
+            codec: codec,
+            cannotAddInputMessage: "Cannot add stitched video input."
         )
-        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
-        writerInput.expectsMediaDataInRealTime = false
-        writerInput.mediaTimeScale = frameDuration.timescale
-
-        let pixelAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: writerInput,
-            sourcePixelBufferAttributes: pixelAttributes
-        )
-
-        guard writer.canAdd(writerInput) else {
-            throw VideoEncoderError.writerInitializationFailed("Cannot add stitched video input.")
-        }
-        writer.add(writerInput)
-
-        guard writer.startWriting() else {
-            throw VideoEncoderError.writerInitializationFailed(
-                writer.error?.localizedDescription ?? "Unknown startWriting error"
-            )
-        }
-        writer.startSession(atSourceTime: .zero)
+        defer { movie.discardTemporaryFile() }
 
         var frameIndex = 0
         for source in sources {
@@ -671,14 +566,8 @@ public enum VideoEncoder {
                 guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
                     continue
                 }
-                try waitForInputReady(writerInput)
-                let pts = CMTime(value: Int64(frameIndex) * frameDuration.value, timescale: frameDuration.timescale)
-                if !adaptor.append(imageBuffer, withPresentationTime: pts) {
-                    throw VideoEncoderError.appendFrameFailed(
-                        frameIndex,
-                        writer.error?.localizedDescription ?? "Unknown append error"
-                    )
-                }
+                try await movie.waitUntilReady()
+                try movie.append(imageBuffer, frameIndex: frameIndex)
                 frameIndex += 1
             }
 
@@ -689,27 +578,7 @@ public enum VideoEncoder {
             }
         }
 
-        writerInput.markAsFinished()
-        let endTime = CMTime(value: Int64(frameIndex) * frameDuration.value, timescale: frameDuration.timescale)
-        writer.endSession(atSourceTime: endTime)
-
-        let finishSem = DispatchSemaphore(value: 0)
-        writer.finishWriting {
-            finishSem.signal()
-        }
-        finishSem.wait()
-
-        guard writer.status == .completed else {
-            throw VideoEncoderError.finishWritingFailed(
-                writer.error?.localizedDescription ?? "Writer status: \(writer.status.rawValue)"
-            )
-        }
-
-        if fm.fileExists(atPath: outputURL.path) {
-            _ = try fm.replaceItemAt(outputURL, withItemAt: tmpURL)
-        } else {
-            try fm.moveItem(at: tmpURL, to: outputURL)
-        }
+        try await movie.finish(frameCount: frameIndex)
     }
 
     // MARK: - Synthetic Frame Helper (Deterministic Testing & Verification)
@@ -773,7 +642,7 @@ public enum VideoEncoder {
 
     // MARK: - Private AVFoundation Helpers
 
-    private static func makeVideoOutputSettings(
+    fileprivate static func makeVideoOutputSettings(
         width: Int,
         height: Int,
         frameRate: RationalFrameRate,
@@ -805,9 +674,7 @@ public enum VideoEncoder {
     }
 
     private static func loadCGImage(from url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+        guard let image = ImageFileLoader.image(at: url) else {
             throw VideoEncoderError.unreadableImage(url)
         }
         return image
@@ -862,14 +729,152 @@ public enum VideoEncoder {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixelBuffer
     }
+}
 
-    private static func waitForInputReady(_ input: AVAssetWriterInput) throws {
-        let deadline = Date().addingTimeInterval(30.0)
-        while !input.isReadyForMoreMediaData {
-            if Date() > deadline {
-                throw VideoEncoderError.writerInputNotReady
-            }
-            Thread.sleep(forTimeInterval: 0.002)
+// MARK: - Movie File Writer
+
+/// The writer setup both encoders share: a hidden temp `.mov` next to the output, one BGRA video
+/// input with exact rational frame times (`index * frameDuration`), a clean
+/// `endSession(atSourceTime:)`, and a move into place once the file is complete.
+private final class MovieFileWriter {
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let frameDuration: CMTime
+    private let outputURL: URL
+    private let tmpURL: URL
+
+    init(
+        outputURL: URL,
+        width: Int,
+        height: Int,
+        frameRate: RationalFrameRate,
+        codec: VideoCodec,
+        cannotAddInputMessage: String
+    ) throws {
+        let parentDir = outputURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        self.outputURL = outputURL
+        self.tmpURL = parentDir.appendingPathComponent(".\(outputURL.lastPathComponent).\(UUID().uuidString).tmp.mov")
+        self.frameDuration = frameRate.frameDuration
+
+        do {
+            writer = try AVAssetWriter(outputURL: tmpURL, fileType: .mov)
+        } catch {
+            throw VideoEncoderError.writerInitializationFailed(error.localizedDescription)
         }
+        writer.movieTimeScale = frameDuration.timescale
+
+        input = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: VideoEncoder.makeVideoOutputSettings(
+                width: width,
+                height: height,
+                frameRate: frameRate,
+                codec: codec
+            )
+        )
+        input.expectsMediaDataInRealTime = false
+        input.mediaTimeScale = frameDuration.timescale
+
+        let pixelAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: pixelAttributes
+        )
+
+        guard writer.canAdd(input) else {
+            throw VideoEncoderError.writerInitializationFailed(cannotAddInputMessage)
+        }
+        writer.add(input)
+
+        guard writer.startWriting() else {
+            throw VideoEncoderError.writerInitializationFailed(
+                writer.error?.localizedDescription ?? "Unknown startWriting error"
+            )
+        }
+        writer.startSession(atSourceTime: .zero)
+    }
+
+    /// Waits (without polling) until the input takes another frame; gives up after 30 s.
+    func waitUntilReady(timeout: TimeInterval = 30) async throws {
+        guard !input.isReadyForMoreMediaData else { return }
+        let gate = ResumeOnceGate()
+        var observation: NSKeyValueObservation?
+        defer { observation?.invalidate() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            gate.arm(continuation)
+            observation = input.observe(\.isReadyForMoreMediaData, options: [.initial, .new]) { input, _ in
+                if input.isReadyForMoreMediaData {
+                    gate.resume(with: .success(()))
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                gate.resume(with: .failure(VideoEncoderError.writerInputNotReady))
+            }
+        }
+    }
+
+    func append(_ buffer: CVPixelBuffer, frameIndex: Int) throws {
+        let pts = CMTime(value: Int64(frameIndex) * frameDuration.value, timescale: frameDuration.timescale)
+        guard adaptor.append(buffer, withPresentationTime: pts) else {
+            throw VideoEncoderError.appendFrameFailed(
+                frameIndex,
+                writer.error?.localizedDescription ?? "Unknown append error"
+            )
+        }
+    }
+
+    /// Ends the movie after `frameCount` frames and moves it over `outputURL`.
+    func finish(frameCount: Int) async throws {
+        input.markAsFinished()
+        writer.endSession(
+            atSourceTime: CMTime(value: Int64(frameCount) * frameDuration.value, timescale: frameDuration.timescale)
+        )
+        await writer.finishWriting()
+
+        guard writer.status == .completed else {
+            throw VideoEncoderError.finishWritingFailed(
+                writer.error?.localizedDescription ?? "Writer status: \(writer.status.rawValue)"
+            )
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            _ = try fm.replaceItemAt(outputURL, withItemAt: tmpURL)
+        } else {
+            try fm.moveItem(at: tmpURL, to: outputURL)
+        }
+    }
+
+    func discardTemporaryFile() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: tmpURL.path) {
+            try? fm.removeItem(at: tmpURL)
+        }
+    }
+}
+
+/// Resumes a continuation once, from whichever comes first (the KVO change or the timeout).
+private final class ResumeOnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, any Error>?
+
+    func arm(_ continuation: CheckedContinuation<Void, any Error>) {
+        lock.withLock { self.continuation = continuation }
+    }
+
+    func resume(with result: Result<Void, any Error>) {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, any Error>? in
+            defer { continuation = nil }
+            return continuation
+        }
+        pending?.resume(with: result)
     }
 }

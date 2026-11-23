@@ -35,6 +35,14 @@ final class ShotReviewAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Clicking the Dock icon with the main window closed brings it back (M1).
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            viewModel?.showMainWindow?()
+        }
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         viewModel?.shutdown()
     }
@@ -48,7 +56,9 @@ struct ShotReviewApp: App {
     @State private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup(ShotReviewInfo.appName) {
+        // One main window (M1): one view model, one set of sheets. Closing it keeps the app
+        // running; the Window menu, the Dock icon, ⌘O and incoming links bring it back.
+        Window(ShotReviewInfo.appName, id: ShotReviewWindowID.main) {
             ContentView(viewModel: viewModel)
                 .tint(Brand.Colors.accent)
                 .onAppear {
@@ -61,162 +71,17 @@ struct ShotReviewApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    viewModel.selection = .settings
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-
-            CommandGroup(replacing: .newItem) {
-                Button("Open Film…") {
-                    viewModel.openFilmPanel()
-                }
-                .keyboardShortcut("o", modifiers: .command)
-            }
-
-            CommandMenu("Playback") {
-                Button(viewModel.playerController.isPlaying ? "Pause" : "Play") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.togglePlayPause()
-                }
-                .keyboardShortcut(.space, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Divider()
-
-                Button("Step Back 1 Frame") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.stepFrames(-1)
-                }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Step Forward 1 Frame") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.stepFrames(1)
-                }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Step Back 10 Frames") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.stepFrames(-10)
-                }
-                .keyboardShortcut(.leftArrow, modifiers: .shift)
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Step Forward 10 Frames") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.stepFrames(10)
-                }
-                .keyboardShortcut(.rightArrow, modifiers: .shift)
-                .disabled(viewModel.selectedFilm == nil)
-
-                Divider()
-
-                Button("Previous Shot") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.jumpToPreviousShot()
-                }
-                .keyboardShortcut(.upArrow, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Next Shot") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.playerController.jumpToNextShot()
-                }
-                .keyboardShortcut(.downArrow, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Divider()
-
-                Button("Re-render Current Shot Preview") {
-                    viewModel.queuePreviewForCurrentShot()
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Render Final…") {
-                    viewModel.showingRenderFinalSheet = true
-                }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(viewModel.selectedFilm == nil)
-            }
-
-            CommandMenu("Notes") {
-                Button("New Note Here") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.focusNewNoteField()
-                }
-                .keyboardShortcut("n", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Divider()
-
-                Button("Pin Tool") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.selectDrawingTool(.pin)
-                }
-                .keyboardShortcut("1", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Arrow Tool") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.selectDrawingTool(.arrow)
-                }
-                .keyboardShortcut("2", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Box Tool") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.selectDrawingTool(.box)
-                }
-                .keyboardShortcut("3", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Ellipse Tool") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.selectDrawingTool(.ellipse)
-                }
-                .keyboardShortcut("4", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Pen Tool") {
-                    guard !isEditingTextField() else { return }
-                    viewModel.selectDrawingTool(.pen)
-                }
-                .keyboardShortcut("5", modifiers: [])
-                .disabled(viewModel.selectedFilm == nil)
-
-                Button("Cancel Drawing") {
-                    viewModel.clearDraftDrawing()
-                }
-                .keyboardShortcut(.escape, modifiers: [])
-                .disabled(viewModel.selectedFilm == nil || (viewModel.draftShapes.isEmpty && viewModel.draftRangeEnd == nil))
-
-                Divider()
-
-                Button("Send to Claude") {
-                    if let film = viewModel.selectedFilm {
-                        viewModel.sendNotes(for: film.id)
-                    }
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(viewModel.selectedFilm.map { viewModel.pendingSendCount(for: $0.id) == 0 } ?? true)
-
-                Button("Check Fixes") {
-                    viewModel.showingCheckFixesSheet = true
-                }
-                .keyboardShortcut("f", modifiers: [.command, .option])
-                .disabled(viewModel.selectedFilm.map { viewModel.fixedNotes(for: $0.id).isEmpty } ?? true)
-            }
+            ShotReviewCommands(viewModel: viewModel)
         }
-    }
 
-    @MainActor
-    private func isEditingTextField() -> Bool {
-        NSApp.keyWindow?.firstResponder is NSTextView
+        // A real Settings window, opened by Shot Review > Settings… (⌘,) (M2).
+        Settings {
+            SettingsView(viewModel: viewModel)
+                .tint(Brand.Colors.accent)
+                .onAppear {
+                    viewModel.startIfNeeded()
+                }
+        }
     }
 }
 
@@ -225,6 +90,8 @@ struct ShotReviewApp: App {
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @Environment(\.undoManager) private var undoManager
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -236,9 +103,9 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Brand.Colors.bg)
 
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error) {
-                        viewModel.errorMessage = nil
+                if let error = viewModel.errorBanner {
+                    ErrorBannerView(banner: error) {
+                        viewModel.errorBanner = nil
                     }
                     .padding(Brand.Space.s16)
                 }
@@ -248,10 +115,22 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 1080, minHeight: 660)
+        .background {
+            WindowReader { [viewModel] window in
+                viewModel.plainKeyGate?.attach(to: window)
+            }
+        }
+        .onAppear {
+            viewModel.undoManager = undoManager
+            viewModel.showMainWindow = { [openWindow] in
+                openWindow(id: ShotReviewWindowID.main)
+            }
+        }
+        .onChange(of: undoManager) { _, newValue in
+            viewModel.undoManager = newValue
+        }
         .onChange(of: viewModel.selection) { _, newSelection in
-            viewModel.clearDraftDrawing()
-            viewModel.draftNoteText = ""
-            viewModel.selectedNoteId = nil
+            viewModel.resetDraftComposer()
             if case .film(let id) = newSelection,
                let film = viewModel.films.first(where: { $0.id == id }) {
                 viewModel.playerController.sync(film: film)
@@ -259,6 +138,32 @@ struct ContentView: View {
                 viewModel.playerController.pause()
             }
         }
+        .confirmationDialog(
+            removalTitle,
+            isPresented: Binding(
+                get: { viewModel.filmPendingRemoval != nil },
+                set: { if !$0 { viewModel.filmPendingRemoval = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: viewModel.filmPendingRemoval
+        ) { film in
+            Button("Remove from Library", role: .destructive) {
+                viewModel.filmPendingRemoval = nil
+                viewModel.removeFilmFromLibrary(film)
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.filmPendingRemoval = nil
+            }
+        } message: { film in
+            Text("\(film.name).blend, its renders and its notes stay on disk. Open the .blend again to bring it back with its notes.")
+        }
+    }
+
+    private var removalTitle: String {
+        if let film = viewModel.filmPendingRemoval {
+            return "Remove \u{201C}\(film.name)\u{201D} from the library?"
+        }
+        return "Remove film from the library?"
     }
 }
 
@@ -301,9 +206,10 @@ private struct SidebarView: View {
                                             .fill(Brand.Colors.accent)
                                             .frame(width: 6, height: 6)
                                             .help("Claude is working on this film")
+                                            .accessibilityLabel("Claude is working on this film")
                                     }
                                 }
-                                Text("\(film.shots.count) shots")
+                                Text(film.shots.count == 1 ? "1 shot" : "\(film.shots.count) shots")
                                     .font(.caption)
                                     .foregroundStyle(Brand.Colors.text2)
                             }
@@ -312,14 +218,23 @@ private struct SidebarView: View {
                                 Text("\(openCount)")
                                     .font(Brand.Font.mono(11, weight: .medium))
                                     .foregroundStyle(Brand.Colors.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(BrandChrome.Inset.badge)
                                     .brandBadge(fill: Brand.Colors.accentSoft)
                             }
                         }
                         .tag(SidebarDestination.film(film.id))
                         .dropDestination(for: URL.self) { items, _ in
                             viewModel.handleDroppedFileURLs(items, ontoFilmId: film.id)
+                        }
+                        .contextMenu {
+                            Button("Reveal in Finder", systemImage: "folder") {
+                                viewModel.revealPathInFinder(film.mainBlendPath)
+                            }
+                            Divider()
+                            // Leaves every file on disk; asks first (M6).
+                            Button("Remove from Library…", systemImage: "minus.circle") {
+                                viewModel.filmPendingRemoval = film
+                            }
                         }
                     }
                 }
@@ -329,12 +244,9 @@ private struct SidebarView: View {
                 Label("Renders", systemImage: "rectangle.stack")
                     .badge(viewModel.activeAndQueuedJobCount)
                     .tag(SidebarDestination.renders)
-                Label("Settings", systemImage: "gearshape")
-                    .tag(SidebarDestination.settings)
             }
         }
         .listStyle(.sidebar)
-        .navigationTitle(ShotReviewInfo.appName)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -365,6 +277,7 @@ private struct DetailRouterView: View {
                     onOpenFilm: { viewModel.openFilmPanel() },
                     onDropURLs: { viewModel.handleDroppedFileURLs($0) }
                 )
+                .navigationTitle(ShotReviewInfo.appName)
             }
         case .library:
             EmptyLibraryView(
@@ -373,6 +286,7 @@ private struct DetailRouterView: View {
                 onOpenFilm: { viewModel.openFilmPanel() },
                 onDropURLs: { viewModel.handleDroppedFileURLs($0) }
             )
+            .navigationTitle(ShotReviewInfo.appName)
         case .renders:
             RendersView(
                 jobs: viewModel.jobs,
@@ -385,8 +299,7 @@ private struct DetailRouterView: View {
                 onRevealPath: { viewModel.revealPathInFinder($0) },
                 onAssembleFilm: { viewModel.assembleFinalFilm(for: $0) }
             )
-        case .settings:
-            SettingsView(viewModel: viewModel)
+            .navigationTitle("Renders")
         }
     }
 }
@@ -399,13 +312,7 @@ private struct FilmDetailView: View {
     @State private var isMainBlendMissing = false
 
     private var dirtyPreviewCount: Int {
-        film.enabledShots.filter { $0.dirtyPreview || $0.previewRev == nil }.count
-    }
-
-    private var allEnabledShotsHaveFinals: Bool {
-        let enabled = film.enabledShots
-        guard !enabled.isEmpty else { return false }
-        return enabled.allSatisfy { $0.finalRev != nil }
+        film.enabledShots.filter(\.needsPreview).count
     }
 
     private var filmNotes: [Note] {
@@ -420,116 +327,22 @@ private struct FilmDetailView: View {
         viewModel.claudeState(for: film.id)
     }
 
+    private var playbackModeBinding: Binding<PlaybackMode> {
+        Binding(
+            get: { viewModel.playerController.playbackMode },
+            set: { newMode in
+                viewModel.playerController.sync(film: film, mode: newMode)
+            }
+        )
+    }
+
+    private var shotCountSubtitle: String {
+        let count = film.enabledShots.count
+        return count == 1 ? "1 shot" : "\(count) shots"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Brand.Space.s16) {
-            // Film Toolbar Header
-            HStack(alignment: .center, spacing: Brand.Space.s12) {
-                Text(film.name)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(Brand.Colors.text)
-                    .lineLimit(1)
-
-                Picker(
-                    "Playback Mode",
-                    selection: Binding(
-                        get: { viewModel.playerController.playbackMode },
-                        set: { newMode in
-                            viewModel.playerController.sync(film: film, mode: newMode)
-                        }
-                    )
-                ) {
-                    ForEach(PlaybackMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 148)
-                .help("Switch between Preview and Final shot movies")
-
-                ClaudeStatePillView(state: filmClaudeState) {
-                    viewModel.showingClaudeConnectSheet = true
-                }
-
-                Spacer()
-
-                if viewModel.isBusy, let busyMessage = viewModel.busyMessage {
-                    HStack(spacing: Brand.Space.s8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(busyMessage)
-                            .font(.callout)
-                            .foregroundStyle(Brand.Colors.text2)
-                    }
-                }
-
-                if dirtyPreviewCount > 0 {
-                    Button {
-                        viewModel.queuePreviews(for: film.id)
-                    } label: {
-                        Label(
-                            "Render Previews (\(dirtyPreviewCount))",
-                            systemImage: "play.square.stack"
-                        )
-                    }
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .disabled(viewModel.isBusy)
-                }
-
-                Menu {
-                    Button {
-                        viewModel.addExtraBlendPanel(for: film)
-                    } label: {
-                        Label("Add Extra .blend…", systemImage: "plus.rectangle.on.folder")
-                    }
-
-                    Button {
-                        viewModel.redetectShots(for: film.id)
-                    } label: {
-                        Label("Re-detect Shots", systemImage: "arrow.triangle.2.circlepath")
-                    }
-
-                    Divider()
-
-                    Button {
-                        viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
-                    } label: {
-                        Label("Re-render All Previews", systemImage: "arrow.clockwise")
-                    }
-
-                    Divider()
-
-                    Button {
-                        viewModel.assembleFinalFilm(for: film.id)
-                    } label: {
-                        Label("Assemble Final Film (ProRes)", systemImage: "film.stack")
-                    }
-                    .disabled(!allEnabledShotsHaveFinals || viewModel.isBusy)
-
-                    Button {
-                        viewModel.revealRendersFolder(for: film)
-                    } label: {
-                        Label("Reveal Renders Folder", systemImage: "folder")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 32, height: 32)
-                .background(Circle().fill(Brand.Colors.raised))
-                .overlay(Circle().strokeBorder(Brand.Colors.line, lineWidth: 1))
-                .help("Film options")
-
-                // Secondary capsule button so "Send to Claude" stays the ONE primary button in Film view (SPEC §13)
-                Button("Render Final…") {
-                    viewModel.showingRenderFinalSheet = true
-                }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
-            }
-
             if isMainBlendMissing {
                 MissingBlendBannerView(
                     path: film.mainBlendPath,
@@ -561,7 +374,7 @@ private struct FilmDetailView: View {
                         selectedNoteId: viewModel.selectedNoteId,
                         activeTool: $viewModel.activeDrawingTool,
                         activeColor: $viewModel.activeDrawingColor,
-                        draftShapes: $viewModel.draftShapes,
+                        draftShapes: viewModel.draftShapes,
                         draftNoteText: $viewModel.draftNoteText,
                         draftRangeEnd: $viewModel.draftRangeEnd,
                         noteFieldFocusTrigger: viewModel.noteFieldFocusTrigger,
@@ -579,6 +392,9 @@ private struct FilmDetailView: View {
                         onSelectNote: { note in
                             viewModel.selectAndJumpToNote(note)
                         },
+                        onCommitShape: { shape in
+                            viewModel.addDraftShape(shape)
+                        },
                         onUndoShape: {
                             viewModel.undoLastDraftShape()
                         },
@@ -589,8 +405,7 @@ private struct FilmDetailView: View {
 
                     ShotStripView(
                         film: film,
-                        activeShotId: viewModel.playerController.currentShotId,
-                        currentLocation: viewModel.playerController.currentLocation,
+                        playerController: viewModel.playerController,
                         jobs: viewModel.jobs,
                         onSelectShot: { shot in
                             viewModel.playerController.jumpToShot(shot.id)
@@ -638,6 +453,9 @@ private struct FilmDetailView: View {
                     onReopenNote: { note, reply in
                         viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)
                     },
+                    onConfirmImported: { note in
+                        viewModel.confirmImportedNotes(filmId: film.id, noteId: note?.id)
+                    },
                     onAnswerQuestion: { question, optionIds in
                         viewModel.answerQuestion(filmId: film.id, questionId: question.id, selectedOptionIds: optionIds)
                     },
@@ -656,6 +474,116 @@ private struct FilmDetailView: View {
             }
         }
         .padding(Brand.Space.s24)
+        // The film's controls live in the window toolbar (M3): the title bar shows the film name,
+        // and items that don't fit a narrow window move into the toolbar's overflow menu.
+        .navigationTitle(film.name)
+        .navigationSubtitle(shotCountSubtitle)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Playback Mode", selection: playbackModeBinding) {
+                    ForEach(PlaybackMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .help("Switch between Preview and Final shot movies")
+            }
+
+            ToolbarItem(placement: .navigation) {
+                ClaudeStatePillView(state: filmClaudeState) {
+                    viewModel.showingClaudeConnectSheet = true
+                }
+            }
+            .sharedBackgroundVisibility(.hidden)
+
+            if viewModel.isBusy, let busyMessage = viewModel.busyMessage {
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: Brand.Space.s8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(busyMessage)
+                            .font(.callout)
+                            .foregroundStyle(Brand.Colors.text2)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if dirtyPreviewCount > 0 {
+                    Button {
+                        viewModel.queuePreviews(for: film.id)
+                    } label: {
+                        Label("Render Previews (\(dirtyPreviewCount))", systemImage: "play.square.stack")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help(dirtyPreviewCount == 1
+                        ? "Render a preview of the 1 shot that changed"
+                        : "Render previews of the \(dirtyPreviewCount) shots that changed")
+                    .disabled(viewModel.isBusy)
+                }
+
+                Button {
+                    viewModel.showingRenderFinalSheet = true
+                } label: {
+                    Label("Render Final…", systemImage: "film.stack")
+                        .labelStyle(.titleAndIcon)
+                }
+                .help("Render final ProRes shots (⇧⌘R)")
+                .disabled(viewModel.isBusy || film.enabledShots.isEmpty)
+
+                Menu {
+                    Button {
+                        viewModel.addExtraBlendPanel(for: film)
+                    } label: {
+                        Label("Add Extra .blend…", systemImage: "plus.rectangle.on.folder")
+                    }
+
+                    Button {
+                        viewModel.redetectShots(for: film.id)
+                    } label: {
+                        Label("Re-detect Shots", systemImage: "arrow.triangle.2.circlepath")
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.queuePreviews(for: film.id, shotIds: film.enabledShots.map(\.id))
+                    } label: {
+                        Label("Re-render All Previews", systemImage: "arrow.clockwise")
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.assembleFinalFilm(for: film.id)
+                    } label: {
+                        Label("Assemble Final Film (ProRes)", systemImage: "film.stack")
+                    }
+                    .disabled(!film.canAssembleFinal || viewModel.isBusy)
+
+                    Button {
+                        viewModel.revealRendersFolder(for: film)
+                    } label: {
+                        Label("Reveal Renders Folder", systemImage: "folder")
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.filmPendingRemoval = film
+                    } label: {
+                        Label("Remove from Library…", systemImage: "minus.circle")
+                    }
+                } label: {
+                    Label("Film Options", systemImage: "ellipsis")
+                }
+                .help("Film options")
+                .accessibilityLabel("Film options")
+            }
+        }
         .task(id: film.mainBlendPath) {
             // Re-check every few seconds so the banner follows a drive being unplugged or reconnected,
             // without touching the disk on every redraw.
@@ -727,12 +655,17 @@ private struct MissingBlendBannerView: View {
     var body: some View {
         HStack(spacing: Brand.Space.s12) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.red)
+                .foregroundStyle(BrandChrome.Status.destructive)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Main .blend file not found")
+                Text("Can't find this film's .blend file")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(Brand.Colors.text)
+                Text("It was moved, renamed or is on a drive that isn't connected. Relink it to keep working; notes and renders are kept.")
+                    .font(.caption)
+                    .foregroundStyle(Brand.Colors.text2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(path)
                     .font(Brand.Font.mono(11))
                     .foregroundStyle(Brand.Colors.text2)
@@ -779,9 +712,15 @@ struct EmptyLibraryView: View {
                     .foregroundStyle(isDropTargeted ? Brand.Colors.accent : Brand.Colors.text2)
                     .accessibilityHidden(true)
 
-                Text("Drop a .blend here or press ⌘O")
+                Text("No films yet")
+                    .font(.headline)
+                    .foregroundStyle(Brand.Colors.text)
+
+                Text("Drop a Blender .blend file here, or open one (⌘O), to watch its shots and leave notes for Claude.")
                     .font(.body)
                     .foregroundStyle(Brand.Colors.text2)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
 
                 Button("Open Film…", action: onOpenFilm)
                     .buttonStyle(BrandGlassPrimaryButtonStyle())
@@ -807,24 +746,40 @@ struct EmptyLibraryView: View {
 }
 
 private struct ErrorBannerView: View {
-    let message: String
+    let banner: AppErrorBanner
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: Brand.Space.s12) {
+        HStack(alignment: .top, spacing: Brand.Space.s12) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.red)
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(Brand.Colors.text)
-                .lineLimit(3)
-            Spacer()
+                .foregroundStyle(BrandChrome.Status.destructive)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Brand.Space.s4) {
+                Text(banner.message)
+                    .font(.callout)
+                    .foregroundStyle(Brand.Colors.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = banner.detail, !detail.isEmpty {
+                    // The system's own error, for when Duvan or Claude need to dig in.
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .textSelection(.enabled)
+                        .help(detail)
+                }
+            }
+            Spacer(minLength: 0)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(BrandCircleIconButtonStyle(size: 24))
+            .help("Dismiss this message")
+            .accessibilityLabel("Dismiss error message")
         }
+        .accessibilityElement(children: .contain)
         .padding(.horizontal, Brand.Space.s16)
         .padding(.vertical, Brand.Space.s12)
         .brandPanel(fill: Brand.Colors.raised)

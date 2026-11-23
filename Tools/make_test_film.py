@@ -335,8 +335,12 @@ def create_frame_counter_node_group() -> bpy.types.NodeTree:
 
     str_to_curves = nodes.new("GeometryNodeStringToCurves")
     str_to_curves.location = (-180, 0)
-    str_to_curves.align_x = "LEFT"
-    str_to_curves.align_y = "BOTTOM"
+    # Blender 5.2 turned Align X/Y into menu input sockets; older versions keep node properties.
+    for prop, socket, value in (("align_x", "Align X", "LEFT"), ("align_y", "Align Y", "BOTTOM")):
+        if hasattr(str_to_curves, prop):
+            setattr(str_to_curves, prop, value)
+        elif socket in str_to_curves.inputs:
+            str_to_curves.inputs[socket].default_value = value.title()  # menu items are "Left", "Bottom"
     if "Size" in str_to_curves.inputs:
         str_to_curves.inputs["Size"].default_value = 0.055
 
@@ -345,7 +349,10 @@ def create_frame_counter_node_group() -> bpy.types.NodeTree:
 
     fill_curve = nodes.new("GeometryNodeFillCurve")
     fill_curve.location = (260, 0)
-    fill_curve.mode = "NGONS"
+    if hasattr(fill_curve, "mode"):
+        fill_curve.mode = "NGONS"
+    elif "Mode" in fill_curve.inputs:  # Blender 5.2: menu input socket
+        fill_curve.inputs["Mode"].default_value = "N-gons"
 
     set_mat = nodes.new("GeometryNodeSetMaterial")
     set_mat.location = (460, 0)

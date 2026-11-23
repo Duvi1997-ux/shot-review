@@ -31,6 +31,20 @@ public struct FilmStore: Sendable {
         try AtomicStore.encodeAndWriteAtomic(settings, to: paths.settingsJSONURL)
     }
 
+    /// `nil` when there is no `trust.json` yet (first run of a build with the S1 check).
+    public func loadTrust() -> LocalTrustRecord? {
+        guard FileManager.default.fileExists(atPath: paths.trustJSONURL.path) else {
+            return nil
+        }
+        // An unreadable file trusts nothing: notes then show up as imported for Duvan to confirm.
+        return (try? AtomicStore.readJSON(LocalTrustRecord.self, from: paths.trustJSONURL))
+            ?? LocalTrustRecord(legacyDataAdopted: true)
+    }
+
+    public func saveTrust(_ trust: LocalTrustRecord) throws {
+        try AtomicStore.encodeAndWriteAtomic(trust, to: paths.trustJSONURL, permissions: 0o600, prettyPrinted: false)
+    }
+
     public func loadJobs() -> [RenderJob] {
         guard FileManager.default.fileExists(atPath: paths.jobsJSONURL.path) else {
             return []
@@ -40,21 +54,6 @@ public struct FilmStore: Sendable {
 
     public func saveJobs(_ jobs: [RenderJob]) throws {
         try AtomicStore.encodeAndWriteAtomic(jobs, to: paths.jobsJSONURL)
-    }
-
-    public func loadBridges() -> [BridgeRegistration] {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: paths.bridgesDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-        return urls
-            .filter { $0.pathExtension == "json" }
-            .compactMap { try? AtomicStore.readJSON(BridgeRegistration.self, from: $0) }
-            .sorted { $0.startedAt > $1.startedAt }
     }
 
     // MARK: - Per-film files

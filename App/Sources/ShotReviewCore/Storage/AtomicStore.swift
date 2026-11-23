@@ -20,14 +20,10 @@ public enum ShotReviewJSON {
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let string = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractional.date(from: string) {
+            if let date = DateFormatters.fractionalISO8601.date(from: string) {
                 return date
             }
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            if let date = standard.date(from: string) {
+            if let date = DateFormatters.standardISO8601.date(from: string) {
                 return date
             }
             throw DecodingError.dataCorruptedError(
@@ -37,6 +33,31 @@ public enum ShotReviewJSON {
         }
         return decoder
     }
+}
+
+/// Shared date formatters (P4): building one per decoded date or log line was measurable.
+/// `ISO8601DateFormatter` is thread-safe for formatting and parsing once configured, and these are
+/// never reconfigured after creation.
+enum DateFormatters {
+    nonisolated(unsafe) static let fractionalISO8601: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    nonisolated(unsafe) static let standardISO8601: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    /// `yyyy-MM-dd` in UTC (log file names).
+    nonisolated(unsafe) static let utcDay: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.formatOptions = [.withFullDate, .withDashSeparatorInDate]
+        return f
+    }()
 }
 
 // MARK: - Atomic File I/O
@@ -57,11 +78,26 @@ public enum AtomicStore {
             }
         }
 
-        try data.write(to: tmpURL, options: [])
-        created = true
-
         if let permissions {
+            // Create the file with its final mode, so the data is never readable by others, even
+            // for a moment (the umask can only remove bits, so set the mode again afterwards).
+            let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(permissions))
+            guard fd >= 0 else {
+                let code = errno
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: "Could not create \(tmpURL.path): \(String(cString: strerror(code)))"]
+                )
+            }
+            created = true
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.close()
             try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tmpURL.path)
+        } else {
+            try data.write(to: tmpURL, options: [])
+            created = true
         }
 
         if rename(tmpURL.path, url.path) != 0 {
@@ -153,17 +189,11 @@ public final class RotatingLogger: Sendable {
         }
     }
 
-    private static func dayString(from date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(secondsFromGMT: 0)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: date)
+    static func dayString(from date: Date) -> String {
+        DateFormatters.utcDay.string(from: date)
     }
 
     private static func timestampString(from date: Date) -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: date)
+        DateFormatters.fractionalISO8601.string(from: date)
     }
 }

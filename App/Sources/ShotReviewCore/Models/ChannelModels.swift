@@ -51,7 +51,6 @@ public enum InboxEventKind: String, Codable, Equatable, Hashable, Sendable {
     case notesSent
     case questionAnswered
     case noteApproved
-    case noteReopened
 }
 
 public struct InboxEvent: Codable, Identifiable, Equatable, Hashable, Sendable {

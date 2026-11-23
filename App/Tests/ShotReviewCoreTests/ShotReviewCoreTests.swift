@@ -77,8 +77,8 @@ struct ShotReviewCoreTests {
         #expect(info.shots[0].frameStart == 1)
         #expect(info.shots[0].frameEnd == 48)
 
-        // Natural sort puts 2_ before 10_
-        let sorted = ShotDetector.naturalSort(["10_hero", "2_intro", "1_opening", "13_end"])
+        // Natural sort puts 2_ before 10_ (the app's only use was this check; detection sorts in shot_detection.py)
+        let sorted = ["10_hero", "2_intro", "1_opening", "13_end"].sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         #expect(sorted == ["1_opening", "2_intro", "10_hero", "13_end"])
 
         // Re-detection preserves UUIDs & render revisions, marks dirty only when range/camera changes

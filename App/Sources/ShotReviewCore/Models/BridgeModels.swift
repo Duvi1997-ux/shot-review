@@ -7,6 +7,8 @@ public struct BridgeRegistration: Codable, Equatable, Hashable, Sendable {
     public var filepath: String
     public var dirty: Bool
     public var startedAt: Date
+    /// Version of the bridge running in that Blender (`nil` before 1.1.0).
+    public var bridgeVersion: String?
 
     public init(
         port: Int,
@@ -14,7 +16,8 @@ public struct BridgeRegistration: Codable, Equatable, Hashable, Sendable {
         blender: String,
         filepath: String,
         dirty: Bool = false,
-        startedAt: Date = Date()
+        startedAt: Date = Date(),
+        bridgeVersion: String? = nil
     ) {
         self.port = port
         self.pid = pid
@@ -22,6 +25,7 @@ public struct BridgeRegistration: Codable, Equatable, Hashable, Sendable {
         self.filepath = filepath
         self.dirty = dirty
         self.startedAt = startedAt
+        self.bridgeVersion = bridgeVersion
     }
 }
 
@@ -61,6 +65,36 @@ public struct BridgeExecRequest: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// A film shot as the Blender bridge sees it, so it can work out which shots an edit touches.
+public struct BridgeShotRef: Codable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var scene: String
+    public var camera: String?
+    public var frameStart: Int
+    public var frameEnd: Int
+
+    public init(id: String, name: String, scene: String, camera: String?, frameStart: Int, frameEnd: Int) {
+        self.id = id
+        self.name = name
+        self.scene = scene
+        self.camera = camera
+        self.frameStart = frameStart
+        self.frameEnd = frameEnd
+    }
+}
+
+/// A shot the bridge found changed by an edit (its camera changed, or a changed object is in frame).
+public struct BridgeAffectedShot: Codable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var reason: String
+
+    public init(id: String, reason: String) {
+        self.id = id
+        self.reason = reason
+    }
+}
+
 public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
     public var ok: Bool
     public var stdout: String
@@ -69,6 +103,10 @@ public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
     public var changedDatablocks: [String]
     public var sharedDatablocksChanged: [String]
     public var shotsMarkedDirty: [String]
+    /// Shots the bridge found affected. `nil` from bridges older than 1.1.0, which don't report it.
+    public var affectedShots: [BridgeAffectedShot]?
+    /// Whether the edit added an undo step in Blender (read-only code doesn't).
+    public var undoStep: Bool?
     public var error: String?
 
     public init(
@@ -79,6 +117,8 @@ public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
         changedDatablocks: [String] = [],
         sharedDatablocksChanged: [String] = [],
         shotsMarkedDirty: [String] = [],
+        affectedShots: [BridgeAffectedShot]? = nil,
+        undoStep: Bool? = nil,
         error: String? = nil
     ) {
         self.ok = ok
@@ -88,6 +128,8 @@ public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
         self.changedDatablocks = changedDatablocks
         self.sharedDatablocksChanged = sharedDatablocksChanged
         self.shotsMarkedDirty = shotsMarkedDirty
+        self.affectedShots = affectedShots
+        self.undoStep = undoStep
         self.error = error
     }
 
@@ -99,6 +141,8 @@ public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
         case changedDatablocks
         case sharedDatablocksChanged
         case shotsMarkedDirty
+        case affectedShots
+        case undoStep
         case error
     }
 
@@ -111,6 +155,8 @@ public struct BridgeExecResult: Codable, Equatable, Hashable, Sendable {
         self.changedDatablocks = try c.decodeIfPresent([String].self, forKey: .changedDatablocks) ?? []
         self.sharedDatablocksChanged = try c.decodeIfPresent([String].self, forKey: .sharedDatablocksChanged) ?? []
         self.shotsMarkedDirty = try c.decodeIfPresent([String].self, forKey: .shotsMarkedDirty) ?? []
+        self.affectedShots = try c.decodeIfPresent([BridgeAffectedShot].self, forKey: .affectedShots)
+        self.undoStep = try c.decodeIfPresent(Bool.self, forKey: .undoStep)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }

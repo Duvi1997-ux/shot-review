@@ -2,13 +2,13 @@ import AppKit
 import Foundation
 import Observation
 import ShotReviewCore
+import SwiftUI
 import UniformTypeIdentifiers
 
 enum SidebarDestination: Hashable {
     case film(UUID)
     case library
     case renders
-    case settings
 }
 
 @MainActor
@@ -31,10 +31,30 @@ final class AppViewModel {
     var hubDiscovery: HubDiscovery?
     var isBusy: Bool = false
     var busyMessage: String?
-    var errorMessage: String?
+    /// The error banner over the detail area (what failed, what is safe, and the system error).
+    var errorBanner: AppErrorBanner?
     var showingRenderFinalSheet: Bool = false
     var showingCheckFixesSheet: Bool = false
     var showingClaudeConnectSheet: Bool = false
+    /// The film whose "Remove from Library" confirmation is showing (M6).
+    var filmPendingRemoval: Film?
+    /// True while the main window is key, has no sheet and no text field is being edited (M7).
+    /// Kept up to date by `PlainKeyShortcutGate`; the plain-key menu items are disabled otherwise,
+    /// so Space, arrows, n, 1-5, I, O and Esc reach the text field or sheet instead.
+    var mainWindowAcceptsPlainKeys: Bool = true
+
+    /// The main window's undo manager (M4): draft shapes, Cancel Drawing and deleted draft notes
+    /// are undoable with ⌘Z / ⇧⌘Z.
+    @ObservationIgnored weak var undoManager: UndoManager?
+    /// Brings the single main window back if it was closed (M1). Set by the main window's view.
+    @ObservationIgnored var showMainWindow: (() -> Void)?
+    /// Watches the main window and keeps `mainWindowAcceptsPlainKeys` current (M7).
+    @ObservationIgnored private(set) var plainKeyGate: PlainKeyShortcutGate?
+    /// Undo targets, so saving a note or switching films clears only the drawing's undo steps.
+    @ObservationIgnored private let drawingUndoTarget = NSObject()
+    @ObservationIgnored private let noteUndoTarget = NSObject()
+    /// Where "Set Range Start at Playhead" (I) was pressed: the shot and its Blender frame.
+    var draftRangeStartMark: DraftRangeMark?
 
     // Active drawing & note composer state
     var activeDrawingTool: DrawingShapeKind = .pin
@@ -45,6 +65,8 @@ final class AppViewModel {
     var selectedNoteId: UUID? = nil
     var noteFieldFocusTrigger: Int = 0
     var copiedMessageFeedback: Bool = false
+    /// A draft note is on its way to the hub; a second Return doesn't add it twice (B6).
+    private(set) var isSavingDraftNote: Bool = false
 
     private var eventTask: Task<Void, Never>?
     private var hasStarted = false
@@ -54,14 +76,34 @@ final class AppViewModel {
     private var knownQuestionIdsByFilm: [UUID: Set<UUID>] = [:]
     private var pendingSettingsPatches = 0
     private var settingsUpdateTask: Task<Void, Never>?
+    /// `shotreview://open` links wait until the library is loaded, so a film that is already in
+    /// it is recognised and opens without asking (S5).
+    private var didLoadLibrary = false
+    private var pendingLinkPaths: [String] = []
 
     init(hub: HubService = HubService()) {
         self.hub = hub
+        plainKeyGate = PlainKeyShortcutGate { [weak self] accepts in
+            guard let self, self.mainWindowAcceptsPlainKeys != accepts else { return }
+            self.mainWindowAcceptsPlainKeys = accepts
+        }
     }
 
     var selectedFilm: Film? {
         guard case .film(let id) = selection else { return nil }
         return films.first { $0.id == id }
+    }
+
+    /// A sheet or the remove-film confirmation is up in the main window.
+    var isPresentingSheet: Bool {
+        showingRenderFinalSheet || showingCheckFixesSheet || showingClaudeConnectSheet || filmPendingRemoval != nil
+    }
+
+    /// The plain-key menu shortcuts act only on a film, in the key main window, with no sheet up
+    /// and no text field being edited (M7). Otherwise their menu items are disabled and the key
+    /// goes to the text field or sheet.
+    var plainKeyShortcutsEnabled: Bool {
+        selectedFilm != nil && mainWindowAcceptsPlainKeys && !isPresentingSheet
     }
 
     var activeAndQueuedJobCount: Int {
@@ -85,17 +127,18 @@ final class AppViewModel {
     }
 
     func openNoteCount(for filmId: UUID) -> Int {
-        notes(for: filmId).filter {
-            $0.status == .draft || $0.status == .sent || $0.status == .working || $0.status == .reopened || $0.status == .question
-        }.count
+        notes(for: filmId).filter(\.status.isOpen).count
     }
 
+    /// Notes the next Send delivers. Imported notes Duvan hasn't confirmed never count (S1).
     func pendingSendCount(for filmId: UUID) -> Int {
-        notes(for: filmId).filter { $0.status == .draft || $0.status == .reopened }.count
+        notes(for: filmId).filter(\.isAwaitingSend).count
     }
 
+    /// Fixed notes for Check fixes. An unconfirmed imported note is left out: approving it would
+    /// tell Claude about a note Duvan never confirmed (S1).
     func fixedNotes(for filmId: UUID) -> [Note] {
-        notes(for: filmId).filter { $0.status == .fixed }
+        notes(for: filmId).filter { $0.status == .fixed && !$0.isUnconfirmedImport }
     }
 
     func startIfNeeded() {
@@ -131,7 +174,13 @@ final class AppViewModel {
                     self.playerController.sync(film: first)
                 }
             } catch {
-                self.errorMessage = "Could not start local Hub: \(error.localizedDescription)"
+                self.errorBanner = AppFailure.startHub.banner(error)
+            }
+            self.didLoadLibrary = true
+            let links = self.pendingLinkPaths
+            self.pendingLinkPaths.removeAll()
+            for path in links {
+                self.openFilmFromLink(path: path)
             }
         }
     }
@@ -171,6 +220,10 @@ final class AppViewModel {
             self.hubDiscovery = discovery
         case .filmsChanged(let updated):
             self.films = updated
+            let remaining = Set(updated.map(\.id))
+            self.notesByFilm = self.notesByFilm.filter { remaining.contains($0.key) }
+            self.channelsByFilm = self.channelsByFilm.filter { remaining.contains($0.key) }
+            self.claudeStateByFilm = self.claudeStateByFilm.filter { remaining.contains($0.key) }
             Task { [weak self] in
                 await self?.refreshNotesAndChannels(for: updated)
             }
@@ -190,6 +243,11 @@ final class AppViewModel {
             if case .film(let id) = self.selection, id == updatedFilm.id {
                 self.playerController.sync(film: updatedFilm)
             }
+            // One film changed (P2): reload just its notes, channel and Claude state, instead of
+            // every film as `.filmsChanged` does (that event is now only for added films).
+            Task { [weak self] in
+                await self?.refreshNotesAndChannels(for: [updatedFilm])
+            }
         case .filmFocused(let film):
             if !self.films.contains(where: { $0.id == film.id }) {
                 self.films.insert(film, at: 0)
@@ -199,6 +257,7 @@ final class AppViewModel {
             Task { [weak self] in
                 await self?.refreshNotesAndChannels(for: [film])
             }
+            self.showMainWindow?()
             NSApplication.shared.activate(ignoringOtherApps: true)
         case .settingsChanged(let updated):
             if pendingSettingsPatches == 0 {
@@ -287,15 +346,94 @@ final class AppViewModel {
         activeDrawingTool = tool
     }
 
+    /// Adds a shape drawn on the canvas; ⌘Z takes it away again (M4).
+    func addDraftShape(_ shape: DrawingShape) {
+        applyDraftDrawing(shapes: draftShapes + [shape], rangeEnd: draftRangeEnd, actionName: "Draw Shape")
+    }
+
+    /// The composer's "Undo last shape" button. The removal itself is undoable too.
     func undoLastDraftShape() {
-        if !draftShapes.isEmpty {
-            draftShapes.removeLast()
+        guard !draftShapes.isEmpty else { return }
+        applyDraftDrawing(shapes: Array(draftShapes.dropLast()), rangeEnd: draftRangeEnd, actionName: "Remove Shape")
+    }
+
+    /// Esc / "Cancel Drawing" / the composer's clear button: clears the shapes and the frame range,
+    /// undoable with ⌘Z (M4).
+    func clearDraftDrawing() {
+        draftRangeStartMark = nil
+        applyDraftDrawing(shapes: [], rangeEnd: nil, actionName: "Cancel Drawing")
+    }
+
+    /// Clears the composer without an undo step, and forgets the drawing's undo history: used when
+    /// another film is selected, so ⌘Z can't bring a drawing back onto a different film.
+    func resetDraftComposer() {
+        undoManager?.removeAllActions(withTarget: drawingUndoTarget)
+        draftShapes.removeAll()
+        draftRangeEnd = nil
+        draftRangeStartMark = nil
+        draftNoteText = ""
+        selectedNoteId = nil
+    }
+
+    /// Sets the draft shapes and range and registers the reverse change with the window's undo
+    /// manager. Because the undo step calls this again, the reverse lands on the redo stack.
+    private func applyDraftDrawing(shapes: [DrawingShape], rangeEnd: Int?, actionName: String) {
+        let oldShapes = draftShapes
+        let oldRangeEnd = draftRangeEnd
+        let rangeShotId = playerController.currentShotId
+        guard oldShapes != shapes || oldRangeEnd != rangeEnd else { return }
+        draftShapes = shapes
+        draftRangeEnd = rangeEnd
+
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: drawingUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // A range belongs to one shot: don't bring it back after the playhead left that shot.
+                let restoredRange = self.playerController.currentShotId == rangeShotId ? oldRangeEnd : nil
+                self.applyDraftDrawing(shapes: oldShapes, rangeEnd: restoredRange, actionName: actionName)
+            }
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    // MARK: Frame range from the keyboard (A2)
+
+    var canMarkRangeStart: Bool {
+        playerController.currentLocation != nil
+    }
+
+    /// The Blender frame "Set Range End at Playhead" would use, or nil when it can't: the start
+    /// mark must be in the playhead's shot and before it.
+    var rangeEndCandidate: Int? {
+        guard let mark = draftRangeStartMark,
+              let loc = playerController.currentLocation,
+              loc.shotId == mark.shotId,
+              loc.blendFrame > mark.blendFrame
+        else { return nil }
+        return loc.blendFrame
+    }
+
+    /// "Set Range Start at Playhead" (I): remembers where the range starts.
+    func markRangeStartAtPlayhead() {
+        guard let loc = playerController.currentLocation else { return }
+        playerController.pause()
+        draftRangeStartMark = DraftRangeMark(shotId: loc.shotId, blendFrame: loc.blendFrame, filmFrame: loc.filmFrame)
+        AccessibilityNotification.Announcement("Range starts at frame \(loc.blendFrame)").post()
+        // A range end from before that is no longer after the new start is dropped.
+        if let end = draftRangeEnd, end <= loc.blendFrame {
+            applyDraftDrawing(shapes: draftShapes, rangeEnd: nil, actionName: "Set Range Start")
         }
     }
 
-    func clearDraftDrawing() {
-        draftShapes.removeAll()
-        draftRangeEnd = nil
+    /// "Set Range End at Playhead" (O): the range runs from the start mark to here, and the
+    /// playhead goes back to the start, where the note will be added.
+    func setRangeEndAtPlayhead() {
+        guard let end = rangeEndCandidate, let mark = draftRangeStartMark else { return }
+        playerController.pause()
+        playerController.seek(toFilmFrame: mark.filmFrame)
+        applyDraftDrawing(shapes: draftShapes, rangeEnd: end, actionName: "Set Range End")
+        AccessibilityNotification.Announcement("Range set to frames \(mark.blendFrame) to \(end)").post()
     }
 
     func selectAndJumpToNote(_ note: Note) {
@@ -314,15 +452,17 @@ final class AppViewModel {
         let shapes = draftShapes
         guard !text.isEmpty || !shapes.isEmpty else { return }
 
+        guard !isSavingDraftNote else { return }
+
         let rangeEnd = draftRangeEnd
         let shot = film.shots.first { $0.id == loc.shotId }
         let madeOnRev = shot?.previewRev ?? film.revision
 
-        draftNoteText = ""
-        draftShapes = []
-        draftRangeEnd = nil
-
+        // The text, drawing and range stay in the composer until the hub has saved the note (B6),
+        // so a failed save loses nothing.
+        isSavingDraftNote = true
         Task {
+            defer { self.isSavingDraftNote = false }
             do {
                 let created = try await hub.createNote(
                     filmId: film.id,
@@ -334,9 +474,22 @@ final class AppViewModel {
                     drawing: shapes,
                     madeOnRev: madeOnRev
                 )
+                // Clear only what was saved; anything Duvan changed meanwhile stays.
+                if self.draftNoteText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    self.draftNoteText = ""
+                }
+                if self.draftShapes == shapes {
+                    self.draftShapes = []
+                }
+                if self.draftRangeEnd == rangeEnd {
+                    self.draftRangeEnd = nil
+                    self.draftRangeStartMark = nil
+                }
+                // The drawing now lives in the note: ⌘Z must not bring it back into the composer.
+                self.undoManager?.removeAllActions(withTarget: self.drawingUndoTarget)
                 self.selectedNoteId = created.id
             } catch {
-                self.errorMessage = error.localizedDescription
+                self.errorBanner = AppFailure.saveNote.banner(error)
             }
         }
     }
@@ -345,74 +498,105 @@ final class AppViewModel {
         if selectedNoteId == noteId {
             selectedNoteId = nil
         }
-        Task {
-            do {
-                try await hub.deleteNote(filmId: filmId, noteId: noteId)
-            } catch {
-                self.errorMessage = error.localizedDescription
+        // Only Duvan's own drafts can be brought back with ⌘Z (an imported note would come back
+        // as his own draft, which would skip the S1 confirmation).
+        let restorable = notes(for: filmId).first { $0.id == noteId && $0.status == .draft && !$0.isUnconfirmedImport }
+        perform(.deleteNote) { [self] in
+            try await hub.deleteNote(filmId: filmId, noteId: noteId)
+            if let restorable {
+                self.registerUndoDeleteNote(restorable, filmId: filmId)
             }
+        }
+    }
+
+    /// ⌘Z after deleting a draft note adds it back (M4). The hub gives it a new id, so redo
+    /// deletes whichever note the undo created.
+    private func registerUndoDeleteNote(_ note: Note, filmId: UUID) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.restoreDeletedDraftNote(note, filmId: filmId)
+            }
+        }
+        undoManager.setActionName("Delete Note")
+    }
+
+    private func restoreDeletedDraftNote(_ note: Note, filmId: UUID) {
+        let restoredId = RestoredNoteId()
+        undoManager?.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let id = restoredId.value else { return }
+                self.deleteNote(filmId: filmId, noteId: id)
+            }
+        }
+        undoManager?.setActionName("Delete Note")
+        perform(.restoreDeletedNote) { [self] in
+            let created = try await hub.createNote(
+                filmId: filmId,
+                shotId: note.shotId,
+                blendFrame: note.blendFrame,
+                filmFrame: note.filmFrame,
+                rangeEnd: note.rangeEnd,
+                text: note.text,
+                drawing: note.drawing,
+                madeOnRev: note.madeOnRev
+            )
+            restoredId.value = created.id
+            self.selectedNoteId = created.id
+        }
+    }
+
+    /// Confirms an imported note as Duvan's own (S1), or all of the film's when `noteId` is nil.
+    /// Confirmed notes become drafts; they reach Claude only when he presses Send.
+    func confirmImportedNotes(filmId: UUID, noteId: UUID?) {
+        perform(.confirmImportedNotes) { [self] in
+            _ = try await hub.confirmImportedNotes(filmId: filmId, noteIds: noteId.map { [$0] })
         }
     }
 
     func approveNote(filmId: UUID, noteId: UUID) {
-        Task {
-            do {
-                _ = try await hub.updateNote(
-                    filmId: filmId,
-                    noteId: noteId,
-                    request: UpdateNoteRequest(status: .approved)
-                )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.approveNote) { [self] in
+            _ = try await hub.updateNote(
+                filmId: filmId,
+                noteId: noteId,
+                request: UpdateNoteRequest(status: .approved)
+            )
         }
     }
 
     func reopenNote(filmId: UUID, noteId: UUID, reply: String) {
-        Task {
-            do {
-                _ = try await hub.updateNote(
-                    filmId: filmId,
-                    noteId: noteId,
-                    request: UpdateNoteRequest(
-                        status: .reopened,
-                        reply: reply.isEmpty ? nil : reply
-                    )
+        perform(.reopenNote) { [self] in
+            _ = try await hub.updateNote(
+                filmId: filmId,
+                noteId: noteId,
+                request: UpdateNoteRequest(
+                    status: .reopened,
+                    reply: reply.isEmpty ? nil : reply
                 )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+            )
         }
     }
 
     func sendNotes(for filmId: UUID) {
         guard pendingSendCount(for: filmId) > 0 else { return }
-        Task {
-            do {
-                _ = try await hub.sendNotes(filmId: filmId)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.sendNotes) { [self] in
+            _ = try await hub.sendNotes(filmId: filmId)
         }
     }
 
     func answerQuestion(filmId: UUID, questionId: UUID, selectedOptionIds: [String]) {
-        Task {
-            do {
-                _ = try await hub.answerQuestion(
-                    filmId: filmId,
-                    questionId: questionId,
-                    selectedOptionIds: selectedOptionIds
-                )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.answerQuestion) { [self] in
+            _ = try await hub.answerQuestion(
+                filmId: filmId,
+                questionId: questionId,
+                selectedOptionIds: selectedOptionIds
+            )
         }
     }
 
     func copyNotesAsMessage(for film: Film) {
         let filmNotes = notes(for: film.id)
-        let pending = filmNotes.filter { $0.status == .draft || $0.status == .reopened || $0.status == .sent }
+        let pending = filmNotes.filter { $0.status.isUnsent || $0.status == .sent }
         let targetNotes = pending.isEmpty ? filmNotes : pending
         let message = NoteMessageFormatter.formatCopyAsMessage(film: film, notes: targetNotes)
         let pb = NSPasteboard.general
@@ -442,6 +626,17 @@ final class AppViewModel {
         }
     }
 
+    /// "Remove from Library" (M6), after Duvan confirmed it. The hub forgets the film; the .blend
+    /// files and the film's Shot Review data stay on disk, so opening the .blend brings it back.
+    func removeFilmFromLibrary(_ film: Film) {
+        perform(.removeFilm) { [self] in
+            try await hub.removeFilm(filmId: film.id)
+            if case .film(let id) = self.selection, id == film.id {
+                self.selection = self.films.first.map { .film($0.id) } ?? .library
+            }
+        }
+    }
+
     func addExtraBlendPanel(for film: Film) {
         let panel = NSOpenPanel()
         panel.title = "Add Extra .blend to \(film.name)"
@@ -460,10 +655,10 @@ final class AppViewModel {
 
     func openFilm(at url: URL) {
         guard url.isFileURL, url.pathExtension.lowercased() == "blend" else {
-            errorMessage = "Please choose a .blend file."
+            errorBanner = AppFailure.notABlendFile.banner()
             return
         }
-        runAsync(message: "Detecting shots in \(url.lastPathComponent)…") { [hub] in
+        runAsync(message: "Detecting shots in \(url.lastPathComponent)…", failure: .openFilm) { [hub] in
             let film = try await hub.openFilm(at: url.path, focusUI: true)
             let needsInitialPreviews = film.enabledShots.contains { $0.previewRev == nil }
             if needsInitialPreviews {
@@ -478,7 +673,7 @@ final class AppViewModel {
 
     func addExtraBlend(url: URL, to filmId: UUID) {
         guard url.isFileURL, url.pathExtension.lowercased() == "blend" else { return }
-        runAsync(message: "Detecting shots in \(url.lastPathComponent)…") { [hub] in
+        runAsync(message: "Detecting shots in \(url.lastPathComponent)…", failure: .addExtraBlend) { [hub] in
             let updated = try await hub.addExtraBlend(filmId: filmId, rawPath: url.path)
             if updated.enabledShots.contains(where: { $0.previewRev == nil }) {
                 _ = try? await hub.queuePreviews(filmId: filmId)
@@ -487,7 +682,7 @@ final class AppViewModel {
     }
 
     func redetectShots(for filmId: UUID) {
-        runAsync(message: "Re-detecting shots…") { [hub] in
+        runAsync(message: "Detecting shots again…", failure: .redetectShots) { [hub] in
             _ = try await hub.redetectShots(filmId: filmId)
         }
     }
@@ -495,62 +690,46 @@ final class AppViewModel {
     // MARK: - Shot Mutations
 
     func toggleShotEnabled(filmId: UUID, shot: Shot) {
-        Task {
-            do {
-                _ = try await hub.patchShot(
-                    filmId: filmId,
-                    shotId: shot.id,
-                    patch: PatchShotRequest(enabled: !shot.enabled)
-                )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.changeShot) { [self] in
+            _ = try await hub.patchShot(
+                filmId: filmId,
+                shotId: shot.id,
+                patch: PatchShotRequest(enabled: !shot.enabled)
+            )
         }
     }
 
     func markShotChanged(filmId: UUID, shot: Shot) {
-        Task {
-            do {
-                _ = try await hub.patchShot(
-                    filmId: filmId,
-                    shotId: shot.id,
-                    patch: PatchShotRequest(
-                        dirtyPreview: true,
-                        dirtyFinal: true,
-                        dirtyReason: "Marked changed manually"
-                    )
+        perform(.changeShot) { [self] in
+            _ = try await hub.patchShot(
+                filmId: filmId,
+                shotId: shot.id,
+                patch: PatchShotRequest(
+                    dirtyPreview: true,
+                    dirtyFinal: true,
+                    dirtyReason: "Marked changed manually"
                 )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+            )
         }
     }
 
     func renameShot(filmId: UUID, shot: Shot, newName: String) {
-        Task {
-            do {
-                _ = try await hub.patchShot(
-                    filmId: filmId,
-                    shotId: shot.id,
-                    patch: PatchShotRequest(name: newName)
-                )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.renameShot) { [self] in
+            _ = try await hub.patchShot(
+                filmId: filmId,
+                shotId: shot.id,
+                patch: PatchShotRequest(name: newName)
+            )
         }
     }
 
     func splitShot(filmId: UUID, shot: Shot, atFrame frame: Int) {
-        Task {
-            do {
-                _ = try await hub.patchShot(
-                    filmId: filmId,
-                    shotId: shot.id,
-                    patch: PatchShotRequest(splitAtFrame: frame)
-                )
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.splitShot) { [self] in
+            _ = try await hub.patchShot(
+                filmId: filmId,
+                shotId: shot.id,
+                patch: PatchShotRequest(splitAtFrame: frame)
+            )
         }
     }
 
@@ -558,12 +737,8 @@ final class AppViewModel {
 
     func queuePreviews(for filmId: UUID, shotIds: [UUID]? = nil) {
         let identifiers = shotIds?.map(\.uuidString)
-        Task {
-            do {
-                _ = try await hub.queuePreviews(filmId: filmId, shotIdentifiers: identifiers)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.queuePreviews) { [self] in
+            _ = try await hub.queuePreviews(filmId: filmId, shotIdentifiers: identifiers)
         }
     }
 
@@ -581,33 +756,21 @@ final class AppViewModel {
     }
 
     func rerenderAllShots(for filmId: UUID) {
-        Task {
-            do {
-                _ = try await hub.markAllShotsDirtyAndPreview(filmId: filmId)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.rerenderAllShots) { [self] in
+            _ = try await hub.markAllShotsDirtyAndPreview(filmId: filmId)
         }
     }
 
     func dismissSharedDatablocks(for filmId: UUID) {
-        Task {
-            do {
-                _ = try await hub.dismissSharedDatablocks(filmId: filmId)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.dismissSharedDatablocks) { [self] in
+            _ = try await hub.dismissSharedDatablocks(filmId: filmId)
         }
     }
 
     func queueFinals(for filmId: UUID, shotIds: [UUID]? = nil, all: Bool = false) {
         let identifiers = shotIds?.map(\.uuidString)
-        Task {
-            do {
-                _ = try await hub.queueFinals(filmId: filmId, shotIdentifiers: identifiers, all: all)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.queueFinals) { [self] in
+            _ = try await hub.queueFinals(filmId: filmId, shotIdentifiers: identifiers, all: all)
         }
     }
 
@@ -617,64 +780,44 @@ final class AppViewModel {
         customRendersFolder: String?,
         renderWithUserAddons: Bool
     ) {
-        Task {
-            do {
-                _ = try await hub.updateFilmSettings(
-                    filmId: filmId,
-                    rendersFolder: customRendersFolder,
-                    clearRendersFolder: customRendersFolder == nil,
-                    renderWithUserAddons: renderWithUserAddons
-                )
-                _ = try await hub.queueFinals(filmId: filmId, all: all)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.queueFinals) { [self] in
+            _ = try await hub.updateFilmSettings(
+                filmId: filmId,
+                rendersFolder: customRendersFolder,
+                clearRendersFolder: customRendersFolder == nil,
+                renderWithUserAddons: renderWithUserAddons
+            )
+            _ = try await hub.queueFinals(filmId: filmId, all: all)
         }
     }
 
     func assembleFinalFilm(for filmId: UUID) {
-        runAsync(message: "Assembling final ProRes film…") { [hub] in
+        runAsync(message: "Assembling final ProRes film…", failure: .assembleFinalFilm) { [hub] in
             _ = try await hub.assembleFinalFilm(filmId: filmId)
         }
     }
 
     func pauseRunningFinal() {
-        Task {
-            do {
-                _ = try await hub.pauseRunningFinal()
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.pauseRender) { [self] in
+            _ = try await hub.pauseRunningFinal()
         }
     }
 
     func pauseJob(id: UUID) {
-        Task {
-            do {
-                _ = try await hub.pauseJob(id: id)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.pauseRender) { [self] in
+            _ = try await hub.pauseJob(id: id)
         }
     }
 
     func resumeJob(id: UUID) {
-        Task {
-            do {
-                _ = try await hub.resumeJob(id: id)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.resumeRender) { [self] in
+            _ = try await hub.resumeJob(id: id)
         }
     }
 
     func cancelJob(id: UUID) {
-        Task {
-            do {
-                _ = try await hub.cancelJob(id: id)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.cancelRender) { [self] in
+            _ = try await hub.cancelJob(id: id)
         }
     }
 
@@ -794,16 +937,12 @@ final class AppViewModel {
 
     func relinkFilm(filmId: UUID, to url: URL) {
         guard url.isFileURL, url.pathExtension.lowercased() == "blend" else {
-            errorMessage = "Please choose a .blend file."
+            errorBanner = AppFailure.notABlendFile.banner()
             return
         }
-        Task {
-            do {
-                let updated = try await hub.relinkFilm(filmId: filmId, newBlendPath: url.path)
-                self.playerController.sync(film: updated)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        perform(.relinkFilm) { [self] in
+            let updated = try await hub.relinkFilm(filmId: filmId, newBlendPath: url.path)
+            self.playerController.sync(film: updated)
         }
     }
 
@@ -824,7 +963,7 @@ final class AppViewModel {
                     self.settings = updated
                 }
             } catch {
-                self.errorMessage = error.localizedDescription
+                self.errorBanner = AppFailure.saveSettings.banner(error)
                 if self.pendingSettingsPatches == 1 {
                     self.settings = await hub.getSettings()
                 }
@@ -909,6 +1048,7 @@ final class AppViewModel {
     }
 
     func handleIncomingURL(_ url: URL) {
+        showMainWindow?()
         if url.scheme?.lowercased() == ShotReviewInfo.urlScheme {
             guard url.host?.lowercased() == "open" || url.path == "/open",
                   let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -917,7 +1057,7 @@ final class AppViewModel {
             else {
                 return
             }
-            openFilm(at: URL(fileURLWithPath: path))
+            openFilmFromLink(path: path)
             return
         }
 
@@ -926,10 +1066,56 @@ final class AppViewModel {
         }
     }
 
-    private func runAsync(message: String, operation: @escaping @Sendable () async throws -> Void) {
+    /// Opens a film asked for by a `shotreview://open?path=` link (S5). Any app or web page can
+    /// send such a link, so a film that isn't in the library yet opens only after Duvan says yes.
+    private func openFilmFromLink(path: String) {
+        guard didLoadLibrary else {
+            pendingLinkPaths.append(path)
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        let target = url.standardizedFileURL.path
+        let inLibrary = films.contains {
+            URL(fileURLWithPath: $0.mainBlendPath).standardizedFileURL.path == target
+        }
+        guard !inLibrary, url.pathExtension.lowercased() == "blend" else {
+            openFilm(at: url)
+            return
+        }
+
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Open \(url.lastPathComponent) in Shot Review?"
+        alert.informativeText = """
+            A link asked Shot Review to open a film that isn't in your library yet:
+
+            \(target)
+
+            Open it only if you expected this, for example after clicking Open in Shot Review in Blender.
+            """
+        alert.addButton(withTitle: "Open Film")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            openFilm(at: url)
+        }
+    }
+
+    /// Runs a hub call without blocking the UI; if it throws, shows `failure`'s banner.
+    private func perform(_ failure: AppFailure, _ operation: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await operation()
+            } catch {
+                self.errorBanner = failure.banner(error)
+            }
+        }
+    }
+
+    private func runAsync(message: String, failure: AppFailure, operation: @escaping @Sendable () async throws -> Void) {
         isBusy = true
         busyMessage = message
-        errorMessage = nil
+        errorBanner = nil
 
         Task {
             defer {
@@ -939,7 +1125,7 @@ final class AppViewModel {
             do {
                 try await operation()
             } catch {
-                self.errorMessage = error.localizedDescription
+                self.errorBanner = failure.banner(error)
             }
         }
     }

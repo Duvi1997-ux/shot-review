@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import ShotReviewCore
 import SwiftUI
 
@@ -134,7 +133,7 @@ struct CheckFixesView: View {
                         .font(Brand.Font.mono(12, weight: .medium))
                         .foregroundStyle(Brand.Colors.text2)
                         .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, Brand.Space.s4)
                         .brandBadge()
 
                     Button {
@@ -165,11 +164,11 @@ struct CheckFixesView: View {
                 Button {
                     showDrawing.toggle()
                 } label: {
-                    Label("Show drawing", systemImage: "pencil.and.outline")
+                    Label("Show Drawing", systemImage: "pencil.and.outline")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(showDrawing ? Brand.Colors.accent : Brand.Colors.text2)
                         .padding(.horizontal, Brand.Space.s12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, BrandChrome.Inset.controlVertical)
                         .background(
                             Capsule().fill(showDrawing ? Brand.Colors.accentSoft : Brand.Colors.raised)
                         )
@@ -178,7 +177,8 @@ struct CheckFixesView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Toggle note drawing overlay")
+                .help("Show or hide the note's drawing over both frames")
+                .accessibilityAddTraits(showDrawing ? .isSelected : [])
             }
 
             Button(action: onDismiss) {
@@ -296,7 +296,7 @@ struct CheckFixesView: View {
         drawingOpacity: Double
     ) -> some View {
         ZStack {
-            BrandChrome.fieldShape()
+            BrandChrome.rowShape()
                 .fill(Brand.Colors.surface.opacity(0.6))
 
             ComparisonFrameImage(
@@ -315,9 +315,9 @@ struct CheckFixesView: View {
             revisionPill(text: label, highlighted: isAfter)
                 .padding(Brand.Space.s12)
         }
-        .clipShape(BrandChrome.fieldShape())
+        .clipShape(BrandChrome.rowShape())
         .overlay(
-            BrandChrome.fieldShape()
+            BrandChrome.rowShape()
                 .strokeBorder(Brand.Colors.line, lineWidth: 1)
         )
     }
@@ -371,8 +371,7 @@ struct CheckFixesView: View {
         }
         .padding(Brand.Space.s24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(BrandChrome.fieldShape().fill(Brand.Colors.raised))
-        .overlay(BrandChrome.fieldShape().strokeBorder(Brand.Colors.line, lineWidth: 1))
+        .brandRow()
     }
 
     private func needsPreviewPane(shotName: String, shotId: UUID) -> some View {
@@ -391,15 +390,14 @@ struct CheckFixesView: View {
             Button {
                 onRenderPreview(shotId)
             } label: {
-                Label("Render preview now", systemImage: "arrow.clockwise")
+                Label("Render Preview Now", systemImage: "arrow.clockwise")
             }
             .buttonStyle(BrandCapsuleSecondaryButtonStyle())
             .padding(.top, Brand.Space.s4)
         }
         .padding(Brand.Space.s24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(BrandChrome.fieldShape().fill(Brand.Colors.raised))
-        .overlay(BrandChrome.fieldShape().strokeBorder(Brand.Colors.line, lineWidth: 1))
+        .brandRow()
     }
 
     private func revisionPill(text: String, highlighted: Bool) -> some View {
@@ -407,7 +405,7 @@ struct CheckFixesView: View {
             .font(Brand.Font.mono(11, weight: .semibold))
             .foregroundStyle(highlighted ? Brand.Colors.accent : Brand.Colors.text)
             .padding(.horizontal, Brand.Space.s8)
-            .padding(.vertical, 4)
+            .padding(.vertical, Brand.Space.s4)
             .background(
                 BrandChrome.badgeShape()
                     .fill(Brand.Colors.bg.opacity(0.84))
@@ -436,15 +434,14 @@ struct CheckFixesView: View {
                         Text(frameLabel)
                             .font(Brand.Font.mono(12, weight: .semibold))
                             .foregroundStyle(Brand.Colors.accent)
-                            .padding(.horizontal, Brand.Space.s8)
-                            .padding(.vertical, 3)
+                            .padding(BrandChrome.Inset.chip)
                             .brandBadge(fill: Brand.Colors.accentSoft)
 
                         Button {
                             onJumpToNote(note)
                             onDismiss()
                         } label: {
-                            Label("Jump to frame", systemImage: "arrow.up.forward.square")
+                            Label("Jump to Frame", systemImage: "arrow.up.forward.square")
                                 .font(.caption)
                                 .foregroundStyle(Brand.Colors.text2)
                         }
@@ -467,8 +464,7 @@ struct CheckFixesView: View {
                                     Text(block)
                                         .font(Brand.Font.mono(10.5))
                                         .foregroundStyle(Brand.Colors.text2)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
+                                        .padding(BrandChrome.Inset.badge)
                                         .brandBadge()
                                 }
                             }
@@ -478,7 +474,7 @@ struct CheckFixesView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let reply = latestClaudeReply {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: Brand.Space.s4) {
                         Label("Claude's fix", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Brand.Colors.accent)
@@ -489,7 +485,7 @@ struct CheckFixesView: View {
                     }
                     .padding(Brand.Space.s12)
                     .frame(maxWidth: 380, alignment: .leading)
-                    .brandField(fill: Brand.Colors.bg.opacity(0.55))
+                    .brandRow(fill: Brand.Colors.bg.opacity(0.55))
                 }
             }
 
@@ -517,7 +513,7 @@ struct CheckFixesView: View {
                     }
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
 
-                    Button("Reopen & queue for Claude") {
+                    Button("Reopen & Queue for Claude") {
                         commitReopen(note: note)
                     }
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
@@ -534,7 +530,8 @@ struct CheckFixesView: View {
                     } label: {
                         Label("Reopen", systemImage: "arrow.uturn.left")
                     }
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    // Same glass material and shape as the Approve button beside it (U3).
+                    .buttonStyle(BrandGlassCapsuleButtonStyle())
 
                     Spacer()
 
@@ -550,9 +547,9 @@ struct CheckFixesView: View {
                         Button {
                             commitApprove(note: note)
                         } label: {
-                            Label("Approve anyway", systemImage: "checkmark")
+                            Label("Approve Anyway", systemImage: "checkmark")
                         }
-                        .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                        .buttonStyle(BrandGlassCapsuleButtonStyle())
                     }
                 }
             }
@@ -567,7 +564,7 @@ struct CheckFixesView: View {
         VStack(spacing: Brand.Space.s16) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 44, weight: .regular))
-                .foregroundStyle(Color(nsColor: .brandDynamic(dark: BrandAccent.green.dark, light: BrandAccent.green.light)))
+                .foregroundStyle(BrandChrome.Status.success)
                 .accessibilityHidden(true)
 
             Text("All fixes checked")
@@ -706,11 +703,11 @@ private struct WipeComparisonCanvas: View {
                     let dividerX = fitted.width * wipePosition
                     ZStack {
                         Rectangle()
-                            .fill(Color.black.opacity(0.45))
+                            .fill(BrandChrome.OnVideo.lineShadow)
                             .frame(width: 4, height: fitted.height)
 
                         Rectangle()
-                            .fill(Color.white.opacity(0.95))
+                            .fill(BrandChrome.OnVideo.line)
                             .frame(width: 2, height: fitted.height)
 
                         Circle()
@@ -730,9 +727,9 @@ private struct WipeComparisonCanvas: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: fitted.width, height: fitted.height)
-                .clipShape(BrandChrome.fieldShape())
+                .clipShape(BrandChrome.rowShape())
                 .overlay(
-                    BrandChrome.fieldShape()
+                    BrandChrome.rowShape()
                         .strokeBorder(Brand.Colors.line, lineWidth: 1)
                 )
                 .overlay(alignment: .topLeading) {
@@ -740,7 +737,7 @@ private struct WipeComparisonCanvas: View {
                         .font(Brand.Font.mono(11, weight: .semibold))
                         .foregroundStyle(Brand.Colors.text)
                         .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, Brand.Space.s4)
                         .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.84)))
                         .overlay(BrandChrome.badgeShape().strokeBorder(Brand.Colors.line, lineWidth: 1))
                         .padding(Brand.Space.s12)
@@ -751,7 +748,7 @@ private struct WipeComparisonCanvas: View {
                         .font(Brand.Font.mono(11, weight: .semibold))
                         .foregroundStyle(Brand.Colors.accent)
                         .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, Brand.Space.s4)
                         .background(BrandChrome.badgeShape().fill(Brand.Colors.bg.opacity(0.84)))
                         .overlay(BrandChrome.badgeShape().strokeBorder(Brand.Colors.accent.opacity(0.6), lineWidth: 1))
                         .padding(Brand.Space.s12)
@@ -765,7 +762,20 @@ private struct WipeComparisonCanvas: View {
                             wipePosition = min(1.0, max(0.0, value.location.x / fitted.width))
                         }
                 )
-                .accessibilityLabel("Before and after wipe comparison slider")
+                // VoiceOver: one adjustable element; swipe up/down moves the divider 5% (A2).
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Before and after wipe")
+                .accessibilityValue("Divider at \(Int((wipePosition * 100).rounded())) percent, before on the left, after on the right")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment:
+                        wipePosition = min(1.0, wipePosition + 0.05)
+                    case .decrement:
+                        wipePosition = max(0.0, wipePosition - 0.05)
+                    @unknown default:
+                        break
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -876,23 +886,10 @@ private enum ComparisonImageLoader {
     static func load(url: URL?, maxPixelSize: Int = 2560) async -> NSImage? {
         guard let url else { return nil }
         let cgImage = await Task.detached(priority: .userInitiated) {
-            Self.loadCGImage(from: url, maxPixelSize: maxPixelSize)
+            ImageFileLoader.downsampledImage(at: url, maxPixelSize: max(64, maxPixelSize))
         }.value
         guard let cgImage else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-    }
-
-    private nonisolated static func loadCGImage(from url: URL, maxPixelSize: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }
 
@@ -924,14 +921,21 @@ struct SharedDatablocksBannerView: View {
                 .foregroundStyle(Brand.Colors.accent)
                 .accessibilityHidden(true)
 
-            Text("Shared datablocks changed: \(datablocks.joined(separator: ", "))")
-                .font(.callout)
-                .foregroundStyle(Brand.Colors.text)
-                .lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Claude changed something every shot can use, so other shots may look different too.")
+                    .font(.callout)
+                    .foregroundStyle(Brand.Colors.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Changed: \(datablocks.joined(separator: ", ")). Re-render all shots to see it everywhere.")
+                    .font(.caption)
+                    .foregroundStyle(Brand.Colors.text2)
+                    .lineLimit(2)
+                    .help(datablocks.joined(separator: ", "))
+            }
 
             Spacer(minLength: Brand.Space.s8)
 
-            Button("Re-render all shots", action: onRerenderAllShots)
+            Button("Re-render All Shots", action: onRerenderAllShots)
                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .controlSize(.small)
 
@@ -940,8 +944,8 @@ struct SharedDatablocksBannerView: View {
                     .font(.system(size: 10, weight: .semibold))
             }
             .buttonStyle(BrandCircleIconButtonStyle(size: 24))
-            .help("Dismiss shared datablocks notice")
-            .accessibilityLabel("Dismiss shared datablocks notice")
+            .help("Dismiss this message without re-rendering")
+            .accessibilityLabel("Dismiss shared datablocks message")
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)

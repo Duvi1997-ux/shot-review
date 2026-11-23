@@ -1,9 +1,23 @@
 import Foundation
 
+/// Numbers this MCP server's `shot_wait` calls so the hub can tell the newest one apart.
+public actor WaitCallCounter {
+    public nonisolated let clientId = UUID().uuidString
+    private var count = 0
+
+    public init() {}
+
+    public func next() -> WaitClient {
+        count += 1
+        return WaitClient(id: clientId, seq: count)
+    }
+}
+
 public struct MCPToolDispatcher: Sendable {
     public let transport: any HubTransport
     public let environment: [String: String]
     public let jobPollIntervalMilliseconds: Int
+    private let waitCalls = WaitCallCounter()
 
     public init(
         transport: any HubTransport,
@@ -119,7 +133,7 @@ public struct MCPToolDispatcher: Sendable {
         ),
         MCPToolDefinition(
             name: "shot_note_update",
-            description: "Update a note's status and add Claude's reply. Marking 'fixed' requires a 1-2 sentence reply and sets dirty flags on shots_touched (defaults to the note's own shot).",
+            description: "Update a note's status and add Claude's reply. Marking 'fixed' requires a 1-2 sentence reply and sets dirty flags on shots_touched (defaults to the note's own shot). Use 'noted' to thank Duvan for a note that needs no change (praise or an FYI); 'wontfix' only when you decline a requested change.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -134,6 +148,7 @@ public struct MCPToolDispatcher: Sendable {
                             .string("working"),
                             .string("fixed"),
                             .string("question"),
+                            .string("noted"),
                             .string("wontfix"),
                         ]),
                     ]),
@@ -217,7 +232,7 @@ public struct MCPToolDispatcher: Sendable {
         ),
         MCPToolDefinition(
             name: "blender_exec",
-            description: "Run Python code in Duvan's open Blender as one undo step named 'Claude: <label>'. Returns stdout, stderr, result, changedDatablocks, sharedDatablocksChanged, and shotsMarkedDirty. Refuses file-replacing and quit calls.",
+            description: "Run Python code in Duvan's open Blender as one undo step named 'Claude: <label>' (read-only code adds no undo step and moves the playhead back). Returns stdout, stderr, result, changedDatablocks, sharedDatablocksChanged (world, lights, scene settings: may affect every shot), shotsMarkedDirty (shots whose camera changed or that show a changed object), and undoStep. Refuses file-replacing and quit calls.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -454,17 +469,23 @@ public struct MCPToolDispatcher: Sendable {
             environment: environment
         )
         let deadline = Date().addingTimeInterval(TimeInterval(totalBudget))
+        let client = await waitCalls.next()
 
-        while true {
+        while !Task.isCancelled {
             let remaining = Int(ceil(deadline.timeIntervalSinceNow))
             if remaining <= 0 {
                 break
             }
             let chunk = max(1, min(100, remaining))
-            let response = try await transport.waitForEvents(filmId: filmId, seconds: chunk)
+            let response = try await waitChunk(filmId: filmId, seconds: chunk, client: client)
             if response.hasEvents {
                 let images = loadMCPImages(for: response.notes, imagePaths: response.noteImagePaths)
-                return try encodeSuccess(response, images: images)
+                var result = try encodeSuccess(response, images: images)
+                result.deliveryId = response.deliveryId
+                return result
+            }
+            if response.endReason != nil {
+                return try encodeSuccess(response)  // replaced by a newer shot_wait, or cancelled
             }
             if Date() >= deadline {
                 break
@@ -481,6 +502,35 @@ public struct MCPToolDispatcher: Sendable {
             message: "Nothing from Duvan yet; call shot_wait again."
         )
         return try encodeSuccess(timeoutResponse)
+    }
+
+    /// One long-poll chunk. When Claude cancels the call, the hub ends the wait without handing it
+    /// events (so they stay queued for the next wait) instead of the connection being dropped while
+    /// the hub may already be sending them.
+    private func waitChunk(filmId: UUID?, seconds: Int, client: WaitClient) async throws -> WaitResponse {
+        let transport = self.transport
+        let request = Task {
+            try await transport.waitForEvents(filmId: filmId, seconds: seconds, client: client)
+        }
+        return try await withTaskCancellationHandler {
+            try await request.value
+        } onCancel: {
+            Task { try? await transport.cancelWait(client: client) }
+        }
+    }
+
+    /// Puts the events of a `shot_wait` result that never reached Claude back in the hub's inbox
+    /// (B4, B5). Runs outside the caller's task, so a cancelled call can still do it.
+    public func requeueUndelivered(_ result: MCPToolCallResult) async {
+        guard let deliveryId = result.deliveryId else { return }
+        let transport = self.transport
+        await Task {
+            do {
+                try await transport.requeueDelivery(id: deliveryId)
+            } catch {
+                MCPServer.writeStderr("shotreview-mcp: could not put undelivered notes back: \(error.localizedDescription)\n")
+            }
+        }.value
     }
 
     private func handleShotNotes(_ args: [String: JSONValue]) async throws -> MCPToolCallResult {
@@ -533,11 +583,11 @@ public struct MCPToolDispatcher: Sendable {
             return .error("Missing or invalid UUID parameter 'note'.")
         }
         guard let rawStatus = args["status"]?.stringValue, let status = NoteStatus(rawValue: rawStatus) else {
-            return .error("Missing or invalid parameter 'status' (expected working|fixed|question|wontfix).")
+            return .error("Missing or invalid parameter 'status' (expected working|fixed|question|noted|wontfix).")
         }
-        let allowed: Set<NoteStatus> = [.working, .fixed, .question, .wontfix]
+        let allowed: Set<NoteStatus> = [.working, .fixed, .question, .noted, .wontfix]
         guard allowed.contains(status) else {
-            return .error("Unsupported status '\(rawStatus)' for shot_note_update (expected working|fixed|question|wontfix).")
+            return .error("Unsupported status '\(rawStatus)' for shot_note_update (expected working|fixed|question|noted|wontfix).")
         }
 
         let reply = args["reply"]?.stringValue

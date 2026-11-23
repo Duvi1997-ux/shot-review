@@ -6,7 +6,8 @@ public enum NoteMessageFormatter {
         let shotNames = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0.name) })
         let shotOrders = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0.order) })
 
-        let sortedNotes = notes.sorted { lhs, rhs in
+        // Imported notes (from someone else's `.shotreview` folder) go to Claude only once Duvan confirms them (S1).
+        let sortedNotes = notes.filter { $0.imported != true }.sorted { lhs, rhs in
             let lo = shotOrders[lhs.shotId] ?? Int.max
             let ro = shotOrders[rhs.shotId] ?? Int.max
             if lo != ro { return lo < ro }

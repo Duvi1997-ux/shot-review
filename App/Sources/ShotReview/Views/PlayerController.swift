@@ -11,12 +11,19 @@ final class PlayerController {
     let player = AVPlayer()
 
     private(set) var filmId: UUID?
-    private(set) var timeline: ShotTimelineMap = ShotTimelineMap(shots: [], frameRate: .ntsc23976)
+    private(set) var timeline: ShotTimelineMap = ShotTimelineMap(shots: [], frameRate: .ntsc23976) {
+        didSet { updateCurrentShotId() }
+    }
     private(set) var isLoadingComposition: Bool = false
     private(set) var compositionError: String?
 
     var playbackMode: PlaybackMode = .preview
-    private(set) var currentFilmFrame: Int = 0
+    private(set) var currentFilmFrame: Int = 0 {
+        didSet { updateCurrentShotId() }
+    }
+    /// The shot under the playhead. Stored (not derived from `currentFilmFrame`) and only written
+    /// when it changes, so views that only care about the shot don't redraw on every frame (P1).
+    private(set) var currentShotId: UUID?
     private(set) var isPlaying: Bool = false
     /// Exact displayed video rect inside the `PlayerLayerHostView` bounds (ready for M3 drawing overlay).
     var displayedVideoRect: CGRect = .zero
@@ -40,8 +47,13 @@ final class PlayerController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.player.rate > 0 {
-                    self.isPlaying = true
-                    self.currentFilmFrame = self.timeline.filmFrame(forTime: time)
+                    if !self.isPlaying {
+                        self.isPlaying = true
+                    }
+                    let frame = self.timeline.filmFrame(forTime: time)
+                    if frame != self.currentFilmFrame {
+                        self.currentFilmFrame = frame
+                    }
                 } else if self.isPlaying {
                     self.isPlaying = false
                 }
@@ -84,8 +96,11 @@ final class PlayerController {
         timeline.location(forFilmFrame: currentFilmFrame)
     }
 
-    var currentShotId: UUID? {
-        currentLocation?.shotId
+    private func updateCurrentShotId() {
+        let shotId = timeline.location(forFilmFrame: currentFilmFrame)?.shotId
+        if shotId != currentShotId {
+            currentShotId = shotId
+        }
     }
 
     var timecodeText: String {
@@ -151,10 +166,13 @@ final class PlayerController {
                 guard let self, self.loadGeneration == generation else { return }
 
                 let wasPlaying = self.isPlaying && isSameFilm
+                // Duvan may have scrubbed or stepped while the movie was being built (B13): keep
+                // the frame he is on now, not the one from before the rebuild.
+                let frameNow = isSameFilm ? self.currentFilmFrame : targetFrame
                 self.player.pause()
                 self.timeline = builtTimeline
                 let clampedFrame = builtTimeline.totalFrames > 0
-                    ? max(0, min(builtTimeline.totalFrames - 1, targetFrame))
+                    ? max(0, min(builtTimeline.totalFrames - 1, frameNow))
                     : 0
                 self.currentFilmFrame = clampedFrame
 
@@ -209,9 +227,15 @@ final class PlayerController {
         }
     }
 
+    /// Stops playback on the frame that is on screen (B10): the periodic observer can be up to a
+    /// frame behind, so the frame is read from the player's own clock and the player is parked
+    /// exactly on it. A note made right after pausing then lands on the frame Duvan sees.
     func pause() {
+        let wasPlaying = isPlaying || player.rate > 0
         player.pause()
         isPlaying = false
+        guard wasPlaying, player.currentItem != nil, totalFrames > 0 else { return }
+        seek(toFilmFrame: timeline.displayedFilmFrame(forTime: player.currentTime()))
     }
 
     func seek(toFilmFrame frame: Int) {

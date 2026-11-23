@@ -405,8 +405,7 @@ struct M6CheckFixesTests {
             note: fixedNote,
             shot: sh020BeforeRev2,
             film: filmBeforeRev2,
-            activeJobs: [],
-            paths: paths
+            activeJobs: []
         )
         #expect(stateBeforeRev2.status == .needsPreview(shotName: "sh020"))
         #expect(stateBeforeRev2.beforeImageURL != nil)
@@ -427,8 +426,7 @@ struct M6CheckFixesTests {
             note: fixedNote,
             shot: sh020BeforeRev2,
             film: filmBeforeRev2,
-            activeJobs: [simulatedRunningJob],
-            paths: paths
+            activeJobs: [simulatedRunningJob]
         )
         #expect(stateWhileRendering.status == .rendering(progress: 0.4, shotName: "sh020"))
 
@@ -465,8 +463,7 @@ struct M6CheckFixesTests {
             note: fixedNote,
             shot: finalSh020,
             film: filmAfterRev2,
-            activeJobs: await hub.getJobs(),
-            paths: paths
+            activeJobs: await hub.getJobs()
         )
         guard case .ready(let beforeURLOpt, let afterURL, let beforeRev, let afterRev) = readyState.status else {
             Issue.record("Expected .ready comparison status, got \(readyState.status)")
@@ -490,8 +487,7 @@ struct M6CheckFixesTests {
             note: fixedNote,
             shot: finalSh020,
             film: filmAfterRev2,
-            activeJobs: [],
-            paths: paths
+            activeJobs: []
         )
         let expectedCleanURL = AppPaths.noteCleanPNGURL(forMainBlendPath: blendURL.path, noteId: fixedNote.id)
         #expect(fallbackState.beforeImageURL == expectedCleanURL)

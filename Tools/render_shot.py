@@ -167,6 +167,10 @@ def configure_scene_for_render(config: dict[str, Any]) -> Any:
 
     render = scene.render
     image_settings = render.image_settings
+    # Blender 5: a film whose output is a video has media_type VIDEO, where PNG
+    # isn't a valid file_format until media_type is IMAGE (the file is never saved).
+    if getattr(image_settings, "media_type", "IMAGE") != "IMAGE":
+        image_settings.media_type = "IMAGE"
     image_settings.file_format = "PNG"
     image_settings.color_mode = "RGB"
     render.filepath = os.path.join(output_dir, "####.png")

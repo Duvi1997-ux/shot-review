@@ -56,10 +56,8 @@ public enum FixComparisonResolver {
         note: Note,
         shot: Shot?,
         film: Film,
-        activeJobs: [RenderJob],
-        paths: AppPaths = .default
+        activeJobs: [RenderJob]
     ) -> FixComparisonState {
-        _ = paths
         let fm = FileManager.default
         let shotName = shot?.name ?? "Shot"
 
@@ -85,7 +83,39 @@ public enum FixComparisonResolver {
             beforeImageURL = nil
         }
 
-        // 2. Check if a newer preview render for this shot is currently running or queued.
+        // 2. The preview recorded as showing this fix (`fixedInRev`) wins, even if the shot changed again since.
+        //    Only a value recorded from a finished preview counts; older builds stored the revision at
+        //    fix time, which can be a render without the fix (B8).
+        if let fixedRev = note.fixedInRev, note.fixedInRevRendered == true, fixedRev > note.madeOnRev {
+            let fixedCandidate = AppPaths.shotFramePNGURL(
+                forMainBlendPath: film.mainBlendPath,
+                shotId: note.shotId,
+                kind: .preview,
+                revision: fixedRev,
+                blendFrame: note.blendFrame
+            )
+            if fm.fileExists(atPath: fixedCandidate.path) {
+                return FixComparisonState(
+                    noteId: note.id,
+                    shotId: note.shotId,
+                    shotName: shotName,
+                    blendFrame: note.blendFrame,
+                    beforeRev: note.madeOnRev,
+                    afterRev: fixedRev,
+                    beforeImageURL: beforeImageURL,
+                    afterImageURL: fixedCandidate,
+                    activeJob: nil,
+                    status: .ready(
+                        beforeURL: beforeImageURL,
+                        afterURL: fixedCandidate,
+                        beforeRev: note.madeOnRev,
+                        afterRev: fixedRev
+                    )
+                )
+            }
+        }
+
+        // 3. Otherwise, check if a newer preview render for this shot is currently running or queued.
         let matchingJobs = activeJobs.filter { job in
             job.filmId == film.id &&
             job.shotId == note.shotId &&
@@ -110,7 +140,7 @@ public enum FixComparisonResolver {
             )
         }
 
-        // 3. After image: ONLY valid when shot has a newer, clean preview revision AND the exact PNG exists.
+        // 4. After image: ONLY valid when shot has a newer, clean preview revision AND the exact PNG exists.
         if let shot,
            let previewRev = shot.previewRev,
            previewRev > note.madeOnRev,

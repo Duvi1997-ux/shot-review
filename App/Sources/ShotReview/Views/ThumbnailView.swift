@@ -1,15 +1,46 @@
 import AppKit
-import ImageIO
+import ShotReviewCore
 import SwiftUI
 
 /// Downsampled async image view for shot and film PNG thumbnails so full-res frames
 /// never block scrolling or bloat memory.
 struct AsyncThumbnailImage: View {
-    let url: URL?
+    /// Files to try in order; the first one that loads is shown. Missing files are skipped off
+    /// the main thread, so callers never check the disk while drawing (P1).
+    let candidates: [URL]
     let maxPixelSize: Int
     var placeholderSymbol: String = "film"
+    /// Bump to reload the same candidates (for example once a missing file may have appeared).
+    var reloadToken: String = ""
+    /// Tried after `candidates`, in the background (for lookups that scan a folder).
+    var fallback: (@Sendable () -> URL?)? = nil
 
     @State private var image: NSImage?
+
+    init(url: URL?, maxPixelSize: Int, placeholderSymbol: String = "film") {
+        self.candidates = url.map { [$0] } ?? []
+        self.maxPixelSize = maxPixelSize
+        self.placeholderSymbol = placeholderSymbol
+    }
+
+    init(
+        candidates: [URL],
+        fallback: (@Sendable () -> URL?)? = nil,
+        maxPixelSize: Int,
+        placeholderSymbol: String = "film",
+        reloadToken: String = ""
+    ) {
+        self.candidates = candidates
+        self.fallback = fallback
+        self.maxPixelSize = maxPixelSize
+        self.placeholderSymbol = placeholderSymbol
+        self.reloadToken = reloadToken
+    }
+
+    private struct LoadKey: Hashable {
+        let candidates: [URL]
+        let reloadToken: String
+    }
 
     var body: some View {
         Group {
@@ -27,14 +58,24 @@ struct AsyncThumbnailImage: View {
                 }
             }
         }
-        .task(id: url) {
-            guard let url else {
+        .task(id: LoadKey(candidates: candidates, reloadToken: reloadToken)) {
+            let urls = candidates
+            let fallback = fallback
+            guard !urls.isEmpty || fallback != nil else {
                 image = nil
                 return
             }
-            let targetSize = maxPixelSize
-            let cgImage = await Task.detached(priority: .utility) {
-                Self.loadDownsampledCGImage(from: url, maxPixelSize: targetSize)
+            let targetSize = max(32, maxPixelSize)
+            let cgImage = await Task.detached(priority: .utility) { () -> CGImage? in
+                for url in urls {
+                    if let loaded = ImageFileLoader.downsampledImage(at: url, maxPixelSize: targetSize) {
+                        return loaded
+                    }
+                }
+                if let url = fallback?() {
+                    return ImageFileLoader.downsampledImage(at: url, maxPixelSize: targetSize)
+                }
+                return nil
             }.value
             if !Task.isCancelled {
                 if let cgImage {
@@ -44,18 +85,5 @@ struct AsyncThumbnailImage: View {
                 }
             }
         }
-    }
-
-    private nonisolated static func loadDownsampledCGImage(from url: URL, maxPixelSize: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

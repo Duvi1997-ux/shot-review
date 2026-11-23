@@ -107,6 +107,13 @@ public struct WaitResponse: Codable, Equatable, Sendable {
     public let noteImagePaths: [String: CompositedNoteImages]
     public let questions: [ClaudeQuestion]
     public let message: String?
+    /// Set when the wait ended without events for good: `superseded` (a newer `shot_wait` from the
+    /// same Claude session took over) or `cancelled`. The caller should stop waiting.
+    public let endReason: String?
+    /// Set when the response carries events. If the reply never reaches Claude (the call was
+    /// cancelled, or Claude Code went away), `POST /api/wait/requeue` with this id puts the events
+    /// back in the inbox for the next wait.
+    public let deliveryId: UUID?
 
     public init(
         hasEvents: Bool,
@@ -115,7 +122,9 @@ public struct WaitResponse: Codable, Equatable, Sendable {
         notes: [Note] = [],
         noteImagePaths: [String: CompositedNoteImages] = [:],
         questions: [ClaudeQuestion] = [],
-        message: String? = nil
+        message: String? = nil,
+        endReason: String? = nil,
+        deliveryId: UUID? = nil
     ) {
         self.hasEvents = hasEvents
         self.filmId = filmId
@@ -124,5 +133,41 @@ public struct WaitResponse: Codable, Equatable, Sendable {
         self.noteImagePaths = noteImagePaths
         self.questions = questions
         self.message = message
+        self.endReason = endReason
+        self.deliveryId = deliveryId
+    }
+
+    public static let supersededMessage =
+        "This shot_wait was replaced by a newer shot_wait call; nothing to do here."
+    public static let cancelledMessage = "Wait cancelled."
+}
+
+/// Body of `POST /api/wait/requeue`.
+public struct RequeueDeliveryRequest: Codable, Equatable, Sendable {
+    public let deliveryId: UUID
+
+    public init(deliveryId: UUID) {
+        self.deliveryId = deliveryId
+    }
+}
+
+/// Body of `POST /api/films/<id>/notes/confirm-imported`: `nil` confirms every imported note.
+public struct ConfirmImportedNotesRequest: Codable, Equatable, Sendable {
+    public let noteIds: [UUID]?
+
+    public init(noteIds: [UUID]? = nil) {
+        self.noteIds = noteIds
+    }
+}
+
+/// Identifies one `shot_wait` call: `id` is the MCP server process (one per Claude session),
+/// `seq` counts its calls, so a newer call can take over from one Claude moved to the background.
+public struct WaitClient: Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let seq: Int
+
+    public init(id: String, seq: Int) {
+        self.id = id
+        self.seq = seq
     }
 }

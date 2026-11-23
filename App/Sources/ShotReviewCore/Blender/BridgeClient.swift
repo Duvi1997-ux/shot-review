@@ -23,21 +23,48 @@ public enum BridgeClientError: Error, LocalizedError, Sendable {
     }
 }
 
-public protocol BridgeCommunicating: Sendable {
+/// Every bridge client can also hand the render queue a snapshot of the open file; the default
+/// below asks the bridge for one, and test doubles may override it.
+public protocol BridgeCommunicating: SnapshotProviding {
     func listBridges() async -> [BridgeRegistration]
     func findBridge(forFilmPath filmPath: String?) async -> BridgeRegistration?
     func ping(bridge: BridgeRegistration) async throws -> BridgePingResponse
     func scene(bridge: BridgeRegistration, detail: String) async throws -> JSONValue
     func exec(bridge: BridgeRegistration, code: String, label: String) async throws -> BridgeExecResult
+    /// Runs code and lets the bridge report which of `shots` the edit touched.
+    func exec(bridge: BridgeRegistration, code: String, label: String, shots: [BridgeShotRef]) async throws -> BridgeExecResult
     func snapshot(bridge: BridgeRegistration, path: String) async throws -> BridgeSnapshotResult
     func look(bridge: BridgeRegistration, camera: String?, frame: Int, width: Int, path: String) async throws -> BridgeLookResult
     func save(bridge: BridgeRegistration) async throws -> BridgeSaveResult
     func shots(bridge: BridgeRegistration) async throws -> DetectedFilmInfo
 }
 
+public extension BridgeCommunicating {
+    func exec(bridge: BridgeRegistration, code: String, label: String, shots: [BridgeShotRef]) async throws -> BridgeExecResult {
+        try await exec(bridge: bridge, code: code, label: label)
+    }
+
+    /// Saves a copy of `blendPath` to the film's snapshots folder when a bridge has it open, then
+    /// applies `SnapshotRetention`. Returns nil when no bridge has the file open.
+    func snapshotIfOpen(film: Film, blendPath: String, revision: Int) async throws -> String? {
+        guard let bridge = await findBridge(forFilmPath: blendPath) else {
+            return nil
+        }
+        let snapshotsDir = AppPaths.snapshotsDir(forMainBlendPath: film.mainBlendPath)
+        try FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
+        let destination = AppPaths.snapshotURL(forMainBlendPath: film.mainBlendPath, revision: revision)
+        let result = try await snapshot(bridge: bridge, path: destination.path)
+        guard result.ok, FileManager.default.fileExists(atPath: result.path) else {
+            return nil
+        }
+        SnapshotRetention.prune(in: snapshotsDir)
+        return result.path
+    }
+}
+
 // MARK: - Bridge Client Actor
 
-public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
+public actor BridgeClient: BridgeCommunicating {
     public let paths: AppPaths
     private let session: URLSession
     private let tokenProvider: (@Sendable () async -> String?)?
@@ -54,13 +81,12 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
 
     // MARK: - Discovery & Stale PID Pruning
 
+    /// Whether a bridge's Blender process is still running. Blender always runs as the same user
+    /// as Shot Review, so a process we may not signal (`EPERM`) belongs to someone else, typically a
+    /// reused pid on a shared Mac, and must not get the hub token (S4).
     public static func isProcessAlive(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }
-        let res = Darwin.kill(pid, 0)
-        if res == 0 {
-            return true
-        }
-        return errno == EPERM
+        return Darwin.kill(pid, 0) == 0
     }
 
     public static func normalizedPath(_ rawPath: String) -> String {
@@ -96,7 +122,12 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
     }
 
     public func findBridge(forFilmPath filmPath: String?) async -> BridgeRegistration? {
-        let bridges = await listBridges()
+        Self.match(in: await listBridges(), forFilmPath: filmPath)
+    }
+
+    /// The bridge with `filmPath` open (as typed, or with symlinks resolved); with no path, the
+    /// only bridge when exactly one is connected.
+    public static func match(in bridges: [BridgeRegistration], forFilmPath filmPath: String?) -> BridgeRegistration? {
         if let filmPath, !filmPath.isEmpty {
             let targetStd = Self.normalizedPath(filmPath)
             let targetResolved = Self.resolvedPath(filmPath)
@@ -123,18 +154,42 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
         return try await send(bridge: bridge, method: "GET", path: "/scene?detail=\(encodedDetail)", timeout: 30)
     }
 
+    /// Runs code with no film known: the bridge works out the open file's shots itself.
     public func exec(bridge: BridgeRegistration, code: String, label: String) async throws -> BridgeExecResult {
-        struct Payload: Encodable {
-            let code: String
-            let label: String
+        try await sendExec(bridge: bridge, payload: Self.execPayload(code: code, label: label, shots: nil))
+    }
+
+    /// Runs code for a known film. `shots` is sent even when empty (none of the film's shots are in
+    /// the open file), so the bridge marks no shots instead of guessing from its own detection (B15).
+    public func exec(
+        bridge: BridgeRegistration,
+        code: String,
+        label: String,
+        shots: [BridgeShotRef]
+    ) async throws -> BridgeExecResult {
+        try await sendExec(bridge: bridge, payload: Self.execPayload(code: code, label: label, shots: shots))
+    }
+
+    struct ExecPayload: Encodable {
+        let code: String
+        let label: String
+        let shots: [BridgeShotRef]?
+
+        func encode(to encoder: Encoder) throws {
+            enum Keys: String, CodingKey { case code, label, shots }
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(code, forKey: .code)
+            try c.encode(label, forKey: .label)
+            try c.encodeIfPresent(shots, forKey: .shots)
         }
-        return try await send(
-            bridge: bridge,
-            method: "POST",
-            path: "/exec",
-            body: Payload(code: code, label: label),
-            timeout: 135
-        )
+    }
+
+    static func execPayload(code: String, label: String, shots: [BridgeShotRef]?) -> ExecPayload {
+        ExecPayload(code: code, label: label, shots: shots)
+    }
+
+    private func sendExec(bridge: BridgeRegistration, payload: ExecPayload) async throws -> BridgeExecResult {
+        try await send(bridge: bridge, method: "POST", path: "/exec", body: payload, timeout: 135)
     }
 
     public func snapshot(bridge: BridgeRegistration, path: String) async throws -> BridgeSnapshotResult {
@@ -180,51 +235,6 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
         try await send(bridge: bridge, method: "GET", path: "/shots", timeout: 30)
     }
 
-    // MARK: - SnapshotProviding
-
-    public func snapshotIfOpen(film: Film, blendPath: String, revision: Int) async throws -> String? {
-        guard let bridge = await findBridge(forFilmPath: blendPath) else {
-            return nil
-        }
-        let snapshotsDir = AppPaths.snapshotsDir(forMainBlendPath: film.mainBlendPath)
-        try FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
-        let destination = AppPaths.snapshotURL(forMainBlendPath: film.mainBlendPath, revision: revision)
-        let result = try await snapshot(bridge: bridge, path: destination.path)
-        guard result.ok, FileManager.default.fileExists(atPath: result.path) else {
-            return nil
-        }
-        Self.pruneSnapshots(in: snapshotsDir, keepNewest: 3)
-        return result.path
-    }
-
-    /// Retains only the newest `keepNewest` `.blend` snapshots per SPEC §7.
-    public static func pruneSnapshots(in snapshotsDir: URL, keepNewest: Int = 3) {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: snapshotsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-        let blends = urls
-            .filter { $0.pathExtension.lowercased() == "blend" }
-            .sorted { lhs, rhs in
-                let lRev = Int(lhs.deletingPathExtension().lastPathComponent) ?? -1
-                let rRev = Int(rhs.deletingPathExtension().lastPathComponent) ?? -1
-                if lRev != rRev {
-                    return lRev > rRev
-                }
-                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lDate > rDate
-            }
-        guard blends.count > keepNewest else { return }
-        for stale in blends.dropFirst(keepNewest) {
-            try? fm.removeItem(at: stale)
-        }
-    }
-
     // MARK: - HTTP Helpers
 
     private func resolveToken() async throws -> String {
@@ -241,10 +251,20 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
         bridge: BridgeRegistration,
         method: String,
         path: String,
+        bodyData: Data? = nil,
         timeout: TimeInterval
     ) async throws -> Response {
-        let data = try await rawRequest(bridge: bridge, method: method, path: path, bodyData: nil, timeout: timeout)
-        return try ShotReviewJSON.makeDecoder().decode(Response.self, from: data)
+        let data = try await LoopbackHTTP.request(
+            session: session,
+            port: bridge.port,
+            method: method,
+            path: path,
+            bearerToken: try await resolveToken(),
+            bodyData: bodyData,
+            timeout: timeout,
+            errors: BridgeClientError.self
+        )
+        return try LoopbackHTTP.decode(data)
     }
 
     private func send<Body: Encodable, Response: Decodable>(
@@ -254,71 +274,6 @@ public actor BridgeClient: BridgeCommunicating, SnapshotProviding {
         body: Body,
         timeout: TimeInterval
     ) async throws -> Response {
-        let bodyData = try ShotReviewJSON.makeEncoder(prettyPrinted: false).encode(body)
-        let data = try await rawRequest(bridge: bridge, method: method, path: path, bodyData: bodyData, timeout: timeout)
-        return try ShotReviewJSON.makeDecoder().decode(Response.self, from: data)
-    }
-
-    private func rawRequest(
-        bridge: BridgeRegistration,
-        method: String,
-        path: String,
-        bodyData: Data?,
-        timeout: TimeInterval
-    ) async throws -> Data {
-        let token = try await resolveToken()
-        let urlString = "http://127.0.0.1:\(bridge.port)\(path)"
-        guard let url = URL(string: urlString) else {
-            throw BridgeClientError.invalidURL(urlString)
-        }
-
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = method
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if let bodyData {
-            request.httpBody = bodyData
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw BridgeClientError.invalidResponse
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            struct ErrorPayload: Decodable { let error: String }
-            let message = (try? ShotReviewJSON.makeDecoder().decode(ErrorPayload.self, from: data).error)
-                ?? String(data: data, encoding: .utf8)
-                ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            throw BridgeClientError.httpError(statusCode: http.statusCode, message: message)
-        }
-        return data
-    }
-}
-
-/// Bridges any `BridgeCommunicating` implementation into `SnapshotProviding` for `RenderQueue`.
-public struct BridgeSnapshotAdapter: SnapshotProviding, Sendable {
-    private let bridgeClient: any BridgeCommunicating
-
-    public init(bridgeClient: any BridgeCommunicating) {
-        self.bridgeClient = bridgeClient
-    }
-
-    public func snapshotIfOpen(film: Film, blendPath: String, revision: Int) async throws -> String? {
-        if let native = bridgeClient as? (any SnapshotProviding) {
-            return try await native.snapshotIfOpen(film: film, blendPath: blendPath, revision: revision)
-        }
-        guard let bridge = await bridgeClient.findBridge(forFilmPath: blendPath) else {
-            return nil
-        }
-        let snapshotsDir = AppPaths.snapshotsDir(forMainBlendPath: film.mainBlendPath)
-        try FileManager.default.createDirectory(at: snapshotsDir, withIntermediateDirectories: true)
-        let destination = AppPaths.snapshotURL(forMainBlendPath: film.mainBlendPath, revision: revision)
-        let result = try await bridgeClient.snapshot(bridge: bridge, path: destination.path)
-        guard result.ok, FileManager.default.fileExists(atPath: result.path) else {
-            return nil
-        }
-        BridgeClient.pruneSnapshots(in: snapshotsDir, keepNewest: 3)
-        return result.path
+        try await send(bridge: bridge, method: method, path: path, bodyData: LoopbackHTTP.encode(body), timeout: timeout)
     }
 }

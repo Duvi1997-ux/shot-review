@@ -26,46 +26,19 @@ struct SettingsView: View {
     private static let resolutionOptions: [Int] = [25, 50, 75, 100]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Brand.Space.s24) {
-                HStack(alignment: .center) {
-                    Text("Settings")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Brand.Colors.text)
-                    Spacer()
-                    Text("Shot Review \(ShotReviewInfo.version)")
-                        .font(Brand.Font.mono(11))
-                        .foregroundStyle(Brand.Colors.text3)
-                        .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, Brand.Space.s4)
-                        .brandBadge()
-                }
-
-                // 1. Claude & Blender Setup (SPEC §11.4)
-                claudeAndBlenderSetupSection
-
-                // 2. Blender Executable
-                blenderSection
-
-                // 3. Preview Defaults & Render Priority
-                HStack(alignment: .top, spacing: Brand.Space.s16) {
-                    previewDefaultsSection
-                        .frame(maxWidth: .infinity)
-                    renderPrioritySection
-                        .frame(maxWidth: .infinity)
-                }
-
-                // 4. Storage & Clean-Up
-                storageSection
-
-                // 5. Hub Diagnostics
-                hubDiagnosticsSection
-            }
-            .padding(Brand.Space.s24)
-            .frame(maxWidth: 960, alignment: .leading)
+        // The Settings window (M2): a grouped Form, opened by Shot Review > Settings… (⌘,).
+        Form {
+            claudeAndBlenderSetupSection
+            blenderSection
+            previewDefaultsSection
+            renderPrioritySection
+            storageSection
+            hubDiagnosticsSection
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .background(Brand.Colors.bg)
+        .frame(minWidth: 600, idealWidth: 680, minHeight: 520, idealHeight: 760)
         .task {
             await refreshAll()
         }
@@ -98,10 +71,12 @@ struct SettingsView: View {
                         isCleaningUp = false
                         cleanupTargetReport = nil
                         let formatted = Self.formatBytes(result.reclaimedBytes)
+                        let moved = "Moved \(Self.itemCount(result.trashedCount)) to the Trash and freed \(formatted)."
                         if result.failures.isEmpty {
-                            cleanupBannerMessage = "Moved \(result.trashedCount) item(s) to Trash (\(formatted) reclaimed)."
+                            cleanupBannerMessage = moved
                         } else {
-                            cleanupBannerMessage = "Moved \(result.trashedCount) item(s) to Trash (\(formatted)); \(result.failures.count) item(s) could not be moved."
+                            let failed = result.failures.count
+                            cleanupBannerMessage = moved + " \(Self.itemCount(failed)) couldn't be moved, so \(failed == 1 ? "it's" : "they're") still in place."
                         }
                     }
                 }
@@ -112,40 +87,12 @@ struct SettingsView: View {
     // MARK: - Section 1: Claude & Blender Setup
 
     private var claudeAndBlenderSetupSection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            HStack {
-                Label("Claude & Blender Setup", systemImage: "sparkles")
-                    .font(.headline)
-                    .foregroundStyle(Brand.Colors.text)
-
-                Spacer()
-
-                Button {
-                    Task { await refreshSetupChecks() }
-                } label: {
-                    Label("Re-check", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                .controlSize(.small)
-                .disabled(isCheckingSetup || runningAction != nil)
-            }
-
-            HStack(spacing: Brand.Space.s8) {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(Brand.Colors.accent)
-                Text("Start a new Claude chat after connecting so Claude Code picks up the MCP server.")
-                    .font(.callout)
-                    .foregroundStyle(Brand.Colors.text2)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, Brand.Space.s12)
-            .padding(.vertical, Brand.Space.s8)
-            .brandField(fill: Brand.Colors.raised)
-
+        Section {
             if let message = setupFeedbackMessage {
                 HStack(spacing: Brand.Space.s8) {
                     Image(systemName: setupFeedbackIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(setupFeedbackIsWarning ? Brand.Colors.accent : Color.green)
+                        .foregroundStyle(setupFeedbackIsWarning ? BrandChrome.Status.warning : BrandChrome.Status.success)
+                        .accessibilityHidden(true)
                     Text(message)
                         .font(.callout)
                         .foregroundStyle(Brand.Colors.text)
@@ -154,7 +101,6 @@ struct SettingsView: View {
                         Button("Show JSON…") {
                             showingFallbackJSONSheet = true
                         }
-                        .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                         .controlSize(.small)
                     }
                     Button {
@@ -164,271 +110,209 @@ struct SettingsView: View {
                             .font(.caption)
                     }
                     .buttonStyle(BrandCircleIconButtonStyle(size: 22))
+                    .help("Dismiss message")
                     .accessibilityLabel("Dismiss message")
                 }
-                .padding(.horizontal, Brand.Space.s12)
-                .padding(.vertical, Brand.Space.s8)
-                .brandField(fill: Brand.Colors.raised)
             }
 
-            VStack(spacing: Brand.Space.s8) {
-                SetupCheckRow(
-                    title: "MCP server registered",
-                    subtitle: "~/.claude.json",
-                    status: setupSnapshot?.mcpServer,
-                    actionTitle: buttonTitle(for: setupSnapshot?.mcpServer, installLabel: "Connect"),
-                    isWorking: runningAction == .mcp,
-                    workingLabel: "Verifying…",
-                    isDisabled: runningAction != nil,
-                    onAction: { runMCPInstall() }
-                )
+            SetupCheckRow(
+                title: "MCP server registered",
+                subtitle: "~/.claude.json",
+                status: setupSnapshot?.mcpServer,
+                actionTitle: buttonTitle(for: setupSnapshot?.mcpServer, installLabel: "Connect"),
+                isWorking: runningAction == .mcp,
+                workingLabel: "Verifying…",
+                isDisabled: runningAction != nil,
+                onAction: { runMCPInstall() }
+            )
 
-                SetupCheckRow(
-                    title: "Skill installed",
-                    subtitle: "~/.claude/skills/shot-review/SKILL.md",
-                    status: setupSnapshot?.skill,
-                    actionTitle: buttonTitle(for: setupSnapshot?.skill, installLabel: "Install"),
-                    isWorking: runningAction == .skill,
-                    workingLabel: "Installing…",
-                    isDisabled: runningAction != nil,
-                    onAction: { runSkillInstall() }
-                )
+            SetupCheckRow(
+                title: "Skill installed",
+                subtitle: "~/.claude/skills/shot-review/SKILL.md",
+                status: setupSnapshot?.skill,
+                actionTitle: buttonTitle(for: setupSnapshot?.skill, installLabel: "Install"),
+                isWorking: runningAction == .skill,
+                workingLabel: "Installing…",
+                isDisabled: runningAction != nil,
+                onAction: { runSkillInstall() }
+            )
 
-                SetupCheckRow(
-                    title: "Blender add-on installed",
-                    subtitle: "Shot Review Bridge (\(setupSnapshot?.blenderVersion ?? "5.2"))",
-                    status: setupSnapshot?.blenderAddon,
-                    actionTitle: buttonTitle(for: setupSnapshot?.blenderAddon, installLabel: "Install"),
-                    isWorking: runningAction == .blenderAddon,
-                    workingLabel: "Installing…",
-                    isDisabled: runningAction != nil,
-                    onAction: { runBlenderAddonInstall() }
-                )
+            SetupCheckRow(
+                title: "Blender add-on installed",
+                subtitle: "Shot Review Bridge (\(setupSnapshot?.blenderVersion ?? "5.2"))",
+                status: setupSnapshot?.blenderAddon,
+                actionTitle: buttonTitle(for: setupSnapshot?.blenderAddon, installLabel: "Install"),
+                isWorking: runningAction == .blenderAddon,
+                workingLabel: "Installing…",
+                isDisabled: runningAction != nil,
+                onAction: { runBlenderAddonInstall() }
+            )
+        } header: {
+            HStack {
+                Label("Claude & Blender Setup", systemImage: "sparkles")
+                Spacer()
+                Button {
+                    Task { await refreshSetupChecks() }
+                } label: {
+                    Label("Re-check", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(isCheckingSetup || runningAction != nil)
             }
+        } footer: {
+            Text("Start a new Claude chat after connecting so Claude Code picks up the MCP server.")
+                .font(.callout)
+                .foregroundStyle(Brand.Colors.text2)
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Section 2: Blender Executable
 
     private var blenderSection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            HStack(spacing: Brand.Space.s8) {
-                Label("Blender", systemImage: "cube")
-                    .font(.headline)
-                    .foregroundStyle(Brand.Colors.text)
-
-                if let fullVer = setupSnapshot?.blenderFullVersion {
-                    Text("Blender \(fullVer)")
-                        .font(Brand.Font.mono(11, weight: .medium))
-                        .foregroundStyle(Brand.Colors.accent)
-                        .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, 3)
-                        .brandBadge(fill: Brand.Colors.accentSoft)
-                } else if !FileManager.default.isExecutableFile(atPath: viewModel.settings.blenderPath) {
-                    Label("Executable not found", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.red)
-                        .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, 3)
-                        .brandBadge(fill: Color.red.opacity(0.14))
-                }
-
-                Spacer()
-
+        Section {
+            LabeledContent {
                 Button("Choose…") {
                     chooseBlenderExecutable()
                 }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .controlSize(.small)
-            }
+            } label: {
+                VStack(alignment: .leading, spacing: Brand.Space.s4) {
+                    Text(viewModel.settings.blenderPath)
+                        .font(Brand.Font.mono(12))
+                        .foregroundStyle(Brand.Colors.text)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(viewModel.settings.blenderPath)
 
-            Text(viewModel.settings.blenderPath)
-                .font(Brand.Font.mono(12))
-                .foregroundStyle(Brand.Colors.text)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, Brand.Space.s12)
-                .padding(.vertical, Brand.Space.s8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .brandField()
+                    if let fullVer = setupSnapshot?.blenderFullVersion {
+                        Text("Blender \(fullVer)")
+                            .font(Brand.Font.mono(11, weight: .medium))
+                            .foregroundStyle(Brand.Colors.accent)
+                    } else if !FileManager.default.isExecutableFile(atPath: viewModel.settings.blenderPath) {
+                        Label("Blender isn't at this path. Choose it again.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(BrandChrome.Status.destructive)
+                    }
+                }
+            }
+        } header: {
+            Label("Blender", systemImage: "cube")
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Section 3: Preview Defaults
 
     private var previewDefaultsSection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            Label("Preview Defaults", systemImage: "eye")
-                .font(.headline)
-                .foregroundStyle(Brand.Colors.text)
-
-            VStack(alignment: .leading, spacing: Brand.Space.s12) {
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text("Engine")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Picker(
-                        "Preview Engine",
-                        selection: Binding(
-                            get: { viewModel.settings.defaultPreviewSettings.engine },
-                            set: { newEngine in
-                                var preview = viewModel.settings.defaultPreviewSettings
-                                preview.engine = newEngine
-                                viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
-                            }
-                        )
-                    ) {
-                        ForEach(PreviewEngine.allCases, id: \.self) { engine in
-                            Text(engine.displayName).tag(engine)
-                        }
+        Section {
+            Picker(
+                "Engine",
+                selection: Binding(
+                    get: { viewModel.settings.defaultPreviewSettings.engine },
+                    set: { newEngine in
+                        var preview = viewModel.settings.defaultPreviewSettings
+                        preview.engine = newEngine
+                        viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                )
+            ) {
+                ForEach(PreviewEngine.allCases, id: \.self) { engine in
+                    Text(engine.displayName).tag(engine)
                 }
+            }
+            .pickerStyle(.segmented)
 
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text("Resolution")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Picker(
-                        "Preview Resolution",
-                        selection: Binding(
-                            get: { nearestResolutionOption(viewModel.settings.defaultPreviewSettings.percent) },
-                            set: { newPercent in
-                                var preview = viewModel.settings.defaultPreviewSettings
-                                preview.percent = newPercent
-                                viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
-                            }
-                        )
-                    ) {
-                        ForEach(Self.resolutionOptions, id: \.self) { pct in
-                            Text("\(pct)%").tag(pct)
-                        }
+            Picker(
+                "Resolution",
+                selection: Binding(
+                    get: { nearestResolutionOption(viewModel.settings.defaultPreviewSettings.percent) },
+                    set: { newPercent in
+                        var preview = viewModel.settings.defaultPreviewSettings
+                        preview.percent = newPercent
+                        viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                )
+            ) {
+                ForEach(Self.resolutionOptions, id: \.self) { pct in
+                    Text("\(pct)%").tag(pct)
                 }
+            }
+            .pickerStyle(.segmented)
 
-                HStack {
-                    Text("Samples")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Spacer()
+            Stepper(
+                value: Binding(
+                    get: { max(4, min(128, viewModel.settings.defaultPreviewSettings.samples)) },
+                    set: { newSamples in
+                        var preview = viewModel.settings.defaultPreviewSettings
+                        preview.samples = newSamples
+                        viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
+                    }
+                ),
+                in: 4...128,
+                step: 4
+            ) {
+                LabeledContent("Samples") {
                     Text("\(viewModel.settings.defaultPreviewSettings.samples)")
                         .font(Brand.Font.mono(13, weight: .semibold))
                         .foregroundStyle(Brand.Colors.text)
-                        .frame(minWidth: 34, alignment: .trailing)
-                    Stepper(
-                        "Samples",
-                        value: Binding(
-                            get: { max(4, min(128, viewModel.settings.defaultPreviewSettings.samples)) },
-                            set: { newSamples in
-                                var preview = viewModel.settings.defaultPreviewSettings
-                                preview.samples = newSamples
-                                viewModel.updateSettings(PatchSettingsRequest(defaultPreviewSettings: preview))
-                            }
-                        ),
-                        in: 4...128,
-                        step: 4
-                    )
-                    .labelsHidden()
                 }
             }
+        } header: {
+            Label("Preview Defaults", systemImage: "eye")
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Section 4: Render Priority
 
     private var renderPrioritySection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            Label("Render Priority", systemImage: "gauge.with.dots.needle.33percent")
-                .font(.headline)
-                .foregroundStyle(Brand.Colors.text)
-
-            VStack(alignment: .leading, spacing: Brand.Space.s12) {
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text("Preview Renders")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Picker(
-                        "Preview Priority",
-                        selection: Binding(
-                            get: { viewModel.settings.previewPriority },
-                            set: { newPriority in
-                                viewModel.updateSettings(PatchSettingsRequest(previewPriority: newPriority))
-                            }
-                        )
-                    ) {
-                        ForEach(RenderPriority.allCases, id: \.self) { priority in
-                            Text(priority.displayName).tag(priority)
-                        }
+        Section {
+            Picker(
+                "Preview renders",
+                selection: Binding(
+                    get: { viewModel.settings.previewPriority },
+                    set: { newPriority in
+                        viewModel.updateSettings(PatchSettingsRequest(previewPriority: newPriority))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                )
+            ) {
+                ForEach(RenderPriority.allCases, id: \.self) { priority in
+                    Text(priority.displayName).tag(priority)
                 }
-
-                VStack(alignment: .leading, spacing: Brand.Space.s4) {
-                    Text("Final Renders")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(Brand.Colors.text2)
-                    Picker(
-                        "Final Priority",
-                        selection: Binding(
-                            get: { viewModel.settings.finalPriority },
-                            set: { newPriority in
-                                viewModel.updateSettings(PatchSettingsRequest(finalPriority: newPriority))
-                            }
-                        )
-                    ) {
-                        ForEach(RenderPriority.allCases, id: \.self) { priority in
-                            Text(priority.displayName).tag(priority)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-
-                Text("Background priority runs Blender under `taskpolicy -b` so your Mac stays responsive while rendering.")
-                    .font(.caption)
-                    .foregroundStyle(Brand.Colors.text3)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            .pickerStyle(.segmented)
+
+            Picker(
+                "Final renders",
+                selection: Binding(
+                    get: { viewModel.settings.finalPriority },
+                    set: { newPriority in
+                        viewModel.updateSettings(PatchSettingsRequest(finalPriority: newPriority))
+                    }
+                )
+            ) {
+                ForEach(RenderPriority.allCases, id: \.self) { priority in
+                    Text(priority.displayName).tag(priority)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Label("Render Priority", systemImage: "gauge.with.dots.needle.33percent")
+        } footer: {
+            Text("Background priority runs Blender under `taskpolicy -b` so your Mac stays responsive while rendering.")
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Section 5: Storage & Clean-Up
 
     private var storageSection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            HStack {
-                Label("Storage", systemImage: "internaldrive")
-                    .font(.headline)
-                    .foregroundStyle(Brand.Colors.text)
-
-                Spacer()
-
-                Button {
-                    viewModel.refreshStorageReports()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                .controlSize(.small)
-            }
-
+        Section {
             if let cleanupBannerMessage {
                 HStack(spacing: Brand.Space.s8) {
                     Image(systemName: "trash")
                         .foregroundStyle(Brand.Colors.accent)
+                        .accessibilityHidden(true)
                     Text(cleanupBannerMessage)
                         .font(.callout)
                         .foregroundStyle(Brand.Colors.text)
@@ -440,162 +324,154 @@ struct SettingsView: View {
                             .font(.caption)
                     }
                     .buttonStyle(BrandCircleIconButtonStyle(size: 22))
+                    .help("Dismiss cleanup message")
                     .accessibilityLabel("Dismiss cleanup message")
                 }
-                .padding(.horizontal, Brand.Space.s12)
-                .padding(.vertical, Brand.Space.s8)
-                .brandField(fill: Brand.Colors.raised)
             }
 
             if viewModel.films.isEmpty {
                 Text("No films in your library yet. Open a .blend file to track its .shotreview/ cache size.")
                     .font(.callout)
-                    .foregroundStyle(Brand.Colors.text3)
-                    .padding(.vertical, Brand.Space.s4)
+                    .foregroundStyle(Brand.Colors.text2)
             } else {
-                VStack(spacing: Brand.Space.s8) {
-                    ForEach(viewModel.storageReports) { report in
-                        HStack(spacing: Brand.Space.s12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(report.filmName)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Brand.Colors.text)
-                                Text(report.dataDir.path)
-                                    .font(Brand.Font.mono(11))
-                                    .foregroundStyle(Brand.Colors.text3)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-
-                            Spacer()
-
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(Self.formatBytes(report.totalBytes))
-                                    .font(Brand.Font.mono(12, weight: .medium))
-                                    .foregroundStyle(Brand.Colors.text)
-                                if report.reclaimableBytes > 0 {
-                                    Text("\(Self.formatBytes(report.reclaimableBytes)) reclaimable (\(report.reclaimableItems.count))")
-                                        .font(.caption)
-                                        .foregroundStyle(Brand.Colors.accent)
-                                } else {
-                                    Text("Up to date")
-                                        .font(.caption)
-                                        .foregroundStyle(Brand.Colors.text3)
-                                }
-                            }
-
-                            Button("Clean up…") {
-                                cleanupTargetReport = report
-                            }
-                            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                            .controlSize(.small)
-                            .disabled(report.reclaimableItems.isEmpty)
+                ForEach(viewModel.storageReports) { report in
+                    HStack(spacing: Brand.Space.s12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(report.filmName)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Brand.Colors.text)
+                            Text(report.dataDir.path)
+                                .font(Brand.Font.mono(11))
+                                .foregroundStyle(Brand.Colors.text2)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(report.dataDir.path)
                         }
-                        .padding(.horizontal, Brand.Space.s12)
-                        .padding(.vertical, Brand.Space.s8)
-                        .brandField()
+
+                        Spacer()
+
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(Self.formatBytes(report.totalBytes))
+                                .font(Brand.Font.mono(12, weight: .medium))
+                                .foregroundStyle(Brand.Colors.text)
+                            if report.reclaimableBytes > 0 {
+                                Text("\(Self.formatBytes(report.reclaimableBytes)) can be freed (\(Self.itemCount(report.reclaimableItems.count)))")
+                                    .font(.caption)
+                                    .foregroundStyle(Brand.Colors.accent)
+                            } else {
+                                Text("Up to date")
+                                    .font(.caption)
+                                    .foregroundStyle(Brand.Colors.text2)
+                            }
+                        }
+
+                        Button("Clean Up…") {
+                            cleanupTargetReport = report
+                        }
+                        .controlSize(.small)
+                        .disabled(report.reclaimableItems.isEmpty)
                     }
                 }
             }
+        } header: {
+            HStack {
+                Label("Storage", systemImage: "internaldrive")
+                Spacer()
+                Button {
+                    viewModel.refreshStorageReports()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+            }
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Section 6: Hub Diagnostics
 
     private var hubDiagnosticsSection: some View {
-        VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            HStack {
-                Label("Hub Diagnostics", systemImage: "network")
-                    .font(.headline)
-                    .foregroundStyle(Brand.Colors.text)
-
-                Spacer()
-
+        Section {
+            LabeledContent("Local hub") {
                 if let discovery = viewModel.hubDiscovery {
                     Text("127.0.0.1:\(discovery.port) · PID \(discovery.pid)")
                         .font(Brand.Font.mono(12))
                         .foregroundStyle(Brand.Colors.accent)
-                        .padding(.horizontal, Brand.Space.s8)
-                        .padding(.vertical, Brand.Space.s4)
-                        .brandBadge(fill: Brand.Colors.accentSoft)
+                        .textSelection(.enabled)
                 } else {
                     Text("Starting…")
                         .font(.caption)
-                        .foregroundStyle(Brand.Colors.text3)
+                        .foregroundStyle(Brand.Colors.text2)
                 }
+            }
 
-                Button {
-                    viewModel.refreshBridges()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(BrandCircleIconButtonStyle(size: 26))
-                .help("Refresh connected Blender bridges")
+            LabeledContent("Version") {
+                Text("Shot Review \(ShotReviewInfo.version)")
+                    .font(Brand.Font.mono(12))
+                    .foregroundStyle(Brand.Colors.text2)
+            }
 
+            LabeledContent("Logs") {
                 Button {
                     viewModel.revealLogsFolder()
                 } label: {
                     Label("Reveal Logs in Finder", systemImage: "folder")
                 }
-                .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                 .controlSize(.small)
             }
 
-            Divider()
-                .overlay(Brand.Colors.line)
+            LabeledContent("Connected Blender bridges", value: "\(viewModel.connectedBridges.count)")
 
-            VStack(alignment: .leading, spacing: Brand.Space.s8) {
-                Text("Connected Blender Bridges")
-                    .font(.callout.weight(.medium))
+            if viewModel.connectedBridges.isEmpty {
+                Text("No live Blender bridges connected. Open a .blend file in Blender with Shot Review Bridge enabled.")
+                    .font(.caption)
                     .foregroundStyle(Brand.Colors.text2)
-
-                if viewModel.connectedBridges.isEmpty {
-                    Text("No live Blender bridges connected. Open a .blend file in Blender with Shot Review Bridge enabled.")
-                        .font(.caption)
-                        .foregroundStyle(Brand.Colors.text3)
-                } else {
-                    ForEach(viewModel.connectedBridges, id: \.pid) { bridge in
-                        HStack(spacing: Brand.Space.s12) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: Brand.Space.s8) {
-                                    Text("Blender \(bridge.blender)")
-                                        .font(.callout.weight(.medium))
-                                        .foregroundStyle(Brand.Colors.text)
-                                    Text("127.0.0.1:\(bridge.port)")
-                                        .font(Brand.Font.mono(11))
-                                        .foregroundStyle(Brand.Colors.text2)
-                                    if bridge.dirty {
-                                        Text("Unsaved")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(Brand.Colors.accent)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .brandBadge(fill: Brand.Colors.accentSoft)
-                                    }
-                                }
-                                Text(bridge.filepath.isEmpty ? "(Unsaved file)" : bridge.filepath)
+            } else {
+                ForEach(viewModel.connectedBridges, id: \.pid) { bridge in
+                    HStack(spacing: Brand.Space.s12) {
+                        Circle()
+                            .fill(BrandChrome.Status.success)
+                            .frame(width: 8, height: 8)
+                            .accessibilityLabel("Connected")
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: Brand.Space.s8) {
+                                Text("Blender \(bridge.blender)")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(Brand.Colors.text)
+                                Text("127.0.0.1:\(bridge.port)")
                                     .font(Brand.Font.mono(11))
-                                    .foregroundStyle(Brand.Colors.text3)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                    .foregroundStyle(Brand.Colors.text2)
+                                if bridge.dirty {
+                                    Text("Unsaved")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Brand.Colors.accent)
+                                        .padding(BrandChrome.Inset.badge)
+                                        .brandBadge(fill: Brand.Colors.accentSoft)
+                                }
                             }
-                            Spacer()
+                            Text(bridge.filepath.isEmpty ? "Not saved yet" : bridge.filepath)
+                                .font(Brand.Font.mono(11))
+                                .foregroundStyle(Brand.Colors.text2)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(bridge.filepath)
                         }
-                        .padding(.horizontal, Brand.Space.s12)
-                        .padding(.vertical, Brand.Space.s8)
-                        .brandField()
+                        Spacer()
                     }
                 }
             }
+        } header: {
+            HStack {
+                Label("Hub Diagnostics", systemImage: "network")
+                Spacer()
+                Button {
+                    viewModel.refreshBridges()
+                } label: {
+                    Label("Refresh Bridges", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help("Refresh connected Blender bridges")
+            }
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 
     // MARK: - Actions & Helpers
@@ -704,6 +580,11 @@ struct SettingsView: View {
         Self.resolutionOptions.min(by: { abs($0 - value) < abs($1 - value) }) ?? 50
     }
 
+    /// "1 item" / "3 items" (no "(s)" plurals).
+    static func itemCount(_ count: Int) -> String {
+        count == 1 ? "1 item" : "\(count) items"
+    }
+
     static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
@@ -726,6 +607,7 @@ private struct SetupCheckRow: View {
             statusIcon
                 .font(.title3)
                 .frame(width: 22)
+                .accessibilityLabel(statusAccessibilityLabel)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Brand.Space.s8) {
@@ -734,7 +616,7 @@ private struct SetupCheckRow: View {
                         .foregroundStyle(Brand.Colors.text)
                     Text(subtitle)
                         .font(Brand.Font.mono(11))
-                        .foregroundStyle(Brand.Colors.text3)
+                        .foregroundStyle(Brand.Colors.text2)
                         .lineLimit(1)
                 }
 
@@ -756,14 +638,11 @@ private struct SetupCheckRow: View {
                 }
             } else {
                 Button(actionTitle, action: onAction)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                     .controlSize(.small)
                     .disabled(isDisabled)
+                    .accessibilityLabel("\(actionTitle): \(title)")
             }
         }
-        .padding(.horizontal, Brand.Space.s12)
-        .padding(.vertical, Brand.Space.s8)
-        .brandField()
     }
 
     @ViewBuilder
@@ -771,25 +650,35 @@ private struct SetupCheckRow: View {
         switch status?.state {
         case .installed:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(Color.green)
+                .foregroundStyle(BrandChrome.Status.success)
         case .needsUpdate:
             Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                 .foregroundStyle(Brand.Colors.accent)
         case .warning:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.red)
+                .foregroundStyle(BrandChrome.Status.destructive)
         case .missing:
             Image(systemName: "circle.dashed")
-                .foregroundStyle(Brand.Colors.text3)
+                .foregroundStyle(Brand.Colors.text2)
         case nil:
             ProgressView()
                 .controlSize(.small)
         }
     }
 
+    private var statusAccessibilityLabel: String {
+        switch status?.state {
+        case .installed: "Installed"
+        case .needsUpdate: "Needs update"
+        case .warning: "Problem"
+        case .missing: "Not installed"
+        case nil: "Checking"
+        }
+    }
+
     private var detailColor: Color {
         switch status?.state {
-        case .warning: Color.red
+        case .warning: BrandChrome.Status.destructive
         case .needsUpdate: Brand.Colors.accent
         default: Brand.Colors.text2
         }
@@ -818,6 +707,7 @@ private struct MCPFallbackJSONSheet: View {
                 }
                 .buttonStyle(BrandCircleIconButtonStyle(size: 26))
                 .keyboardShortcut(.cancelAction)
+                .help("Close")
                 .accessibilityLabel("Close")
             }
 
@@ -834,7 +724,7 @@ private struct MCPFallbackJSONSheet: View {
                     .padding(Brand.Space.s12)
             }
             .frame(height: 180)
-            .brandField(fill: Brand.Colors.bg)
+            .brandRow(fill: Brand.Colors.bg)
 
             HStack {
                 Button {
@@ -854,7 +744,7 @@ private struct MCPFallbackJSONSheet: View {
                 Spacer()
 
                 Button("Done", action: onDismiss)
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .buttonStyle(BrandGlassCapsuleButtonStyle())
             }
         }
         .padding(Brand.Space.s24)
@@ -881,8 +771,7 @@ private struct CleanupConfirmationSheet: View {
                 Text(SettingsView.formatBytes(report.reclaimableBytes))
                     .font(Brand.Font.mono(12, weight: .semibold))
                     .foregroundStyle(Brand.Colors.accent)
-                    .padding(.horizontal, Brand.Space.s8)
-                    .padding(.vertical, 3)
+                    .padding(BrandChrome.Inset.chip)
                     .brandBadge(fill: Brand.Colors.accentSoft)
             }
 
@@ -897,8 +786,7 @@ private struct CleanupConfirmationSheet: View {
                             Text(item.category.displayName)
                                 .font(Brand.Font.mono(10, weight: .medium))
                                 .foregroundStyle(Brand.Colors.text2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(BrandChrome.Inset.badge)
                                 .brandBadge()
 
                             Text(item.description)
@@ -914,7 +802,7 @@ private struct CleanupConfirmationSheet: View {
                         }
                         .padding(.horizontal, Brand.Space.s12)
                         .padding(.vertical, Brand.Space.s8)
-                        .brandField()
+                        .brandRow()
                     }
                 }
             }
@@ -928,7 +816,7 @@ private struct CleanupConfirmationSheet: View {
 
                 Spacer()
 
-                Button {
+                Button(role: .destructive) {
                     onConfirm(report.reclaimableItems)
                 } label: {
                     if isCleaningUp {
@@ -938,10 +826,12 @@ private struct CleanupConfirmationSheet: View {
                             Text("Moving to Trash…")
                         }
                     } else {
-                        Label("Move \(report.reclaimableItems.count) Item(s) to Trash", systemImage: "trash")
+                        let count = report.reclaimableItems.count
+                        Label(count == 1 ? "Move 1 Item to Trash" : "Move \(count) Items to Trash", systemImage: "trash")
                     }
                 }
-                .buttonStyle(BrandGlassPrimaryButtonStyle())
+                // Destructive: system red, never the accent (app-brand).
+                .buttonStyle(BrandDestructiveCapsuleButtonStyle())
                 .disabled(isCleaningUp || report.reclaimableItems.isEmpty)
             }
         }

@@ -538,7 +538,7 @@ struct M4MCPTests {
         let updatedSh010 = try #require(updatedFilmAfterExec.shots.first { $0.id == sh010.id })
         #expect(updatedSh010.dirtyPreview == true)
         #expect(updatedSh010.dirtyFinal == true)
-        #expect(updatedSh010.dirtyReason == "Camera edited: Nudge Cam_sh010 drift")
+        #expect(updatedSh010.dirtyReason == "Nudge Cam_sh010 drift (Camera \"Cam_sh010\" changed)")
 
         let notesAfterExec = await hub.getNotes(filmId: filmId)
         let noteAfterExec = try #require(notesAfterExec.first { $0.id == createdNote.id })
@@ -719,7 +719,7 @@ struct M4MCPTests {
         for rev in 1...5 {
             try Data("rev\(rev)".utf8).write(to: snapDir.appendingPathComponent("\(rev).blend"))
         }
-        BridgeClient.pruneSnapshots(in: snapDir, keepNewest: 3)
+        SnapshotRetention.prune(in: snapDir, keepNewest: 3)
         let remaining = try FileManager.default.contentsOfDirectory(atPath: snapDir.path).sorted()
         #expect(remaining == ["3.blend", "4.blend", "5.blend"])
 

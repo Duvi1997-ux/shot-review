@@ -294,7 +294,8 @@ struct M3NotesTests {
         )
         #expect(fixedNote.status == .fixed)
         #expect(fixedNote.fixedAt != nil)
-        #expect(fixedNote.fixedInRev == film.revision)
+        // The fix lands in the next preview of the note's shot; its revision is stamped when that render finishes.
+        #expect(fixedNote.fixedInRev == nil)
         #expect(fixedNote.replies.last?.from == .claude)
         #expect(fixedNote.changedDatablocks?.count == 2)
 

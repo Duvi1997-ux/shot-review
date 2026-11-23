@@ -50,20 +50,13 @@ public struct HubClient: Sendable {
         try await send(method: "GET", path: "/api/films/\(id.uuidString)")
     }
 
-    public func addBlend(filmId: UUID, path: String) async throws -> Film {
-        try await send(method: "POST", path: "/api/films/\(filmId.uuidString)/add-blend", body: AddBlendRequest(path: path))
-    }
-
-    public func redetectFilm(id: UUID) async throws -> Film {
-        try await send(method: "POST", path: "/api/films/\(id.uuidString)/redetect")
+    /// Removes a film from the library; its files stay on disk (M6).
+    public func removeFilm(id: UUID) async throws {
+        _ = try await rawRequest(method: "DELETE", path: "/api/films/\(id.uuidString)")
     }
 
     public func patchShot(filmId: UUID, shotId: UUID, patch: PatchShotRequest) async throws -> Film {
         try await send(method: "PATCH", path: "/api/films/\(filmId.uuidString)/shots/\(shotId.uuidString)", body: patch)
-    }
-
-    public func triggerOpen(path: String) async throws -> Film {
-        try await send(method: "POST", path: "/api/open", body: OpenFilmRequest(path: path))
     }
 
     public func getSettings() async throws -> AppSettings {
@@ -117,10 +110,6 @@ public struct HubClient: Sendable {
             method: "POST",
             path: "/api/films/\(filmId.uuidString)/assemble-final"
         )
-    }
-
-    public func listJobs() async throws -> [RenderJob] {
-        try await send(method: "GET", path: "/api/jobs")
     }
 
     public func getJob(id: UUID) async throws -> RenderJob {
@@ -208,17 +197,45 @@ public struct HubClient: Sendable {
         )
     }
 
-    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90) async throws -> WaitResponse {
+    public func waitForEvents(filmId: UUID? = nil, seconds: Int = 90, client: WaitClient? = nil) async throws -> WaitResponse {
         let clamped = max(1, min(100, seconds))
         var queryItems: [String] = ["seconds=\(clamped)"]
         if let filmId {
             queryItems.append("film=\(filmId.uuidString)")
+        }
+        if let client {
+            let encodedId = client.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? client.id
+            queryItems.append("client=\(encodedId)")
+            queryItems.append("seq=\(client.seq)")
         }
         let path = "/api/wait?\(queryItems.joined(separator: "&"))"
         return try await send(
             method: "GET",
             path: path,
             timeoutInterval: TimeInterval(clamped + 20)
+        )
+    }
+
+    public func cancelWait(client: WaitClient) async throws {
+        let _: JSONValue = try await send(method: "POST", path: "/api/wait/cancel", body: client)
+    }
+
+    /// Puts the events of a `shot_wait` reply that never reached Claude back in the inbox (B4).
+    public func requeueWait(deliveryId: UUID) async throws {
+        let _: JSONValue = try await send(
+            method: "POST",
+            path: "/api/wait/requeue",
+            body: RequeueDeliveryRequest(deliveryId: deliveryId)
+        )
+    }
+
+    /// Confirms imported notes (from a `.shotreview` folder made elsewhere) as Duvan's own, so they
+    /// can reach Claude (S1). `noteIds == nil` confirms all of the film's imported notes.
+    public func confirmImportedNotes(filmId: UUID, noteIds: [UUID]? = nil) async throws -> [Note] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/notes/confirm-imported",
+            body: ConfirmImportedNotesRequest(noteIds: noteIds)
         )
     }
 
@@ -277,11 +294,10 @@ public struct HubClient: Sendable {
         let data = try await rawRequest(
             method: method,
             path: path,
-            bodyData: nil,
             tokenOverride: tokenOverride,
             timeoutInterval: timeoutInterval
         )
-        return try ShotReviewJSON.makeDecoder().decode(Response.self, from: data)
+        return try LoopbackHTTP.decode(data)
     }
 
     public func send<Body: Encodable, Response: Decodable>(
@@ -291,15 +307,14 @@ public struct HubClient: Sendable {
         tokenOverride: String? = nil,
         timeoutInterval: TimeInterval = 120
     ) async throws -> Response {
-        let bodyData = try ShotReviewJSON.makeEncoder(prettyPrinted: false).encode(body)
         let data = try await rawRequest(
             method: method,
             path: path,
-            bodyData: bodyData,
+            bodyData: LoopbackHTTP.encode(body),
             tokenOverride: tokenOverride,
             timeoutInterval: timeoutInterval
         )
-        return try ShotReviewJSON.makeDecoder().decode(Response.self, from: data)
+        return try LoopbackHTTP.decode(data)
     }
 
     public func rawRequest(
@@ -311,34 +326,15 @@ public struct HubClient: Sendable {
         timeoutInterval: TimeInterval = 120
     ) async throws -> Data {
         let discovery = try readDiscovery()
-        let urlString = "http://127.0.0.1:\(discovery.port)\(path)"
-        guard let url = URL(string: urlString) else {
-            throw HubClientError.invalidURL(urlString)
-        }
-
-        var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
-        request.httpMethod = method
-        if includeAuthHeader {
-            let token = tokenOverride ?? discovery.token
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        if let bodyData {
-            request.httpBody = bodyData
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw HubClientError.invalidResponse
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            struct ErrorPayload: Decodable { let error: String }
-            let message = (try? ShotReviewJSON.makeDecoder().decode(ErrorPayload.self, from: data).error)
-                ?? String(data: data, encoding: .utf8)
-                ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            throw HubClientError.httpError(statusCode: http.statusCode, message: message)
-        }
-        return data
+        return try await LoopbackHTTP.request(
+            session: session,
+            port: discovery.port,
+            method: method,
+            path: path,
+            bearerToken: includeAuthHeader ? (tokenOverride ?? discovery.token) : nil,
+            bodyData: bodyData,
+            timeout: timeoutInterval,
+            errors: HubClientError.self
+        )
     }
 }

@@ -23,6 +23,7 @@ When Duvan asks to review a Blender film or mentions **Shot Review**:
 3. Tell Duvan in one sentence to watch the film in Shot Review, draw notes on frames, and press **Send to Claude**.
 4. Immediately call `shot_wait` instead of ending your turn.
 5. If `shot_wait` returns `"Nothing from Duvan yet; call shot_wait again."`, call `shot_wait` again right away.
+6. If Duvan writes in the chat while you are waiting, answer him, then call `shot_wait` again right away so his Shot Review answers reach you here. An older `shot_wait` that later reports it was replaced by a newer one needs nothing from you.
 
 ## Fix notes from Duvan
 
@@ -31,13 +32,15 @@ When `shot_wait` delivers notes (or when reading notes with `shot_notes`):
 1. Inspect each note's annotated frame picture, shot name, camera, and Blender frame number (`blendFrame`).
 2. Read the live Blender scene with `blender_scene` (`summary` first, then `full` or `object:<name>` if needed).
 3. Make small, labelled edits with `blender_exec`:
-   - Set `label` to a short description of what changed (Blender records one undo step named `Claude: <label>`).
+   - Set `label` to a short description of what changed (Blender records one undo step named `Claude: <label>`). Code that only reads the scene adds no undo step and puts the playhead back.
    - Pass `note` (the note UUID) so changed datablocks attach to the note.
-4. Check your own change visually with `blender_look` before reporting it fixed.
+   - The reply's `shotsMarkedDirty` lists the shots Shot Review found changed (their camera changed, or a changed object is in frame); `sharedDatablocksChanged` lists world, light and scene-setting changes that may affect every shot.
+4. Check your own change visually with `blender_look` (a clean view through the shot's camera) before reporting it fixed.
 5. When there is a visual or creative choice (such as lighting warmth, framing, or finish), use `shot_ask` with clickable options (and optional image paths) in Shot Review instead of asking in chat.
 6. Update each note with `shot_note_update`:
-   - Use `status: "fixed"` with a 1–2 sentence `reply` describing what changed, and list every affected shot in `shots_touched` (defaults to the note's own shot).
-   - Use `status: "question"` or `"wontfix"` with a clear reply when you need clarification or cannot apply a change.
+   - Use `status: "fixed"` with a 1–2 sentence `reply` describing what changed. Add any shot the edit changes that Shot Review can't see in frame (a reflection or shadow) to `shots_touched` (defaults to the note's own shot).
+   - Use `status: "noted"` with a short thank-you `reply` for a note that needs no change (praise, an FYI).
+   - Use `status: "question"` when you need clarification, and `"wontfix"` only when you decline a requested change, with a clear reply.
 7. After finishing the batch of notes:
    - Call `blender_save` to save Duvan's open `.blend` file.
    - Call `shot_preview` for the touched shots.
