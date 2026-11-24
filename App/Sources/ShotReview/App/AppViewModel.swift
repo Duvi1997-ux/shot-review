@@ -16,6 +16,8 @@ enum SidebarDestination: Hashable {
 final class AppViewModel {
     let hub: HubService
     let playerController = PlayerController()
+    /// Voice notes while playing: the mic button's state and the listening session.
+    let voiceNotes: VoiceNoteController
     let notificationManager = NotificationManager()
 
     var films: [Film] = []
@@ -70,6 +72,9 @@ final class AppViewModel {
     var draftNoteText: String = ""
     var draftRangeEnd: Int? = nil
     var selectedNoteId: UUID? = nil
+    /// The draft whose text, drawing and range are in the composer to be changed; nil while the
+    /// composer makes a new note.
+    var editingNoteId: UUID? = nil
     var noteFieldFocusTrigger: Int = 0
     var copiedMessageFeedback: Bool = false
     /// A draft note is on its way to the hub; a second Return doesn't add it twice (B6).
@@ -87,12 +92,37 @@ final class AppViewModel {
     /// it is recognised and opens without asking (S5).
     private var didLoadLibrary = false
     private var pendingLinkPaths: [String] = []
+    /// True from launch until the library's films are loaded (only when it has films to load). The
+    /// window then shows what it is waiting on instead of "No films yet".
+    private(set) var isLoadingLibrary = false
+    /// Set once loading has taken longer than `libraryStartupNoticeDelay`: usually macOS asking
+    /// whether Shot Review may read the films' drive, which loading waits on.
+    private(set) var libraryStartupNotice: LibraryStartupNotice?
+    @ObservationIgnored var libraryStartupNoticeDelay: Duration = LibraryStartupNotice.delay
+    /// Test hook: runs before the hub starts and holds loading back the way macOS's question about a
+    /// drive does. In a running app, `SHOTREVIEW_TEST_STARTUP_HOLD=<seconds>` sets it.
+    @ObservationIgnored var holdLibraryLoading: (@Sendable () async -> Void)? = {
+        guard let text = ProcessInfo.processInfo.environment["SHOTREVIEW_TEST_STARTUP_HOLD"],
+              let seconds = Double(text), seconds > 0
+        else { return nil }
+        return { try? await Task.sleep(for: .seconds(seconds)) }
+    }()
 
     init(hub: HubService = HubService()) {
         self.hub = hub
+        voiceNotes = VoiceNoteController(player: playerController)
         plainKeyGate = PlainKeyShortcutGate { [weak self] accepts in
             guard let self, self.mainWindowAcceptsPlainKeys != accepts else { return }
             self.mainWindowAcceptsPlainKeys = accepts
+        }
+        voiceNotes.reactionDelay = { [weak self] in
+            self?.settings.voiceNoteReactionDelay ?? VoiceNoteTiming.defaultReactionDelay
+        }
+        voiceNotes.onPhrase = { [weak self] placement, text, filmId in
+            self?.addVoiceNote(placement: placement, text: text, filmId: filmId)
+        }
+        voiceNotes.onProblem = { [weak self] message in
+            self?.errorBanner = AppErrorBanner(message: message, detail: nil)
         }
     }
 
@@ -215,6 +245,7 @@ final class AppViewModel {
         hasStarted = true
         notificationManager.requestAuthorizationIfNeeded()
         observeReturningVideos()
+        showLibraryIsLoading()
 
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -226,6 +257,7 @@ final class AppViewModel {
 
         Task { [weak self] in
             guard let self else { return }
+            await self.holdLibraryLoading?()
             do {
                 let discovery = try await hub.start()
                 self.hubDiscovery = discovery
@@ -247,11 +279,30 @@ final class AppViewModel {
                 self.errorBanner = AppFailure.startHub.banner(error)
             }
             self.didLoadLibrary = true
+            self.isLoadingLibrary = false
+            self.libraryStartupNotice = nil
             let links = self.pendingLinkPaths
             self.pendingLinkPaths.removeAll()
             for path in links {
                 self.openFilmFromLink(path: path)
             }
+        }
+    }
+
+    /// Marks the library as loading, and after a moment says what it is waiting on. The film list
+    /// (`films.json`) is on this Mac, so reading it here never waits on a drive; the films' own data
+    /// is beside each film, and the hub's start waits there when macOS asks about the drive.
+    private func showLibraryIsLoading() {
+        let filmPaths = FilmStore(paths: hub.paths).loadFilmLibrary().map(\.mainBlendPath)
+        guard !filmPaths.isEmpty else { return }
+        isLoadingLibrary = true
+        let delay = libraryStartupNoticeDelay
+        Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, self.isLoadingLibrary else { return }
+            self.libraryStartupNotice = LibraryStartupNotice(
+                driveNames: LibraryVolumes.externalVolumeNames(ofFilesAt: filmPaths)
+            )
         }
     }
 
@@ -273,6 +324,7 @@ final class AppViewModel {
     }
 
     func shutdown() {
+        voiceNotes.turnOff()
         playerController.pause()
         eventTask?.cancel()
         eventTask = nil
@@ -443,6 +495,12 @@ final class AppViewModel {
     /// Esc / "Cancel Drawing" / the composer's clear button: clears the shapes and the frame range,
     /// undoable with ⌘Z (M4).
     func clearDraftDrawing() {
+        // While a draft is being changed, the shapes in the composer are that note's own: this
+        // stops the editing and leaves the note as it was.
+        if editingNoteId != nil {
+            cancelEditingNote()
+            return
+        }
         draftRangeStartMark = nil
         applyDraftDrawing(shapes: [], rangeEnd: nil, actionName: "Cancel Drawing")
     }
@@ -456,6 +514,115 @@ final class AppViewModel {
         draftRangeStartMark = nil
         draftNoteText = ""
         selectedNoteId = nil
+        editingNoteId = nil
+    }
+
+    // MARK: Changing a draft note
+
+    /// The draft that is in the composer to be changed, while it is still a draft of this film.
+    var editingNote: Note? {
+        guard let editingNoteId, let film = selectedFilm else { return nil }
+        return notes(for: film.id).first { $0.id == editingNoteId && $0.canBeEdited }
+    }
+
+    /// Only the film's own drafts can be changed (not sent notes, imports, or notes carried over
+    /// from another version of a video).
+    func canEditNote(_ note: Note, filmId: UUID) -> Bool {
+        note.canBeEdited && notes(for: filmId).contains { $0.id == note.id }
+    }
+
+    /// Puts a draft's text, drawing and range into the composer, on the draft's own frame, so
+    /// Duvan can fix a misheard word, draw on it or change its range. Return saves the changes.
+    func beginEditingNote(_ note: Note) {
+        guard let film = selectedFilm, canEditNote(note, filmId: film.id) else { return }
+        undoManager?.removeAllActions(withTarget: drawingUndoTarget)
+        selectedNoteId = note.id
+        playerController.pause()
+        playerController.seek(toFilmFrame: note.filmFrame)
+        editingNoteId = note.id
+        draftNoteText = note.text
+        draftShapes = note.drawing
+        draftRangeEnd = note.rangeEnd
+        draftRangeStartMark = nil
+        noteFieldFocusTrigger += 1
+    }
+
+    /// Stops changing the draft and empties the composer; the note stays as it was saved.
+    func cancelEditingNote() {
+        guard editingNoteId != nil else { return }
+        undoManager?.removeAllActions(withTarget: drawingUndoTarget)
+        editingNoteId = nil
+        draftShapes = []
+        draftRangeEnd = nil
+        draftRangeStartMark = nil
+        draftNoteText = ""
+    }
+
+    /// The playhead moved to another shot. A range belongs to one shot, so the composer's range is
+    /// dropped; a draft being changed stops being changed once the playhead leaves its shot.
+    func playheadChangedShot() {
+        if let note = editingNote {
+            if playerController.currentShotId != note.shotId {
+                cancelEditingNote()
+            }
+            return
+        }
+        draftRangeEnd = nil
+    }
+
+    private func saveEditedNote(_ note: Note, filmId: UUID, text: String, shapes: [DrawingShape]) {
+        let rangeEnd = draftRangeEnd.flatMap { $0 > note.blendFrame ? $0 : nil }
+        isSavingDraftNote = true
+        Task {
+            defer { self.isSavingDraftNote = false }
+            do {
+                _ = try await hub.updateNote(
+                    filmId: filmId,
+                    noteId: note.id,
+                    request: UpdateNoteRequest(
+                        text: text,
+                        drawing: shapes,
+                        rangeEnd: rangeEnd,
+                        clearRangeEnd: rangeEnd == nil ? true : nil
+                    )
+                )
+                // Leave the composer alone if Duvan has moved on to something else meanwhile.
+                if self.editingNoteId == note.id {
+                    self.cancelEditingNote()
+                }
+                self.selectedNoteId = note.id
+            } catch {
+                self.errorBanner = AppFailure.updateNote.banner(error)
+            }
+        }
+    }
+
+    // MARK: Voice notes
+
+    /// The mic button and V: turns voice notes on or off for the film on screen.
+    func toggleVoiceNotes() {
+        guard selectedFilm != nil || voiceNotes.isOn else { return }
+        voiceNotes.toggle()
+    }
+
+    /// A phrase Duvan said while the film played becomes a draft like any other: he reads it,
+    /// changes or deletes it, and it reaches Claude only when he presses Send.
+    private func addVoiceNote(placement: VoiceNotePlacement, text: String, filmId: UUID) {
+        guard let film = films.first(where: { $0.id == filmId }) else { return }
+        let shot = film.shots.first { $0.id == placement.shotId }
+        let madeOnRev = shot?.previewRev ?? film.revision
+        perform(.saveVoiceNote) { [self] in
+            _ = try await hub.createNote(
+                filmId: filmId,
+                shotId: placement.shotId,
+                blendFrame: placement.blendFrame,
+                filmFrame: placement.filmFrame,
+                rangeEnd: placement.rangeEnd,
+                text: text,
+                madeOnRev: madeOnRev,
+                madeByVoice: true
+            )
+        }
     }
 
     /// Sets the draft shapes and range and registers the reverse change with the window's undo
@@ -520,6 +687,10 @@ final class AppViewModel {
     }
 
     func selectAndJumpToNote(_ note: Note) {
+        // Picking another note ends the changing of the one in the composer.
+        if editingNoteId != nil, editingNoteId != note.id {
+            cancelEditingNote()
+        }
         selectedNoteId = note.id
         playerController.pause()
         playerController.seek(toFilmFrame: note.filmFrame)
@@ -536,6 +707,14 @@ final class AppViewModel {
         guard !text.isEmpty || !shapes.isEmpty else { return }
 
         guard !isSavingDraftNote else { return }
+
+        // The composer holds a draft that is being changed: save the changes to that note.
+        if let editing = editingNote {
+            saveEditedNote(editing, filmId: film.id, text: text, shapes: shapes)
+            return
+        }
+        // The note being changed was sent or deleted meanwhile: what is in the composer becomes a new note.
+        editingNoteId = nil
 
         let rangeEnd = draftRangeEnd
         let shot = film.shots.first { $0.id == loc.shotId }
@@ -581,6 +760,9 @@ final class AppViewModel {
         if selectedNoteId == noteId {
             selectedNoteId = nil
         }
+        if editingNoteId == noteId {
+            cancelEditingNote()
+        }
         // Only Duvan's own drafts can be brought back with ⌘Z (an imported note would come back
         // as his own draft, which would skip the S1 confirmation).
         let restorable = notes(for: filmId).first { $0.id == noteId && $0.status == .draft && !$0.isUnconfirmedImport }
@@ -622,7 +804,8 @@ final class AppViewModel {
                 rangeEnd: note.rangeEnd,
                 text: note.text,
                 drawing: note.drawing,
-                madeOnRev: note.madeOnRev
+                madeOnRev: note.madeOnRev,
+                madeByVoice: note.isVoiceNote
             )
             restoredId.value = created.id
             self.selectedNoteId = created.id
@@ -1134,6 +1317,9 @@ final class AppViewModel {
         }
         if let finalPriority = patch.finalPriority {
             updated.finalPriority = finalPriority
+        }
+        if let voiceReactionDelay = patch.voiceReactionDelay {
+            updated.voiceReactionDelay = VoiceNoteTiming.clampedReactionDelay(voiceReactionDelay)
         }
         return updated
     }

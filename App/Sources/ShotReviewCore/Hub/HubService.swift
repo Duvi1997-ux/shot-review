@@ -163,17 +163,21 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
     public var defaultPreviewSettings: PreviewSettings?
     public var previewPriority: RenderPriority?
     public var finalPriority: RenderPriority?
+    /// Voice notes: seconds a note is pinned before the first word (kept between 0 and 2).
+    public var voiceReactionDelay: Double?
 
     public init(
         blenderPath: String? = nil,
         defaultPreviewSettings: PreviewSettings? = nil,
         previewPriority: RenderPriority? = nil,
-        finalPriority: RenderPriority? = nil
+        finalPriority: RenderPriority? = nil,
+        voiceReactionDelay: Double? = nil
     ) {
         self.blenderPath = blenderPath
         self.defaultPreviewSettings = defaultPreviewSettings
         self.previewPriority = previewPriority
         self.finalPriority = finalPriority
+        self.voiceReactionDelay = voiceReactionDelay
     }
 }
 
@@ -636,7 +640,8 @@ public actor HubService {
         rangeEnd: Int? = nil,
         text: String,
         drawing: [DrawingShape] = [],
-        madeOnRev: Int? = nil
+        madeOnRev: Int? = nil,
+        madeByVoice: Bool = false
     ) throws -> Note {
         guard let film = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
@@ -667,7 +672,8 @@ public actor HubService {
             drawing: drawing,
             status: .draft,
             madeOnRev: resolvedRev,
-            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, rangeEnd: validRangeEnd, drawing: drawing) : nil
+            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, rangeEnd: validRangeEnd, drawing: drawing) : nil,
+            madeByVoice: madeByVoice ? true : nil
         )
 
         var notes = notesByFilm[filmId] ?? []
@@ -2774,6 +2780,9 @@ public actor HubService {
         if let finalPriority = patch.finalPriority {
             settings.finalPriority = finalPriority
         }
+        if let voiceReactionDelay = patch.voiceReactionDelay {
+            settings.voiceReactionDelay = VoiceNoteTiming.clampedReactionDelay(voiceReactionDelay)
+        }
         try store.saveSettings(settings)
         broadcast(.settingsChanged(settings))
         return settings
@@ -3713,7 +3722,8 @@ public actor HubService {
                     rangeEnd: body.rangeEnd,
                     text: body.text,
                     drawing: body.drawing,
-                    madeOnRev: body.madeOnRev
+                    madeOnRev: body.madeOnRev,
+                    madeByVoice: body.madeByVoice == true
                 )
                 return .json(status: 201, value: note)
             }

@@ -27,5 +27,10 @@ let package = Package(
             name: "ShotReviewCoreTests",
             dependencies: ["ShotReviewCore"]
         ),
+        // Layout tests for the app's own views (the window must not reflow when a name is long).
+        .testTarget(
+            name: "ShotReviewAppTests",
+            dependencies: ["ShotReview", "ShotReviewCore"]
+        ),
     ]
 )

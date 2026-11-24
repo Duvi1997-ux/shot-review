@@ -87,6 +87,30 @@ struct ShotReviewApp: App {
 
 // MARK: - Main Shell
 
+/// The widths the main window is built from. Its smallest width is worked out from them, so the
+/// sidebar at its widest, the player column at its narrowest and the Notes panel always fit: at
+/// 1080 pt a sidebar dragged wider than about 275 pt pushed both edges of the film screen off the window.
+enum MainWindowLayout {
+    static let sidebarMinWidth: CGFloat = 220
+    static let sidebarIdealWidth: CGFloat = 250
+    static let sidebarMaxWidth: CGFloat = 320
+    static let notesPanelWidth: CGFloat = 320
+    /// Around the film screen (player column and Notes panel).
+    static let detailPadding: CGFloat = Brand.Space.s24
+    /// Between the player column and the Notes panel.
+    static let columnGap: CGFloat = Brand.Space.s16
+
+    /// The film screen at its narrowest.
+    static var detailMinWidth: CGFloat {
+        detailPadding * 2 + PlayerColumnLayout.minWidth + columnGap + notesPanelWidth
+    }
+
+    /// 1124 pt.
+    static var minWidth: CGFloat {
+        sidebarMaxWidth + detailMinWidth
+    }
+}
+
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -96,7 +120,11 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(viewModel: viewModel)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+                .navigationSplitViewColumnWidth(
+                    min: MainWindowLayout.sidebarMinWidth,
+                    ideal: MainWindowLayout.sidebarIdealWidth,
+                    max: MainWindowLayout.sidebarMaxWidth
+                )
         } detail: {
             ZStack(alignment: .top) {
                 DetailRouterView(viewModel: viewModel)
@@ -114,7 +142,7 @@ struct ContentView: View {
                 viewModel.handleDroppedFileURLs(items)
             }
         }
-        .frame(minWidth: 1080, minHeight: 660)
+        .frame(minWidth: MainWindowLayout.minWidth, minHeight: 660)
         .background {
             WindowReader { [viewModel] window in
                 viewModel.plainKeyGate?.attach(to: window)
@@ -137,6 +165,8 @@ struct ContentView: View {
             } else {
                 viewModel.playerController.pause()
             }
+            // What is being said belongs to the film that was on screen.
+            viewModel.voiceNotes.filmChanged()
         }
         .confirmationDialog(
             removalTitle,
@@ -182,22 +212,10 @@ private struct DetailRouterView: View {
             if let film = viewModel.films.first(where: { $0.id == id }) {
                 FilmDetailView(film: film, viewModel: viewModel)
             } else {
-                EmptyLibraryView(
-                    isBusy: viewModel.isBusy,
-                    busyMessage: viewModel.busyMessage,
-                    onOpenFilm: { viewModel.openFilmPanel() },
-                    onDropURLs: { viewModel.handleDroppedFileURLs($0) }
-                )
-                .navigationTitle(ShotReviewInfo.appName)
+                libraryPlaceholder
             }
         case .library:
-            EmptyLibraryView(
-                isBusy: viewModel.isBusy,
-                busyMessage: viewModel.busyMessage,
-                onOpenFilm: { viewModel.openFilmPanel() },
-                onDropURLs: { viewModel.handleDroppedFileURLs($0) }
-            )
-            .navigationTitle(ShotReviewInfo.appName)
+            libraryPlaceholder
         case .renders:
             RendersView(
                 jobs: viewModel.jobs,
@@ -212,6 +230,25 @@ private struct DetailRouterView: View {
             )
             .navigationTitle("Renders")
         }
+    }
+
+    /// The detail area with no film to show: what the library is waiting on while it loads at
+    /// launch, the empty library after that.
+    @ViewBuilder
+    private var libraryPlaceholder: some View {
+        Group {
+            if viewModel.isLoadingLibrary {
+                LibraryStartupView(notice: viewModel.libraryStartupNotice)
+            } else {
+                EmptyLibraryView(
+                    isBusy: viewModel.isBusy,
+                    busyMessage: viewModel.busyMessage,
+                    onOpenFilm: { viewModel.openFilmPanel() },
+                    onDropURLs: { viewModel.handleDroppedFileURLs($0) }
+                )
+            }
+        }
+        .navigationTitle(ShotReviewInfo.appName)
     }
 }
 
@@ -319,7 +356,7 @@ private struct FilmDetailView: View {
             }
 
             // Main Workspace: Player + Shot Strip on left, Notes Inspector on right
-            HStack(alignment: .top, spacing: Brand.Space.s16) {
+            HStack(alignment: .top, spacing: MainWindowLayout.columnGap) {
                 VStack(alignment: .leading, spacing: Brand.Space.s12) {
                     PlayerAndCanvasView(
                         film: film,
@@ -331,6 +368,8 @@ private struct FilmDetailView: View {
                         draftShapes: viewModel.draftShapes,
                         draftNoteText: $viewModel.draftNoteText,
                         draftRangeEnd: $viewModel.draftRangeEnd,
+                        editingNote: viewModel.editingNote,
+                        voiceNotes: viewModel.voiceNotes,
                         noteFieldFocusTrigger: viewModel.noteFieldFocusTrigger,
                         activeJobForFilm: viewModel.activeJob(for: film.id),
                         waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
@@ -354,6 +393,15 @@ private struct FilmDetailView: View {
                         },
                         onClearShapes: {
                             viewModel.clearDraftDrawing()
+                        },
+                        onCancelEditing: {
+                            viewModel.cancelEditingNote()
+                        },
+                        onToggleVoiceNotes: {
+                            viewModel.toggleVoiceNotes()
+                        },
+                        onShotChanged: {
+                            viewModel.playheadChangedShot()
                         }
                     )
 
@@ -391,7 +439,7 @@ private struct FilmDetailView: View {
                         }
                     )
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .playerColumnFrame()
 
                 NotesPanelView(
                     film: film,
@@ -400,9 +448,16 @@ private struct FilmDetailView: View {
                     pendingSendCount: viewModel.pendingSendCount(for: film.id),
                     channel: filmChannel,
                     selectedNoteId: viewModel.selectedNoteId,
+                    editingNoteId: viewModel.editingNote?.id,
+                    canEditNote: { note in
+                        viewModel.canEditNote(note, filmId: film.id)
+                    },
                     copiedFeedback: viewModel.copiedMessageFeedback,
                     onSelectNote: { note in
                         viewModel.selectAndJumpToNote(note)
+                    },
+                    onEditNote: { note in
+                        viewModel.beginEditingNote(note)
                     },
                     onDeleteNote: { note in
                         viewModel.deleteNote(filmId: film.id, noteId: note.id)
@@ -429,11 +484,11 @@ private struct FilmDetailView: View {
                         viewModel.showingCheckFixesSheet = true
                     }
                 )
-                .frame(width: 320)
+                .frame(width: MainWindowLayout.notesPanelWidth)
                 .frame(maxHeight: .infinity)
             }
         }
-        .padding(Brand.Space.s24)
+        .padding(MainWindowLayout.detailPadding)
         // The film's controls live in the window toolbar (M3): the title bar shows the film name,
         // and items that don't fit a narrow window move into the toolbar's overflow menu.
         .navigationTitle(film.name)

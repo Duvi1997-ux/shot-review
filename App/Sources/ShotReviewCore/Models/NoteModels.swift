@@ -108,6 +108,9 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// `shownOnVideoFrame` (the picture Duvan sees now), not on the film it was written on.
     public var shownOnFilmId: UUID?
     public var shownOnVideoFrame: Int?
+    /// `true` for a note Shot Review wrote down from what Duvan said while the film played. Its text
+    /// came from speech recognition, so a word may be misheard; he reviews it before sending.
+    public var madeByVoice: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -130,7 +133,8 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         videoSources: [VideoNoteSource]? = nil,
         mapNotice: String? = nil,
         shownOnFilmId: UUID? = nil,
-        shownOnVideoFrame: Int? = nil
+        shownOnVideoFrame: Int? = nil,
+        madeByVoice: Bool? = nil
     ) {
         self.id = id
         self.shotId = shotId
@@ -153,6 +157,7 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.mapNotice = mapNotice
         self.shownOnFilmId = shownOnFilmId
         self.shownOnVideoFrame = shownOnVideoFrame
+        self.madeByVoice = madeByVoice
     }
 }
 
@@ -197,6 +202,16 @@ extension Note {
     /// Unconfirmed imports never count; the hub's `sendNotes` skips them too (S1).
     public var isAwaitingSend: Bool {
         status.isUnsent && !isUnconfirmedImport
+    }
+
+    /// A draft of Duvan's own: its text, drawing and range can still be changed in the app.
+    public var canBeEdited: Bool {
+        status == .draft && !isUnconfirmedImport
+    }
+
+    /// `true` for a note written down from Duvan's voice.
+    public var isVoiceNote: Bool {
+        madeByVoice == true
     }
 
     /// Whether Duvan can reopen this note from the app (B18).

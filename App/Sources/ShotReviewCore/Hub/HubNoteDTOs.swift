@@ -10,6 +10,8 @@ public struct CreateNoteRequest: Codable, Equatable, Sendable {
     public var text: String
     public var drawing: [DrawingShape]
     public var madeOnRev: Int?
+    /// `true` for a note Shot Review wrote down from Duvan's voice.
+    public var madeByVoice: Bool?
 
     public init(
         shotId: UUID,
@@ -18,8 +20,10 @@ public struct CreateNoteRequest: Codable, Equatable, Sendable {
         rangeEnd: Int? = nil,
         text: String,
         drawing: [DrawingShape] = [],
-        madeOnRev: Int? = nil
+        madeOnRev: Int? = nil,
+        madeByVoice: Bool? = nil
     ) {
+        self.madeByVoice = madeByVoice
         self.shotId = shotId
         self.blendFrame = blendFrame
         self.filmFrame = filmFrame
