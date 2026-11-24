@@ -93,7 +93,13 @@ public enum VideoProbe {
     }
 
     /// The exact picture of 1-based `videoFrame`, decoded with zero time tolerance.
-    public static func frameImage(_ url: URL, videoFrame: Int, info: VideoInfo) async throws -> CGImage {
+    /// `maximumSize` decodes it scaled down to fit (thumbnails); nil gives the full picture.
+    public static func frameImage(
+        _ url: URL,
+        videoFrame: Int,
+        info: VideoInfo,
+        maximumSize: CGSize? = nil
+    ) async throws -> CGImage {
         guard videoFrame >= 1, videoFrame <= info.frameCount else {
             throw VideoProbeError.frameOutOfRange(frame: videoFrame, frameCount: info.frameCount)
         }
@@ -110,6 +116,7 @@ public enum VideoProbe {
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         generator.appliesPreferredTrackTransform = true
+        if let maximumSize { generator.maximumSize = maximumSize }
 
         // Aim half a frame into the frame so rounding can never land on its neighbour.
         let start = CMTimeAdd(trackStart, CMTimeMultiply(frameDuration, multiplier: Int32(videoFrame - 1)))

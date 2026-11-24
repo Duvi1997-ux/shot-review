@@ -25,6 +25,8 @@ final class AppViewModel {
     var carriedByFilm: [UUID: [CarriedNote]] = [:]
     /// Videos being reloaded because their file came back (so the 3-second check doesn't start another).
     @ObservationIgnored private var reloadingVideoIds: Set<UUID> = []
+    /// Observers that bring back missing videos when a drive mounts or the app comes forward.
+    @ObservationIgnored private var missingVideoObservers: [NSObjectProtocol] = []
     var channelsByFilm: [UUID: ChannelState] = [:]
     var claudeStateByFilm: [UUID: ClaudeConnectionState] = [:]
     var jobs: [RenderJob] = []
@@ -212,6 +214,7 @@ final class AppViewModel {
         guard !hasStarted else { return }
         hasStarted = true
         notificationManager.requestAuthorizationIfNeeded()
+        observeReturningVideos()
 
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -1060,6 +1063,25 @@ final class AppViewModel {
             defer { reloadingVideoIds.remove(filmId) }
             _ = try await hub.reloadVideoIfBack(filmId: filmId)
         }
+    }
+
+    /// A video whose drive was unplugged comes back by itself, selected or not: checked when a volume
+    /// mounts and when Shot Review comes forward (events only, no timer).
+    private func observeReturningVideos() {
+        let reload: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in self?.reloadMissingVideos() }
+        }
+        missingVideoObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didMountNotification, object: nil, queue: .main, using: reload),
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: reload),
+        ]
+    }
+
+    private func reloadMissingVideos() {
+        guard films.contains(where: { $0.isVideo && $0.video?.missing == true }) else { return }
+        Task { [hub] in await hub.reloadMissingVideos() }
     }
 
     func relinkFilm(filmId: UUID, to url: URL) {

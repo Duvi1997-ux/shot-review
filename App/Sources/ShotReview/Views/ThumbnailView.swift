@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import ShotReviewCore
 import SwiftUI
 
@@ -160,7 +159,10 @@ struct VideoFrameThumbnail: View {
             let frame = videoFrame
             let grabbed = await Task.detached(priority: .utility) { () -> CGImage? in
                 guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                return try? await Self.grab(url: url, videoFrame: frame, info: info, maxPixelSize: size)
+                // The exact frame (zero tolerance), decoded at thumbnail size.
+                return try? await VideoProbe.frameImage(
+                    url, videoFrame: frame, info: info, maximumSize: CGSize(width: size, height: size)
+                )
             }.value
             guard !Task.isCancelled else { return }
             if let grabbed {
@@ -171,24 +173,5 @@ struct VideoFrameThumbnail: View {
                 image = nil
             }
         }
-    }
-
-    /// The exact frame (zero tolerance, like `VideoProbe.frameImage`), decoded at thumbnail size.
-    private nonisolated static func grab(url: URL, videoFrame: Int, info: VideoInfo, maxPixelSize: Int) async throws -> CGImage {
-        let asset = AVURLAsset(url: url)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-            throw VideoProbeError.noVideoTrack
-        }
-        let trackStart = try await track.load(.timeRange).start
-        let duration = RationalFrameRate(fps: info.fps, fpsBase: info.fpsBase).frameDuration
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-        // Half a frame into the frame, so rounding never lands on its neighbour.
-        let start = CMTimeAdd(trackStart, CMTimeMultiply(duration, multiplier: Int32(videoFrame - 1)))
-        let time = CMTimeAdd(start, CMTimeMultiplyByRatio(duration, multiplier: 1, divisor: 2))
-        return try await generator.image(at: time).image
     }
 }

@@ -47,6 +47,59 @@ struct VideoMapTests {
         #expect(map.segments[0].sources[0].region == [0, 0, 0.5, 1])
     }
 
+    /// Minor 12: a map that can't be decoded says what is wrong in plain words, not Swift's own dump.
+    @Test func undecodableMapIsDescribedInPlainWords() {
+        func message(_ json: String) -> String {
+            do { _ = try VideoMapValidator.parse(Data(json.utf8)); return "" } catch { return error.localizedDescription }
+        }
+        let missingKey = message(#"{"segments":[{"name":"A","videoStart":1,"sources":[]}]}"#)
+        #expect(missingKey == "the map is not valid JSON of the expected shape (segments[0].videoEnd is missing)")
+        let wrongType = message(#"{"segments":[{"name":"A","videoStart":"one","videoEnd":2}]}"#)
+        #expect(wrongType == "the map is not valid JSON of the expected shape (segments[0].videoStart has the wrong kind of value)")
+        let broken = message("{")
+        #expect(broken == "the map is not valid JSON of the expected shape (it could not be read as JSON)")
+        for text in [missingKey, wrongType, broken] {
+            #expect(!text.contains("CodingKeys") && !text.contains("DecodingError") && !text.contains("Context"))
+        }
+    }
+
+    // MARK: Range notes (Minor 8)
+
+    @Test func rangeListsTheSourcesOfEverySegmentItTouches() {
+        // 530...710 starts in ONER, crosses the whole split and ends in the end card.
+        let found = VideoSourceResolver.sources(in: voltikMap(), videoFrame: 530, rangeEnd: 710, drawing: [])
+        #expect(found.map(\.segment) == ["ONER", "S4 split", "S4 split", "End card"])
+        #expect(found.map(\.label) == [nil, "S4L", "S4R", nil])
+        // The first source is the note's own frame; the others say where the range enters their segment.
+        #expect(found.map(\.blendFrame) == [530, 540, 540, 1])
+        #expect(found.last?.blend == endCard)
+    }
+
+    @Test func rangeInsideOneSegmentNamesOnlyThatSegment() {
+        let single = VideoSourceResolver.sources(in: voltikMap(), videoFrame: 100, drawing: [])
+        #expect(VideoSourceResolver.sources(in: voltikMap(), videoFrame: 100, rangeEnd: 539, drawing: []) == single)
+        // A range end that isn't past the start is no range.
+        #expect(VideoSourceResolver.sources(in: voltikMap(), videoFrame: 100, rangeEnd: 100, drawing: []) == single)
+        #expect(VideoSourceResolver.sources(in: voltikMap(), videoFrame: 100, rangeEnd: 540, drawing: []).count == 3)
+    }
+
+    @Test func rangeKeepsTheHalfTheDrawingPicksOnItsFirstFrame() {
+        // The pin picks S4L on frame 600; the end card the range reaches is listed whole.
+        let pin = DrawingShape(kind: .pin, points: [NormalizedPoint(x: 0.25, y: 0.5)])
+        let found = VideoSourceResolver.sources(in: voltikMap(), videoFrame: 600, rangeEnd: 705, drawing: [pin])
+        #expect(found.map(\.label) == ["S4L", nil])
+        #expect(found.map(\.blendFrame) == [600, 1])
+    }
+
+    @Test func rangeSkipsGapsAndStaysUnmappedWhenItStartsInOne() {
+        let gapped = voltikMap(segments: [voltikSegments()[0], voltikSegments()[2]])
+        // ONER, then a gap (540-700), then the end card.
+        let across = VideoSourceResolver.sources(in: gapped, videoFrame: 530, rangeEnd: 836, drawing: [])
+        #expect(across.map(\.segment) == ["ONER", "End card"])
+        // A note that starts on an unmapped frame says unmapped: Claude must not guess from a later segment.
+        #expect(VideoSourceResolver.sources(in: gapped, videoFrame: 600, rangeEnd: 720, drawing: []).isEmpty)
+    }
+
     @Test func unsortedSegmentsAreSorted() throws {
         let shuffled = [voltikSegments()[2], voltikSegments()[0], voltikSegments()[1]]
         let result = try VideoMapValidator.validate(voltikMap(segments: shuffled), videoFrameCount: 836, fileExists: { _ in true })

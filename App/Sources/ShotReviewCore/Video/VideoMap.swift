@@ -130,7 +130,7 @@ extension VideoMapError: LocalizedError {
 
 /// A soft problem with a map: the video still opens, marked "mapping unverified".
 /// Codes: overlap, pastEnd, gap, relativeBlend, missingBlend, multiSourceWithoutRegion,
-/// missingBlendStart, frameCountMismatch, unreadableSidecar, previousIgnored.
+/// missingBlendStart, frameCountMismatch, unreadableSidecar, storedMapInvalid, foreignMap, previousIgnored.
 public struct VideoMapWarning: Codable, Equatable, Hashable, Sendable {
     public var code: String
     public var message: String
@@ -155,7 +155,7 @@ public enum VideoMapValidator {
         do {
             map = try JSONDecoder().decode(VideoMap.self, from: data)
         } catch {
-            throw .invalidJSON(String(describing: error))
+            throw .invalidJSON(describe(error))
         }
         try checkHardErrors(map)
         return map
@@ -209,6 +209,30 @@ public enum VideoMapValidator {
             warnings.append(.init(code: "frameCountMismatch", message: "The map ends at frame \(last) but the video has \(videoFrameCount) frames."))
         }
         return (sorted, warnings)
+    }
+
+    /// A decoding failure in plain words ("segments[0].videoStart is missing"), never Swift's own dump.
+    private static func describe(_ error: any Error) -> String {
+        func path(_ context: DecodingError.Context, adding key: (any CodingKey)? = nil) -> String {
+            var text = ""
+            for key in context.codingPath + [key].compactMap({ $0 }) {
+                if let index = key.intValue {
+                    text += "[\(index)]"
+                } else {
+                    text += text.isEmpty ? key.stringValue : ".\(key.stringValue)"
+                }
+            }
+            return text.isEmpty ? "the map" : text
+        }
+        guard let error = error as? DecodingError else { return error.localizedDescription }
+        switch error {
+        case .keyNotFound(let key, let context): return "\(path(context, adding: key)) is missing"
+        case .valueNotFound(_, let context): return "\(path(context)) is empty"
+        case .typeMismatch(_, let context): return "\(path(context)) has the wrong kind of value"
+        case .dataCorrupted(let context):
+            return context.codingPath.isEmpty ? "it could not be read as JSON" : "\(path(context)) could not be read"
+        @unknown default: return "it could not be read"
+        }
     }
 
     private static func checkHardErrors(_ map: VideoMap) throws(VideoMapError) {

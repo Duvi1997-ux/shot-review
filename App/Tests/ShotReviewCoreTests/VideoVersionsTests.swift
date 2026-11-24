@@ -10,21 +10,6 @@ private struct VVNoDetector: ShotDetecting {
     }
 }
 
-/// Colour movies are built once per frame count and copied into each test's own folders.
-/// Each build is shared as a task so parallel tests re-entering the actor wait for it instead of each building one.
-private actor VVMovieCache {
-    static let shared = VVMovieCache()
-    private var builds: [Int: Task<URL, any Error>] = [:]
-    func movie(frames: Int) async throws -> URL {
-        if let build = builds[frames] { return try await build.value }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoVersionsTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: frames, fps: 24, fpsBase: 1.001, in: dir) }
-        builds[frames] = task
-        return try await task.value
-    }
-}
-
 /// v1 lives in `Films/test_v1/`, v2 in `Films/test_v2/`. Frame n of either movie has red n * 20.
 private struct VVFixture {
     let root: URL
@@ -37,16 +22,15 @@ private struct VVFixture {
     static let previousPath = "../test_v1/Voltik_test_v1.mov"
 
     static func make(v1Frames: Int = 10, v2Frames: Int = 10) async throws -> VVFixture {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoVersionsTests-\(UUID().uuidString)", isDirectory: true)
+        let root = VideoTestFixtures.testRoot("VideoVersionsTests")
         let films = root.appendingPathComponent("Films", isDirectory: true)
         let dir1 = films.appendingPathComponent("test_v1", isDirectory: true)
         let dir2 = films.appendingPathComponent("test_v2", isDirectory: true)
         for dir in [dir1, dir2] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         let v1 = dir1.appendingPathComponent("Voltik_test_v1.mov")
         let v2 = dir2.appendingPathComponent("Voltik_test_v2.mov")
-        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: v1Frames), to: v1)
-        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: v2Frames), to: v2)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: v1Frames), to: v1)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: v2Frames), to: v2)
         let oner = films.appendingPathComponent("ONER_final.blend")
         let other = films.appendingPathComponent("OTHER.blend")
         try Data().write(to: oner)
@@ -88,7 +72,7 @@ private struct VVFixture {
         let dir3 = root.appendingPathComponent("Films/test_v3", isDirectory: true)
         try FileManager.default.createDirectory(at: dir3, withIntermediateDirectories: true)
         let v3 = dir3.appendingPathComponent("Voltik_test_v3.mov")
-        try FileManager.default.copyItem(at: try await VVMovieCache.shared.movie(frames: 10), to: v3)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 10), to: v3)
         let map3 = VideoMap(previous: "../test_v2/Voltik_test_v2.mov", segments: [
             VideoMapSegment(name: "A", videoStart: 1, videoEnd: 6, sources: [VideoMapSource(blend: other.path, blendStart: 1)]),
             VideoMapSegment(name: "ONER", videoStart: 7, videoEnd: 10, sources: [VideoMapSource(blend: oner.path, blendStart: 3)]),

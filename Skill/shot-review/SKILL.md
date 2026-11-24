@@ -88,13 +88,14 @@ Without an inline `map`, Shot Review keeps the map it already stored for that vi
 
 ### Map errors
 
-`shot_open` refuses a map only for invalid JSON, no segments, `videoStart > videoEnd`, or a source with an empty `blend`. Everything else (overlaps, frames past the end, gaps, relative or missing paths, several sources without `region`) opens with `warnings` and "mapping unverified" (`mappingVerified: false`). A `previous` that can't be linked comes back as a `previousIgnored` warning but leaves the mapping verified. To fix a wrong map, call `shot_open` again with the corrected inline `map`; it replaces the stored map and rewrites the sidecar. Editing the sidecar on disk alone changes nothing until the next `shot_open`.
+`shot_open` refuses a map only for invalid JSON, no segments, `videoStart > videoEnd`, or a source with an empty `blend`. Everything else (overlaps, frames past the end, gaps, relative or missing paths, several sources without `region`) opens with `warnings` and "mapping unverified" (`mappingVerified: false`). A `previous` that can't be linked comes back as a `previousIgnored` warning but leaves the mapping verified. A `foreignMap` warning means Shot Review is using a map it found stored with the video from another Mac or folder; send the map again with `shot_open` to verify it. To fix a wrong map, call `shot_open` again with the corrected inline `map`; it replaces the stored map and rewrites the sidecar. Editing the sidecar on disk alone changes nothing until the next `shot_open`.
 
 ### Fixing a video note
 
 Each note payload carries `videoContext[noteId]` = `{videoPath, videoFrame, timecode, segment, sources[{segment, label, blend, scene, camera, blendFrame}], unmapped, mappingVerified, mapNotice, videoChanged}`.
 
 - **`unmapped`, or no `sources`:** do not guess. Ask Duvan which file and frame the note means (`shot_ask` or a note reply).
+- **A note with `rangeEnd`** lists the sources of every segment its range reaches: the first source(s) are the note's own frame, each later one is where the range enters that segment (`blendFrame` = that segment's first frame in the range).
 - **`mapNotice`:** the source moved after the note was sent, or a carried note's file isn't in the newer version. Read it before editing.
 - **Look** with `blender_look` and `source: {blend, scene?, camera?, frame}` (use the note's `blend` and `blendFrame`) instead of `shot`. It works only if that `.blend` is open in a connected Blender; otherwise it returns "<file> isn't open in Blender. Ask Duvan to open it, then look again." Then ask Duvan to open it. **Never open it yourself.**
 - **Scene, edits, save:** pass the source's `.blend` path as `film` to `blender_scene`, `blender_exec` and `blender_save`. `blender_exec` with the note id also finds the file.

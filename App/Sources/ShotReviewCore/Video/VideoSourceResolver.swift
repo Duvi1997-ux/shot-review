@@ -22,7 +22,32 @@ public struct VideoNoteSource: Codable, Equatable, Hashable, Sendable {
 public enum VideoSourceResolver {
     /// The source(s) behind `videoFrame`. Empty when the frame is unmapped. In a split segment the source
     /// whose region holds every drawing's centre wins; otherwise all sources of the segment are listed.
-    public static func sources(in map: VideoMap, videoFrame: Int, drawing: [DrawingShape]) -> [VideoNoteSource] {
+    ///
+    /// A range note (`rangeEnd` past `videoFrame`) also lists every source of each later segment the range
+    /// reaches, at the Blender frame where the range enters that segment: the drawing was made on the
+    /// first frame, so it only picks a half there. A range that starts on an unmapped frame stays unmapped.
+    public static func sources(
+        in map: VideoMap,
+        videoFrame: Int,
+        rangeEnd: Int? = nil,
+        drawing: [DrawingShape]
+    ) -> [VideoNoteSource] {
+        var result = startSources(in: map, videoFrame: videoFrame, drawing: drawing)
+        guard !result.isEmpty, let rangeEnd, rangeEnd > videoFrame else { return result }
+        // The same order and clipping as the shots Duvan sees (an overlapped segment starts after the earlier one).
+        var cursor = videoFrame + 1
+        for segment in map.segments.sorted(by: { $0.videoStart < $1.videoStart }) where segment.videoEnd >= cursor {
+            let entry = max(segment.videoStart, cursor)
+            guard entry <= rangeEnd else { break }
+            if segment.videoStart > videoFrame {
+                result += segment.sources.map { note(for: $0, in: segment, videoFrame: entry) }
+            }
+            cursor = segment.videoEnd + 1
+        }
+        return result
+    }
+
+    private static func startSources(in map: VideoMap, videoFrame: Int, drawing: [DrawingShape]) -> [VideoNoteSource] {
         guard let segment = map.segments.first(where: { $0.videoStart <= videoFrame && videoFrame <= $0.videoEnd })
         else { return [] }
 
@@ -39,16 +64,18 @@ public enum VideoSourceResolver {
                 chosen = [segment.sources[index]]
             }
         }
-        return chosen.map { source in
-            VideoNoteSource(
-                segment: segment.name,
-                label: source.label,
-                blend: source.blend,
-                scene: source.scene,
-                camera: source.camera,
-                blendFrame: source.blendStart + (videoFrame - segment.videoStart)
-            )
-        }
+        return chosen.map { note(for: $0, in: segment, videoFrame: videoFrame) }
+    }
+
+    private static func note(for source: VideoMapSource, in segment: VideoMapSegment, videoFrame: Int) -> VideoNoteSource {
+        VideoNoteSource(
+            segment: segment.name,
+            label: source.label,
+            blend: source.blend,
+            scene: source.scene,
+            camera: source.camera,
+            blendFrame: source.blendStart + (videoFrame - segment.videoStart)
+        )
     }
 
     /// One `Shot` per stretch of the video, tiling `1...videoFrameCount` with no overlap and no hole.

@@ -8,21 +8,6 @@ private struct VMNoDetector: ShotDetecting {
     }
 }
 
-/// A 12-frame colour movie is built once and copied into each test's own folder.
-/// The build is shared as a task so parallel tests re-entering the actor wait for it instead of each building one.
-private actor VMMovieCache {
-    static let shared = VMMovieCache()
-    private var build: Task<URL, any Error>?
-    func movie() async throws -> URL {
-        if let build { return try await build.value }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoMCPTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: 12, fps: 24, fpsBase: 1.001, in: dir) }
-        build = task
-        return try await task.value
-    }
-}
-
 /// A bridge double with several Blender windows open; it records where edits and looks went.
 private actor VMBridge: BridgeCommunicating {
     private(set) var registrations: [BridgeRegistration]
@@ -70,12 +55,11 @@ private struct VMFixture {
     let blends: [URL]
 
     static func make(bridge: VMBridge? = nil) async throws -> VMFixture {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoMCPTests-\(UUID().uuidString)", isDirectory: true)
+        let root = VideoTestFixtures.testRoot("VideoMCPTests")
         let films = root.appendingPathComponent("Films", isDirectory: true)
         try FileManager.default.createDirectory(at: films, withIntermediateDirectories: true)
         let movie = films.appendingPathComponent("Voltik_test_v1.mov")
-        try FileManager.default.copyItem(at: try await VMMovieCache.shared.movie(), to: movie)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 12), to: movie)
         let blends = ["S4L.blend", "S4R.blend", "ONER_final.blend"].map { films.appendingPathComponent($0) }
         for blend in blends { try Data().write(to: blend) }
         let hub = HubService(

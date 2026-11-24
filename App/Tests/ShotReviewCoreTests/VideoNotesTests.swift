@@ -10,22 +10,6 @@ private struct VNNoDetector: ShotDetecting {
     }
 }
 
-/// A 430-frame colour movie is built once and copied into each test's own folder.
-/// The build is shared as a task: tests run in parallel and the actor is re-entered while the first
-/// build is still encoding, so caching only the finished URL would let every test build its own copy.
-private actor VNMovieCache {
-    static let shared = VNMovieCache()
-    private var build: Task<URL, any Error>?
-    func movie() async throws -> URL {
-        if let build { return try await build.value }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoNotesTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: 430, fps: 24, fpsBase: 1.001, in: dir) }
-        build = task
-        return try await task.value
-    }
-}
-
 private struct VNFixture {
     let root: URL
     let hub: HubService
@@ -35,12 +19,11 @@ private struct VNFixture {
     let s4r: URL
 
     static func make() async throws -> VNFixture {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoNotesTests-\(UUID().uuidString)", isDirectory: true)
+        let root = VideoTestFixtures.testRoot("VideoNotesTests")
         let films = root.appendingPathComponent("Films", isDirectory: true)
         try FileManager.default.createDirectory(at: films, withIntermediateDirectories: true)
         let movie = films.appendingPathComponent("Voltik_test_v1.mov")
-        try FileManager.default.copyItem(at: try await VNMovieCache.shared.movie(), to: movie)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 430), to: movie)
         // The map's blend files exist, so the mapping counts as verified.
         let blends = ["ONER_final.blend", "S4L.blend", "S4R.blend"].map { films.appendingPathComponent($0) }
         for blend in blends { try Data().write(to: blend) }
@@ -249,6 +232,72 @@ struct VideoNotesTests {
         #expect(context.videoFrame == 3)
         #expect(context.timecode == "00:00:00:02")
         #expect(context.sources == note.videoSources)
+    }
+
+    /// Minor 9: a note shown on a newer film takes its sources from its own film's map, so the context
+    /// is verified only when both maps are, and changed when either video changed.
+    @Test func testShownOnContextCombinesBothFilms() throws {
+        func film(_ name: String, warnings: [VideoMapWarning], changed: Bool) -> Film {
+            let info = VideoInfo(frameCount: 10, fps: 24, fpsBase: 1.001, width: 64, height: 48, fileSize: 1, modifiedAt: .distantPast)
+            let map = VideoMap(segments: [
+                VideoMapSegment(name: "ONER", videoStart: 1, videoEnd: 10, sources: [VideoMapSource(blend: "/f/ONER.blend", blendStart: 1)]),
+            ])
+            return Film(
+                name: name, mainBlendPath: "/f/\(name).mov", folder: "/f", kind: .video,
+                video: VideoItemInfo(info: info, map: map, warnings: warnings, changedSinceNotes: changed)
+            )
+        }
+        let gap = VideoMapWarning(code: "gap", message: "Frames 1–2 are not mapped.")
+        func context(owner: Film, shown: Film) throws -> VideoNoteContext {
+            var note = Note(shotId: UUID(), blendFrame: 3, filmFrame: 2, text: "fix", status: .reopened, madeOnRev: 1)
+            note.shownOnFilmId = shown.id
+            note.shownOnVideoFrame = 5
+            return try #require(VideoNoteContext.contexts(film: owner, notes: [note], shownOn: { $0 == shown.id ? shown : nil })?[note.id.uuidString])
+        }
+
+        let both = try context(owner: film("v1", warnings: [], changed: false), shown: film("v2", warnings: [], changed: false))
+        #expect(both.mappingVerified && !both.videoChanged && both.videoPath == "/f/v2.mov")
+        // The owner's map (where the sources come from) is unverified: never say verified.
+        let ownerUnverified = try context(owner: film("v1", warnings: [gap], changed: false), shown: film("v2", warnings: [], changed: false))
+        #expect(!ownerUnverified.mappingVerified)
+        let shownUnverified = try context(owner: film("v1", warnings: [], changed: false), shown: film("v2", warnings: [gap], changed: false))
+        #expect(!shownUnverified.mappingVerified)
+        let ownerChanged = try context(owner: film("v1", warnings: [], changed: true), shown: film("v2", warnings: [], changed: false))
+        #expect(ownerChanged.videoChanged)
+        let shownChanged = try context(owner: film("v1", warnings: [], changed: false), shown: film("v2", warnings: [], changed: true))
+        #expect(shownChanged.videoChanged)
+    }
+
+    /// Minor 8: a range note names the sources of every segment its range reaches, and follows its
+    /// range while it is unsent.
+    @Test func testRangeNoteListsEverySegmentItTouches() async throws {
+        let f = try await VNFixture.make()
+        // S4 (split) 1-200, then ONER right after it with no gap.
+        let film = try await f.open(map: VideoMap(segments: [
+            f.map().segments[0],
+            VideoMapSegment(name: "ONER", videoStart: 201, videoEnd: 430, sources: [VideoMapSource(blend: f.oner.path, blendStart: 1)]),
+        ]))
+        let shot = f.shot(film, "S4")
+        let note = try await f.hub.createNote(
+            filmId: film.id, shotId: shot.id, blendFrame: 190, filmFrame: 189, rangeEnd: 210,
+            text: "flicker through the cut", drawing: [pin(x: 0.25, y: 0.5)]
+        )
+        #expect(note.videoSources?.map(\.blend) == [f.s4l.path, f.oner.path])
+        #expect(note.videoSources?.map(\.blendFrame) == [190, 1])
+
+        // Pulling the range back inside S4 drops ONER again; a note without a range names one segment.
+        let shorter = try await f.hub.updateNote(filmId: film.id, noteId: note.id, request: UpdateNoteRequest(rangeEnd: 195))
+        #expect(shorter.videoSources?.map(\.blend) == [f.s4l.path])
+        let longer = try await f.hub.updateNote(filmId: film.id, noteId: note.id, request: UpdateNoteRequest(rangeEnd: 300))
+        #expect(longer.videoSources?.map(\.segment) == ["S4", "ONER"])
+
+        _ = try await f.hub.sendNotes(filmId: film.id)
+        let context = try #require(await f.hub.waitForEvents(filmId: film.id, seconds: 1).videoContext?[note.id.uuidString])
+        #expect(context.segment == "S4")
+        #expect(context.sources.map(\.segment) == ["S4", "ONER"])
+        // Sent: what Claude was told stays, whatever happens to the range afterwards.
+        let afterSend = try await f.hub.updateNote(filmId: film.id, noteId: note.id, request: UpdateNoteRequest(clearRangeEnd: true))
+        #expect(afterSend.videoSources?.map(\.segment) == ["S4", "ONER"])
     }
 
     @Test func testMissingVideoFailsSendAndKeepsNoteUnsent() async throws {

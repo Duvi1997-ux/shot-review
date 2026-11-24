@@ -3,8 +3,59 @@ import CoreGraphics
 import Foundation
 @testable import ShotReviewCore
 
+/// The one folder this test run's video fixtures live in, inside `$TMPDIR`. It is deleted when the run
+/// ends; a folder left by a run that crashed is deleted when the next run starts.
+private let videoTestRunRoot: URL = {
+    let fm = FileManager.default
+    let prefix = "ShotReviewVideoTests-"
+    let tmp = fm.temporaryDirectory
+    for name in (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [] where name.hasPrefix(prefix) {
+        // "ShotReviewVideoTests-<pid>-<uuid>": only a folder whose test process is gone is removed.
+        guard let pid = name.dropFirst(prefix.count).split(separator: "-").first.flatMap({ Int32($0) }),
+              pid != getpid(), kill(pid, 0) == -1, errno == ESRCH
+        else { continue }
+        try? fm.removeItem(at: tmp.appendingPathComponent(name))
+    }
+    let root = tmp.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+    atexit(removeVideoTestRunRoot)
+    return root
+}()
+
+private func removeVideoTestRunRoot() {
+    try? FileManager.default.removeItem(at: videoTestRunRoot)
+}
+
 /// Shared helpers that build tiny real movies for the video-review tests.
 enum VideoTestFixtures {
+    /// A fresh folder for one test, inside this run's folder (so nothing is left in `$TMPDIR` afterwards).
+    static func testRoot(_ label: String) -> URL {
+        videoTestRunRoot.appendingPathComponent("\(label)-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    /// Colour movies built once per run and copied into each test's own folder.
+    /// A build is shared as a task: tests run in parallel and the actor is re-entered while the first
+    /// build is still encoding, so caching only the finished URL would let every test build its own copy.
+    /// A build that failed is forgotten, so the next test tries again.
+    actor MovieCache {
+        static let shared = MovieCache()
+        private var builds: [String: Task<URL, any Error>] = [:]
+
+        func movie(frames: Int, fps: Int = 24, fpsBase: Double = 1.001) async throws -> URL {
+            let key = "\(frames)_\(fps)_\(fpsBase)"
+            if let build = builds[key] { return try await build.value }
+            let dir = videoTestRunRoot.appendingPathComponent("shared-movies", isDirectory: true)
+            let task = Task { try await VideoTestFixtures.makeColorMovie(frames: frames, fps: fps, fpsBase: fpsBase, in: dir) }
+            builds[key] = task
+            do {
+                return try await task.value
+            } catch {
+                if builds[key] == task { builds[key] = nil }
+                throw error
+            }
+        }
+    }
+
     /// Writes an H.264 `.mov` of `frames` solid-colour frames at the exact rate `fps / fpsBase`
     /// (e.g. 24 / 1.001 = 23.976). Frame n (1-based) has red = n * 20, green = blue = 0 (so up to 12 frames
     /// stay inside 0...255). The picture is 64 x 48 and the file is named after the rate inside `dir`.

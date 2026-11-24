@@ -6,8 +6,7 @@ import Testing
 @Suite("Video probe")
 struct VideoProbeTests {
     private func tempDir() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoProbeTests-\(UUID().uuidString)", isDirectory: true)
+        VideoTestFixtures.testRoot("VideoProbeTests")
     }
 
     @Test func probeReadsRationalRates() async throws {
@@ -49,6 +48,19 @@ struct VideoProbeTests {
 
     @Test func frameImageIsExactFrameAt30000Over1001() async throws {
         try await expectExactFrames(fps: 30, fpsBase: 1.001)
+    }
+
+    /// Minor 10: thumbnails use the same exact-frame grab, only decoded smaller.
+    @Test func frameImageAtMaximumSizeIsTheSameFrameScaledDown() async throws {
+        let url = try await VideoTestFixtures.MovieCache.shared.movie(frames: 10)
+        let info = try await VideoProbe.probe(url)
+        let full = try await VideoProbe.frameImage(url, videoFrame: 6, info: info)
+        #expect(full.width == 64 && full.height == 48)
+        for frame in 1...10 {
+            let small = try await VideoProbe.frameImage(url, videoFrame: frame, info: info, maximumSize: CGSize(width: 32, height: 32))
+            #expect(small.width <= 32 && small.height <= 32 && small.width < full.width)
+            #expect(VideoTestFixtures.frameNumber(fromRed: VideoTestFixtures.centreRed(of: small)) == frame)
+        }
     }
 
     @Test func frameCountComesFromVideoTrackNotAsset() async throws {

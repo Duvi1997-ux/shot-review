@@ -10,33 +10,17 @@ private struct VPNoDetector: ShotDetecting {
     }
 }
 
-/// The 10-frame 24000/1001 movie is built once and copied into each test's own folder; parallel tests
-/// share the one build instead of each encoding their own.
-private actor VPMovieCache {
-    static let shared = VPMovieCache()
-    private var build: Task<URL, any Error>?
-    func movie() async throws -> URL {
-        if let build { return try await build.value }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoPlaybackTests-shared-\(UUID().uuidString)", isDirectory: true)
-        let task = Task { try await VideoTestFixtures.makeColorMovie(frames: 10, fps: 24, fpsBase: 1.001, in: dir) }
-        build = task
-        return try await task.value
-    }
-}
-
 private struct VPFixture {
     let root: URL
     let hub: HubService
     let movie: URL
 
     static func make() async throws -> VPFixture {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoPlaybackTests-\(UUID().uuidString)", isDirectory: true)
+        let root = VideoTestFixtures.testRoot("VideoPlaybackTests")
         let films = root.appendingPathComponent("Films", isDirectory: true)
         try FileManager.default.createDirectory(at: films, withIntermediateDirectories: true)
         let movie = films.appendingPathComponent("Voltik_test_v1.mov")
-        try FileManager.default.copyItem(at: try await VPMovieCache.shared.movie(), to: movie)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 10), to: movie)
         let hub = HubService(
             paths: AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)),
             detector: VPNoDetector(),

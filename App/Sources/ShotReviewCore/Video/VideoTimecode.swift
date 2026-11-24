@@ -55,7 +55,8 @@ public struct VideoNoteContext: Codable, Equatable, Sendable {
     ///
     /// A note shown on a newer film (`shownOnFilmId`) is described by that film: its video path, the
     /// frame it is shown at and the timecode at its rate, so the context matches the image Claude gets.
-    /// The sources stay the note's own.
+    /// The sources stay the note's own, from its own film's map, so the mapping counts as verified only
+    /// when both films' maps are, and the video as changed when either file changed.
     public static func contexts(
         film: Film,
         notes: [Note],
@@ -76,9 +77,9 @@ public struct VideoNoteContext: Codable, Equatable, Sendable {
                 segment: sources.first?.segment ?? shotNames[note.shotId] ?? "Unmapped",
                 sources: sources,
                 unmapped: sources.isEmpty,
-                mappingVerified: shownFilm.video?.mappingVerified ?? false,
+                mappingVerified: (shownFilm.video?.mappingVerified ?? false) && (film.video?.mappingVerified ?? false),
                 mapNotice: note.mapNotice,
-                videoChanged: shownFilm.video?.changedSinceNotes ?? false
+                videoChanged: (shownFilm.video?.changedSinceNotes ?? false) || (film.video?.changedSinceNotes ?? false)
             )
         }
         return result

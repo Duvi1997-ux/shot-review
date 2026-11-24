@@ -298,7 +298,7 @@ public actor HubService {
 
     nonisolated public let paths: AppPaths
     public let renderQueue: RenderQueue
-    private let store: FilmStore
+    let store: FilmStore
     private let detector: any ShotDetecting
     private let bridgeClient: any BridgeCommunicating
     private let snapshotProvider: any SnapshotProviding
@@ -314,8 +314,9 @@ public actor HubService {
     private var server: HTTPServer?
     private var discovery: HubDiscovery?
 
-    private var films: [Film] = []
-    private var notesByFilm: [UUID: [Note]] = [:]
+    // These two are not private: `HubService+Versions.swift` reads and updates them.
+    var films: [Film] = []
+    var notesByFilm: [UUID: [Note]] = [:]
     private var channelsByFilm: [UUID: ChannelState] = [:]
     private var settings: AppSettings = AppSettings()
     private var jobs: [RenderJob] = []
@@ -497,7 +498,7 @@ public actor HubService {
         subscribers.removeValue(forKey: id)
     }
 
-    private func broadcast(_ event: HubEvent) {
+    func broadcast(_ event: HubEvent) {
         for continuation in subscribers.values {
             continuation.yield(event)
         }
@@ -666,7 +667,7 @@ public actor HubService {
             drawing: drawing,
             status: .draft,
             madeOnRev: resolvedRev,
-            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, drawing: drawing) : nil
+            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, rangeEnd: validRangeEnd, drawing: drawing) : nil
         )
 
         var notes = notesByFilm[filmId] ?? []
@@ -700,15 +701,18 @@ public actor HubService {
         }
         if let newDrawing = request.drawing {
             note.drawing = newDrawing
-            // Which half of a split shot a note points at follows its drawing, until it is sent.
-            if film.isVideo, note.status.isUnsent {
-                note.videoSources = Self.resolveVideoSources(film: film, videoFrame: note.blendFrame, drawing: newDrawing)
-            }
         }
         if request.clearRangeEnd == true {
             note.rangeEnd = nil
         } else if let newRangeEnd = request.rangeEnd {
             note.rangeEnd = newRangeEnd > note.blendFrame ? newRangeEnd : nil
+        }
+        // Which half of a split shot a note points at follows its drawing, and which segments it names
+        // follows its range, until it is sent.
+        if film.isVideo, note.status.isUnsent, note.drawing != notes[noteIndex].drawing || note.rangeEnd != notes[noteIndex].rangeEnd {
+            note.videoSources = Self.resolveVideoSources(
+                film: film, videoFrame: note.blendFrame, rangeEnd: note.rangeEnd, drawing: note.drawing
+            )
         }
 
         let trimmedReply = request.reply?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2132,8 +2136,19 @@ public actor HubService {
         // The map this item already keeps in its film.json. Only an inline map replaces it: a sidecar
         // edited on disk does nothing until Claude's next `shot_open` with a map (spec Call 3), so the
         // sidecar is read only when there is no stored map yet.
-        let storedMap: VideoMap? = films.first(where: { $0.mainBlendPath == path })?.video?.map
-            ?? ((try? store.loadFilm(mainBlendPath: path)) ?? nil)?.video?.map
+        // A stored map from a film.json this Mac didn't save (S1) is used all the same, but flagged
+        // `foreignMap` until Claude sends a map: nothing here has checked where it came from.
+        let memoryFilm = films.first(where: { $0.mainBlendPath == path })
+        var storedMap = memoryFilm?.video?.map
+        var storedMapIsForeign = storedMap != nil && memoryFilm?.video?.warnings.contains { $0.code == "foreignMap" } == true
+        if storedMap == nil, var diskFilm = (try? store.loadFilm(mainBlendPath: path)) ?? nil, let diskMap = diskFilm.video?.map {
+            storedMap = diskMap
+            storedMapIsForeign = diskFilm.video?.warnings.contains { $0.code == "foreignMap" } == true
+            // Trusted like `adoptLoadedFilm` does: as the film at the place it is opened from.
+            diskFilm.mainBlendPath = path
+            diskFilm.folder = videoURL.deletingLastPathComponent().path
+            if !trust.trusts(diskFilm) { storedMapIsForeign = true }
+        }
         var usingStored = false
         if let inlineMap {
             chosen = inlineMap
@@ -2162,12 +2177,15 @@ public actor HubService {
                 if inlineGiven {
                     throw HubServiceError.validationError("The map was refused: \(error.localizedDescription)")
                 }
-                if usingStored {
-                    extraWarnings.append(.init(code: "storedMapInvalid", message: "The map Shot Review had stored no longer fits this video, so it opened without a map: \(error.localizedDescription)."))
-                } else {
-                    extraWarnings.append(.init(code: "unreadableSidecar", message: "\(sidecarURL.lastPathComponent) is not a valid map: \(error.localizedDescription)."))
-                }
+                // Only a stored map can get here: a sidecar already passed these hard checks in `parse`.
+                extraWarnings.append(.init(code: "storedMapInvalid", message: "The map Shot Review had stored no longer fits this video, so it opened without a map: \(error.localizedDescription)."))
             }
+        }
+        if usingStored, storedMapIsForeign, validatedMap != nil {
+            warnings.append(.init(
+                code: "foreignMap",
+                message: "This video's map came from another Mac or another folder and hasn't been checked. Ask Claude to open the video again with its map."
+            ))
         }
         warnings += extraWarnings
 
@@ -2265,139 +2283,6 @@ public actor HubService {
         return OpenVideoResult(film: film, warnings: warnings)
     }
 
-
-    // MARK: - Versions
-
-    /// Finds the library film for a map's `previous` path (relative to the video's folder). Links only a
-    /// video already in the library, or one with Shot Review data on disk (opened quietly). Refuses the
-    /// video itself and any link that would close a loop, with a `previousIgnored` warning.
-    private func resolvePreviousVideo(
-        _ previous: String,
-        videoURL: URL,
-        ownFilmId: UUID?
-    ) async -> (filmId: UUID?, warning: VideoMapWarning?) {
-        func ignored(_ why: String) -> (UUID?, VideoMapWarning?) {
-            (nil, VideoMapWarning(code: "previousIgnored", message: "previous \"\(previous)\" was ignored: \(why)."))
-        }
-        let base = videoURL.deletingLastPathComponent()
-        let target = (previous.hasPrefix("/") ? URL(fileURLWithPath: previous) : URL(fileURLWithPath: previous, relativeTo: base))
-            .standardizedFileURL.path
-        if target == videoURL.standardizedFileURL.path { return ignored("it is this video itself") }
-
-        var previousId = films.first { $0.isVideo && $0.mainBlendPath == target }?.id
-        if previousId == nil {
-            guard VideoProbe.isVideoPath(target), FileManager.default.fileExists(atPath: target),
-                  ((try? store.loadFilm(mainBlendPath: target)) ?? nil) != nil
-            else { return ignored("that video is not in the library") }
-            previousId = try? await openVideo(at: target, map: nil, focusUI: false, resolvePrevious: false).film.id
-        }
-        guard let previousId else { return ignored("that video could not be opened") }
-
-        // Walk the older chain: it must never come back to this video.
-        var visited: Set<UUID> = []
-        var cursor: UUID? = previousId
-        while let id = cursor {
-            if id == ownFilmId || !visited.insert(id).inserted { return ignored("the versions would link in a loop") }
-            cursor = films.first { $0.id == id }?.video?.previousFilmId
-        }
-        return (previousId, nil)
-    }
-
-    /// Notes from older versions still worth checking on this one, each with the frame of this video
-    /// that shows the same picture. They stay in their owner's notes.json.
-    ///
-    /// The whole chain of older versions is walked (loop-safe), and only the newest version shows them:
-    /// a version that has a newer one in the library hands its carried notes on. A note reopened on a
-    /// version of another line (two versions made from the same one) stays on that line.
-    public func carriedNotes(for filmId: UUID) -> [CarriedNote] {
-        guard let film = films.first(where: { $0.id == filmId }), film.isVideo,
-              !films.contains(where: { $0.id != filmId && $0.isVideo && $0.video?.previousFilmId == filmId })
-        else { return [] }
-        let older = VideoVersions.olderVersions(of: film, films: films)
-        let line = Set(older.map(\.id)).union([filmId])
-        var result: [CarriedNote] = []
-        for owner in older.reversed() {
-            let label = VideoVersions.label(of: owner)
-            for note in notesByFilm[owner.id] ?? [] {
-                guard VideoVersions.carriedStatuses.contains(note.status), !note.isUnconfirmedImport else { continue }
-                if let shownOn = note.shownOnFilmId, !line.contains(shownOn),
-                   VideoVersions.isSentFromNewerVersion(note, ownerId: owner.id, films: films) {
-                    continue
-                }
-                let match = VideoVersions.match(for: note, in: film)
-                result.append(CarriedNote(
-                    note: note,
-                    ownerFilmId: owner.id,
-                    displayVideoFrame: match.frame,
-                    fromLabel: label,
-                    matched: match.matched
-                ))
-            }
-        }
-        return result
-    }
-
-    /// The carried note as it is sent from `filmId`: shown on that version, at its matching frame.
-    private static func shownHere(_ carried: CarriedNote, on filmId: UUID) -> Note {
-        var note = carried.note
-        note.shownOnFilmId = filmId
-        note.shownOnVideoFrame = carried.displayVideoFrame
-        return note
-    }
-
-    /// Duvan reopens a carried-over note while looking at the newer version: the same note (still in its
-    /// owner's notes.json) becomes `.reopened` and remembers which video frame it is shown on, so sending
-    /// it gives Claude that picture.
-    @discardableResult
-    public func reopenCarriedNote(noteId: UUID, onFilmId: UUID, reply: String? = nil) throws -> Note {
-        guard let carried = carriedNotes(for: onFilmId).first(where: { $0.note.id == noteId }) else {
-            throw HubServiceError.noteNotFound(noteId)
-        }
-        guard carried.note.canBeReopened else {
-            throw HubServiceError.validationError("Only a fixed, noted or won't-fix note can be reopened.")
-        }
-        var updated = try updateNote(
-            filmId: carried.ownerFilmId,
-            noteId: noteId,
-            request: UpdateNoteRequest(status: .reopened, reply: reply)
-        )
-        updated.shownOnFilmId = onFilmId
-        updated.shownOnVideoFrame = carried.displayVideoFrame
-        if !carried.matched, let shownOn = films.first(where: { $0.id == onFilmId }),
-           let own = updated.videoSources?.first {
-            // The same frame number was used, but its picture may come from another .blend: say so.
-            let label = VideoVersions.label(of: shownOn)
-            let ownName = (own.blend as NSString).lastPathComponent
-            let there = Self.resolveVideoSources(film: shownOn, videoFrame: carried.displayVideoFrame, drawing: []).first
-            let tail = there.map { "comes from \(($0.blend as NSString).lastPathComponent) f \($0.blendFrame)" } ?? "isn't mapped"
-            updated.mapNotice = "\(ownName) isn't in \(label); \(label) f \(carried.displayVideoFrame) \(tail)"
-        }
-        guard let owner = films.first(where: { $0.id == carried.ownerFilmId }),
-              var notes = notesByFilm[owner.id],
-              let index = notes.firstIndex(where: { $0.id == noteId })
-        else { throw HubServiceError.noteNotFound(noteId) }
-        notes[index] = updated
-        notesByFilm[owner.id] = notes
-        try persistNotes(notes, film: owner)
-        broadcast(.notesChanged(filmId: owner.id))
-        return updated
-    }
-
-    /// Notes of older versions that were sent from `filmId`, so they are delivered through its channel
-    /// (the same rule that keeps their own version from delivering them). Imported notes Duvan hasn't
-    /// confirmed never reach Claude (S1).
-    private func notesDeliveredThrough(_ filmId: UUID) -> [(note: Note, ownerFilmId: UUID)] {
-        films.flatMap { owner -> [(note: Note, ownerFilmId: UUID)] in
-            guard owner.id != filmId else { return [] }
-            return (notesByFilm[owner.id] ?? [])
-                .filter {
-                    $0.shownOnFilmId == filmId && !$0.isUnconfirmedImport
-                        && VideoVersions.isSentFromNewerVersion($0, ownerId: owner.id, films: films)
-                }
-                .map { ($0, owner.id) }
-        }
-    }
-
     /// The frame map of a video film changed. A note stays on its video frame (the picture Duvan marked
     /// has not moved), so what changes is where that frame comes from in Blender: unsent notes are
     /// re-resolved silently, sent ones keep what Claude was told and get a `mapNotice`.
@@ -2411,7 +2296,7 @@ public actor HubService {
             if let shot = film.shots.first(where: { $0.frameStart <= note.blendFrame && note.blendFrame <= $0.frameEnd }) {
                 note.shotId = shot.id
             }
-            let fresh = Self.resolveVideoSources(film: film, videoFrame: note.blendFrame, drawing: note.drawing)
+            let fresh = Self.resolveVideoSources(film: film, videoFrame: note.blendFrame, rangeEnd: note.rangeEnd, drawing: note.drawing)
             if note.status.isUnsent {
                 note.videoSources = fresh
                 note.mapNotice = nil
@@ -2429,9 +2314,14 @@ public actor HubService {
         broadcast(.notesChanged(filmId: film.id))
     }
 
-    static func resolveVideoSources(film: Film, videoFrame: Int, drawing: [DrawingShape]) -> [VideoNoteSource] {
+    static func resolveVideoSources(
+        film: Film,
+        videoFrame: Int,
+        rangeEnd: Int? = nil,
+        drawing: [DrawingShape]
+    ) -> [VideoNoteSource] {
         guard let map = film.video?.map else { return [] }
-        return VideoSourceResolver.sources(in: map, videoFrame: videoFrame, drawing: drawing)
+        return VideoSourceResolver.sources(in: map, videoFrame: videoFrame, rangeEnd: rangeEnd, drawing: drawing)
     }
 
     static func mapNotice(for sources: [VideoNoteSource]) -> String {
@@ -2441,7 +2331,37 @@ public actor HubService {
     }
 
     /// Relinks a film whose main `.blend` file was moved or renamed on disk (SPEC §7). A video film is
-    /// relinked to its moved video file instead (same id, notes and data folder; its map stays as it was).
+    /// relinked to its moved video file instead (same id, notes and data folder; its map stays as it was),
+    /// and the file is read again, so its frame rate, size and frame count are the real ones.
+    @discardableResult
+    public func relinkFilm(filmId: UUID, newBlendPath: String) async throws -> Film {
+        guard let current = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        guard current.isVideo else { return try relinkFilmFiles(filmId: filmId, newBlendPath: newBlendPath) }
+
+        // Read the video before anything changes: a file that can't be read is refused, nothing moved.
+        let newURL = URL(fileURLWithPath: newBlendPath).standardizedFileURL
+        guard VideoProbe.isVideoPath(newURL.path), FileManager.default.fileExists(atPath: newURL.path) else {
+            throw HubServiceError.invalidBlendPath(newURL.path)
+        }
+        do {
+            _ = try await VideoProbe.probe(newURL)
+        } catch {
+            throw HubServiceError.validationError("Could not read \(newURL.lastPathComponent) as a video: \(error.localizedDescription) Nothing was changed.")
+        }
+        let relinked = try relinkFilmFiles(filmId: filmId, newBlendPath: newBlendPath)
+        // The open path probes the file, lays the stored map over its real frames again and flags a
+        // video that differs from the one the notes were made on. The version link stays as it was.
+        do {
+            return try await openVideo(at: relinked.mainBlendPath, map: nil, focusUI: false, resolvePrevious: false).film
+        } catch {
+            logger.log("Relinked '\(relinked.name)' but could not read it again: \(error.localizedDescription)", category: "hub")
+            return relinked
+        }
+    }
+
+    /// The file and library side of `relinkFilm`, in one step with no suspension.
     /// Updates `mainBlendPath`, `folder`, `name`, and `films.json`, moves `.shotreview/<stem>/`
     /// along with it, rebases extra `.blend` paths onto the new folder, and re-saves `film.json`,
     /// `notes.json`, and `channel.json` preserving all shots and notes.
@@ -2450,7 +2370,7 @@ public actor HubService {
     /// data folder, throws (changing nothing) if the data folder cannot be moved, and moves the data
     /// folder back if saving fails afterwards.
     @discardableResult
-    public func relinkFilm(filmId: UUID, newBlendPath: String) throws -> Film {
+    private func relinkFilmFiles(filmId: UUID, newBlendPath: String) throws -> Film {
         guard let index = films.firstIndex(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
@@ -2638,6 +2558,22 @@ public actor HubService {
               FileManager.default.fileExists(atPath: film.mainBlendPath)
         else { return nil }
         return try await openVideo(at: film.mainBlendPath, map: nil, focusUI: false).film
+    }
+
+    /// Every video still shown as missing whose file is there again (its drive was plugged back in) is
+    /// loaded again, selected or not. Called when a volume mounts or the app comes forward, never on a timer.
+    /// Returns the ids of the videos that came back.
+    @discardableResult
+    public func reloadMissingVideos() async -> [UUID] {
+        var reloaded: [UUID] = []
+        for id in films.filter({ $0.isVideo && $0.video?.missing == true }).map(\.id) {
+            do {
+                if try await reloadVideoIfBack(filmId: id) != nil { reloaded.append(id) }
+            } catch {
+                logger.log("Could not reload video \(id.uuidString) after its file came back: \(error.localizedDescription)", category: "hub")
+            }
+        }
+        return reloaded
     }
 
     /// Takes a film out of the library (M6). Nothing on disk is touched: the `.blend` files and
@@ -3396,7 +3332,7 @@ public actor HubService {
     }
 
     /// Saves `notes.json` and records every note except unconfirmed imports as saved on this Mac.
-    private func persistNotes(_ notes: [Note], film: Film) throws {
+    func persistNotes(_ notes: [Note], film: Film) throws {
         try store.saveNotes(notes, mainBlendPath: film.mainBlendPath)
         var changed = false
         for note in notes where trust.record(note) {
@@ -3603,7 +3539,7 @@ public actor HubService {
                     return .error(status: 400, message: "Invalid film UUID")
                 }
                 let body = try decodeBody(RelinkFilmRequest.self, from: request.body)
-                let updated = try relinkFilm(filmId: filmId, newBlendPath: body.path)
+                let updated = try await relinkFilm(filmId: filmId, newBlendPath: body.path)
                 return .json(value: updated)
             }
 

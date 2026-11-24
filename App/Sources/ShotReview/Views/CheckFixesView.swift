@@ -1103,10 +1103,11 @@ struct SharedDatablocksBannerView: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
+                // No vertical fixedSize (see `VideoStatusBanners`): it would let the text grow the window.
                 Text("Claude changed something every shot can use, so other shots may look different too.")
                     .font(.callout)
                     .foregroundStyle(Brand.Colors.text)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
                 Text("Changed: \(datablocks.joined(separator: ", ")). Re-render all shots to see it everywhere.")
                     .font(.caption)
                     .foregroundStyle(Brand.Colors.text2)
@@ -1130,6 +1131,7 @@ struct SharedDatablocksBannerView: View {
         }
         .padding(.horizontal, Brand.Space.s12)
         .padding(.vertical, Brand.Space.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .brandPanel(fill: Brand.Colors.raised)
     }
 }

@@ -26,10 +26,13 @@ private struct VLFixture {
     let movie: URL
 
     static func make(frames: Int = 10) async throws -> VLFixture {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VideoLibraryTests-\(UUID().uuidString)", isDirectory: true)
+        let root = VideoTestFixtures.testRoot("VideoLibraryTests")
         let movieDir = root.appendingPathComponent("Films", isDirectory: true)
-        let movie = try await VideoTestFixtures.makeColorMovie(frames: frames, fps: 24, fpsBase: 1.001, in: movieDir)
+        // A copy of the run's shared movie: every test encoding its own loads VideoToolbox for nothing.
+        let shared = try await VideoTestFixtures.MovieCache.shared.movie(frames: frames)
+        try FileManager.default.createDirectory(at: movieDir, withIntermediateDirectories: true)
+        let movie = movieDir.appendingPathComponent(shared.lastPathComponent)
+        try FileManager.default.copyItem(at: shared, to: movie)
         let trash = VLTrash(folder: root.appendingPathComponent("Trash", isDirectory: true))
         let hub = makeHub(root: root, trash: trash)
         await hub.loadStateWithoutHTTP(startRenderProcessing: false)
@@ -396,6 +399,130 @@ struct VideoLibraryTests {
         #expect(await hub2.getChannel(filmId: film.id).inbox.count == 1)
         // Loaded once: a second check does nothing.
         #expect(try await hub2.reloadVideoIfBack(filmId: film.id) == nil)
+    }
+
+    /// A video that was never selected comes back too: the app asks for every missing video when a
+    /// drive mounts, without waiting for a click on it.
+    @Test func everyMissingVideoReloadsWhenItsFileComesBack() async throws {
+        let f = try await VLFixture.make()
+        let (film, note, hub2, away) = try await Self.placeholderLibrary(f)
+        #expect(await hub2.reloadMissingVideos().isEmpty)
+        #expect(await hub2.getFilm(id: film.id)?.shots.isEmpty == true)
+
+        try FileManager.default.moveItem(at: away, to: f.movie.deletingLastPathComponent())
+        #expect(await hub2.reloadMissingVideos() == [film.id])
+        let back = try #require(await hub2.getFilm(id: film.id))
+        #expect(back.video?.missing == false && back.video?.info.frameCount == 10)
+        #expect(back.shots.map(\.id) == film.shots.map(\.id))
+        #expect(await hub2.getNotes(filmId: film.id).map(\.id) == [note.id])
+        // Nothing is missing any more: asking again does nothing.
+        #expect(await hub2.reloadMissingVideos().isEmpty)
+    }
+
+    // MARK: Locate… reads the video again
+
+    @Test func relinkReadsTheVideoAgain() async throws {
+        let f = try await VLFixture.make()
+        let film = try await f.hub.openVideo(at: f.movie.path, map: f.map()).film
+        #expect(film.video?.info.frameCount == 10 && film.fps == 24)
+
+        // The file Duvan points at is another export: shorter and at 30000/1001.
+        let movedDir = f.root.appendingPathComponent("Moved", isDirectory: true)
+        let shared = try await VideoTestFixtures.MovieCache.shared.movie(frames: 6, fps: 30, fpsBase: 1.001)
+        try FileManager.default.createDirectory(at: movedDir, withIntermediateDirectories: true)
+        let other = movedDir.appendingPathComponent(shared.lastPathComponent)
+        try FileManager.default.copyItem(at: shared, to: other)
+        try FileManager.default.removeItem(at: f.movie)
+
+        let relinked = try await f.hub.relinkFilm(filmId: film.id, newBlendPath: other.path)
+        #expect(relinked.id == film.id && relinked.mainBlendPath == other.path)
+        #expect(relinked.video?.info.frameCount == 6)
+        #expect(relinked.fps == 30 && relinked.fpsBase == 1.001)
+        #expect(relinked.video?.changedSinceNotes == true)
+        // The stored map is laid over the real frames again: its second segment now ends at frame 6.
+        #expect(relinked.video?.map == f.map())
+        #expect(relinked.shots.map(\.id) == film.shots.map(\.id))
+        #expect(relinked.shots.map(\.frameEnd) == [4, 6])
+        #expect(relinked.video?.warnings.contains { $0.code == "pastEnd" } == true)
+        // And it is what was saved.
+        let store = FilmStore(paths: AppPaths(appSupportDir: f.root.appendingPathComponent("AppSupport", isDirectory: true)))
+        #expect(try store.loadFilm(mainBlendPath: other.path)?.video?.info.frameCount == 6)
+        #expect(await f.hub.getFilm(id: film.id)?.video?.info.frameCount == 6)
+    }
+
+    @Test func relinkToTheSameMovedFileChangesNothingAboutIt() async throws {
+        let f = try await VLFixture.make()
+        // The map's .blend stays where it is while the video moves.
+        let blend = f.root.appendingPathComponent("ONER_final.blend")
+        try Data().write(to: blend)
+        let map = VideoMap(segments: [
+            VideoMapSegment(name: "ONER", videoStart: 1, videoEnd: 10, sources: [VideoMapSource(blend: blend.path, blendStart: 1)]),
+        ])
+        let film = try await f.hub.openVideo(at: f.movie.path, map: map).film
+        #expect(film.video?.mappingVerified == true)
+        let movedDir = f.root.appendingPathComponent("Moved", isDirectory: true)
+        try FileManager.default.createDirectory(at: movedDir, withIntermediateDirectories: true)
+        let moved = movedDir.appendingPathComponent(f.movie.lastPathComponent)
+        try FileManager.default.moveItem(at: f.movie, to: moved)
+
+        let relinked = try await f.hub.relinkFilm(filmId: film.id, newBlendPath: moved.path)
+        #expect(relinked.video?.info.frameCount == 10)
+        #expect(relinked.video?.changedSinceNotes == false)
+        #expect(relinked.video?.info == film.video?.info)
+        #expect(relinked.video?.mappingVerified == true && relinked.video?.map == map)
+        #expect(relinked.shots == film.shots)
+    }
+
+    @Test func relinkRefusesAFileThatIsNotReallyAVideo() async throws {
+        let f = try await VLFixture.make()
+        let film = try await f.hub.openVideo(at: f.movie.path, map: f.map()).film
+        let fake = f.root.appendingPathComponent("Fake/not_a_video.mov")
+        try FileManager.default.createDirectory(at: fake.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: fake)
+
+        await #expect(throws: HubServiceError.self) {
+            _ = try await f.hub.relinkFilm(filmId: film.id, newBlendPath: fake.path)
+        }
+        // Nothing moved, nothing renamed.
+        #expect(await f.hub.getFilm(id: film.id) == film)
+        #expect(FileManager.default.fileExists(atPath: AppPaths.filmDataDir(forMainBlendPath: f.movie.path).path))
+        #expect(!FileManager.default.fileExists(atPath: AppPaths.filmDataDir(forMainBlendPath: fake.path).path))
+    }
+
+    // MARK: A map saved somewhere else (Minor 11)
+
+    @Test func storedMapFromAnotherMacIsUnverifiedUntilClaudeSendsOne() async throws {
+        let f = try await VLFixture.make()
+        let own = try await f.hub.openVideo(at: f.movie.path, map: f.map())
+        #expect(own.film.video?.mappingVerified == true)
+        // The sidecar is gone, so only film.json carries the map.
+        try FileManager.default.removeItem(at: f.sidecar)
+
+        // "Another Mac": a hub with its own Application Support, which never saved this film.json.
+        func otherMac() async -> HubService {
+            let hub = HubService(
+                paths: AppPaths(appSupportDir: f.root.appendingPathComponent("OtherMac", isDirectory: true)),
+                detector: VLNoDetector(), portRange: 0...0, trashItem: { try f.trash.trash($0) }
+            )
+            await hub.loadStateWithoutHTTP(startRenderProcessing: false)
+            return hub
+        }
+        let other = await otherMac()
+        let foreign = try await other.openVideo(at: f.movie.path, map: nil)
+        #expect(foreign.film.video?.map == f.map())
+        #expect(foreign.warnings.map(\.code) == ["foreignMap"])
+        #expect(foreign.film.video?.mappingVerified == false)
+
+        // Still unverified on a later drag-in, and after a restart (it is this Mac's film.json by now).
+        #expect(try await other.openVideo(at: f.movie.path, map: nil).warnings.map(\.code) == ["foreignMap"])
+        let restarted = await otherMac()
+        #expect(await restarted.getFilms().first?.video?.mappingVerified == false)
+        #expect(try await restarted.openVideo(at: f.movie.path, map: nil).warnings.map(\.code) == ["foreignMap"])
+
+        // Claude sends the map: now it is checked.
+        let sent = try await restarted.openVideo(at: f.movie.path, map: f.map())
+        #expect(sent.warnings.isEmpty && sent.film.video?.mappingVerified == true)
+        #expect(try await restarted.openVideo(at: f.movie.path, map: nil).film.video?.mappingVerified == true)
     }
 
     @Test func shotWaitOnPlaceholderDoesNotOverwriteChannel() async throws {
