@@ -957,4 +957,38 @@ struct RenderPCLanesTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(pc.cancelledRemoteIds == ["flamenco-5"])
     }
+
+    @Test("I2: a newer revision merged into a job waiting to re-attach drops and cancels its remote job")
+    func newerRevisionDropsTheRemoteJob() async throws {
+        let fx = try LaneFixture.make("merge-remote")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let waiting = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-20")
+        let same = fx.job("sh020", .final, on: .renderPC, remoteJobId: "flamenco-21")
+        try FilmStore(paths: fx.paths).saveJobs([waiting, same])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: false)
+
+        // The same request again (same revision, no snapshot): the job stays attached.
+        let unchanged = await fx.queue.enqueue([fx.job("sh020", .final, on: .renderPC)], autoStart: false)[0]
+        #expect(unchanged.id == same.id)
+        #expect(unchanged.remoteJobId == "flamenco-21")
+
+        // A newer revision: the PC's job renders the old scene, so it goes.
+        var newer = fx.job("sh010", .final, on: .renderPC)
+        newer.revision = 2
+        let merged = await fx.queue.enqueue([newer], autoStart: false)[0]
+        #expect(merged.id == waiting.id)
+        #expect(merged.revision == 2)
+        #expect(merged.remoteJobId == nil)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-20"] })
+
+        // A new snapshot of the same revision counts too.
+        var resnap = fx.job("sh020", .final, on: .renderPC)
+        resnap.snapshotPath = fx.root.appendingPathComponent("snap.blend").path
+        let remerged = await fx.queue.enqueue([resnap], autoStart: false)[0]
+        #expect(remerged.remoteJobId == nil)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-20", "flamenco-21"] })
+        #expect(FilmStore(paths: fx.paths).loadJobs().allSatisfy { $0.remoteJobId == nil })
+    }
 }

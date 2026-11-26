@@ -288,10 +288,11 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         guard let earlier = await ourRenderJobs(request: request, client: client) else {
             throw RenderQueueError.uploadInterrupted
         }
-        // Live attempts: follow the newest, stop the others. Finished ones: remove them.
+        // Live attempts of this revision: follow the newest, stop the others. Finished ones, and live
+        // ones rendering another revision (an older scene): remove them.
         let uuid = Self.jobUUID(request)
         let live = earlier
-            .filter { Self.liveStatuses.contains($0.status) }
+            .filter { Self.liveStatuses.contains($0.status) && Self.isSameRevision($0, request) }
             .sorted { (Self.attempt(of: $0) ?? -1) > (Self.attempt(of: $1) ?? -1) }
         var settled = Set<Int>()
         for job in earlier where job.id != live.first?.id {
@@ -353,7 +354,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         }
         // The answer was lost: the Manager may have accepted the job anyway (and may list it late).
         if let after = await ourRenderJobs(request: request, client: client),
-           let live = after.first(where: { Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) }) {
+           let live = after.first(where: {
+               Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) && Self.isSameRevision($0, request)
+           }) {
             return adopt(live, request: request, log: log)
         }
         // Watched until Resume adopts it or a later drain finds and cancels it (or a day passes).
@@ -431,6 +434,10 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             "shotreview_job": jobUUID(request),
             "attempt": String(attempt),
         ]
+    }
+
+    static func isSameRevision(_ job: FlamencoJob, _ request: RenderExecutionRequest) -> Bool {
+        job.metadata?["revision"] == String(request.job.revision)
     }
 
     static func attempt(of job: FlamencoJob) -> Int? {

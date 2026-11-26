@@ -689,6 +689,13 @@ public actor RenderQueue {
                 $0.kind == candidate.kind &&
                 $0.status == .queued
             }) {
+                // A remote job renders the scene it was sent: a newer revision or snapshot can't use it.
+                if jobs[existingIdx].remoteJobId != nil,
+                   jobs[existingIdx].revision != candidate.revision
+                    || jobs[existingIdx].snapshotPath != candidate.snapshotPath {
+                    logger.log("\(jobs[existingIdx].shotName): newer scene queued; dropping its render PC job", category: "render")
+                    dropRemoteJob(at: existingIdx)
+                }
                 var updated = jobs[existingIdx]
                 updated.revision = candidate.revision
                 updated.shotName = candidate.shotName

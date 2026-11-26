@@ -1263,7 +1263,8 @@ struct RenderPCExecutorTests {
     @Test func twoLiveAttemptsAdoptTheNewestAndCancelTheOther() async throws {
         func ours(_ f: PCFixture, _ id: String, _ status: String, attempt: Int) -> FlamencoJob {
             FlamencoJob(id: id, name: id, status: status, type: "shotreview-render",
-                        metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": String(attempt)])
+                        metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": String(attempt),
+                                   "revision": "2"])
         }
         let f = try PCFixture(frames: 1...2)
         defer { f.cleanup() }
@@ -1387,5 +1388,27 @@ struct RenderPCExecutorTests {
         let request = stopped.request(.final)
         #expect(isCancellation(await outcome(of: Task { try await stopped.run(request) })))
         #expect(stopped.recorder.remoteJobs == ["nil@1", "job-1@1"])
+    }
+
+    @Test func aLiveJobOfAnotherRevisionIsRemovedNotAdopted() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        // The PC still runs revision 1 of this Shot Review job; the request is revision 2.
+        f.fake.jobList = [FlamencoJob(
+            id: "old-rev", name: "o", status: "active", type: "shotreview-render",
+            metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": "1", "revision": "1"]
+        )]
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1, attempt: 2); f.writeRemote(2, attempt: 2) }
+            return "completed"
+        }
+
+        try await f.run(f.request(.final, remoteAttempt: 1))
+
+        #expect(f.fake.statusChanges == [.init(jobId: "old-rev", status: "cancel-requested", reason: "Stopped in Shot Review")])
+        #expect(f.fake.deleted.first == "old-rev")
+        let render = try #require(f.fake.submissions.first { $0.type == "shotreview-render" })
+        #expect(render.metadata["revision"] == "2" && render.metadata["attempt"] == "2")
+        #expect(f.recorder.remoteJobs == ["nil@2", "job-2@2"])
     }
 }
