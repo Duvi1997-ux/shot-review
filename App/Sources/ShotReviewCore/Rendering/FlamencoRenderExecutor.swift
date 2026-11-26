@@ -24,6 +24,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     let share: any RenderPCShareAccess
     let blenderVersion: @Sendable (String) -> String?
     let pendingCancels: PendingCancelStore
+    /// How long a completed job's missing frames are still looked for before the job fails.
+    let missingFramesGrace: Duration
     private let logger: RotatingLogger
 
     public init(
@@ -36,7 +38,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         maxReconnectDelay: Duration = .seconds(30),
         share: any RenderPCShareAccess = FileShareAccess(),
         blenderVersion: @escaping @Sendable (String) -> String? = BlenderVersionProbe.version(blenderPath:),
-        paths: AppPaths = .default
+        paths: AppPaths = .default,
+        missingFramesGrace: Duration = .seconds(90)
     ) {
         // `makeClient` stays in the pinned initializer, but clients come from `checker.client(for:)` so the
         // check and the render use the same address rules; callers pass the same factory to both.
@@ -49,6 +52,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         self.share = share
         self.blenderVersion = blenderVersion
         self.pendingCancels = PendingCancelStore(paths: paths)
+        self.missingFramesGrace = missingFramesGrace
         self.logger = RotatingLogger(logsDir: paths.logsDir)
     }
 
@@ -211,9 +215,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         await pendingCancels.waitForDrain()
         await pendingCancels.drain(client: client, timeout: listTimeout)
 
-        let remote: (id: String, attempt: Int)
+        let remote: (id: String, attempt: Int, submitted: Bool)
         if let existing = request.job.remoteJobId {
-            remote = (existing, request.job.remoteAttempt)
+            remote = (existing, request.job.remoteAttempt, false)
             log.append("[shotreview] Re-attaching to render PC job \(existing).")
         } else {
             remote = try await startFresh(request: request, frames: frames, client: client, control: control, log: log)
@@ -224,6 +228,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             remoteId: remote.id, attempt: remote.attempt, localDir: localDir,
             // Finals keep their earlier frames (the queue already counts them); previews take every frame.
             announced: request.job.kind == .final ? Set(present.map(Self.frameFileName)) : [],
+            // An adopted or re-attached job may have been asked for other frames: not known here.
+            requestedFrames: remote.submitted ? frames : nil,
             log: log, onOutputLine: onOutputLine
         )
         do {
@@ -282,7 +288,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         client: any FlamencoAPI,
         control: RemoteRunControl,
         log: JobLogFile
-    ) async throws -> (id: String, attempt: Int) {
+    ) async throws -> (id: String, attempt: Int, submitted: Bool) {
         guard let address = RenderPCSettings.normalizedAddress(request.settings.renderPC.address) else {
             throw FlamencoError.unreachable("Render PC not reachable.")
         }
@@ -405,7 +411,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         if case .value(let job) = submitted {
             log.append("[shotreview] Submitted render PC job \(job.id) for frames \(Self.compactFrames(frames)).")
             request.onRemoteJob?(job.id, attempt)
-            return (job.id, attempt)
+            return (job.id, attempt, true)
         }
         // An app quit: touch nothing. A relaunch adopts the job by its Shot Review id if it was accepted.
         if control.stop == .detach { throw CancellationError() }
@@ -453,11 +459,13 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         return true
     }
 
-    private func adopt(_ job: FlamencoJob, request: RenderExecutionRequest, log: JobLogFile) -> (id: String, attempt: Int) {
+    private func adopt(
+        _ job: FlamencoJob, request: RenderExecutionRequest, log: JobLogFile
+    ) -> (id: String, attempt: Int, submitted: Bool) {
         let attempt = Self.attempt(of: job) ?? request.job.remoteAttempt
         log.append("[shotreview] Following render PC job \(job.id) (attempt \(attempt)) that was already submitted.")
         request.onRemoteJob?(job.id, attempt)
-        return (job.id, attempt)
+        return (job.id, attempt, false)
     }
 
     /// This Shot Review job's render jobs on the PC; nil when the Manager can't be reached.

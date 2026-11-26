@@ -10,6 +10,15 @@ public protocol RenderPCShareAccess: Sendable {
     /// Throws `FileShareAccess.ShareMissing` when the share itself isn't mounted.
     func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]?
     func copy(_ source: URL, to destination: URL) throws
+    /// Copies `folder/name` without listing `folder`: for frames Flamenco reports as finished, which a
+    /// stale listing may not show yet. Only ever called for a name that is known to exist.
+    func copyFrame(named name: String, in folder: URL, to destination: URL) throws
+}
+
+extension RenderPCShareAccess {
+    public func copyFrame(named name: String, in folder: URL, to destination: URL) throws {
+        try copy(folder.appendingPathComponent(name), to: destination)
+    }
 }
 
 public struct FileShareAccess: RenderPCShareAccess {
