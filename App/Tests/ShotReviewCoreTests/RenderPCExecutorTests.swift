@@ -29,6 +29,9 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
     var listSubmitted = false
     var submittedStatus = "active"
     var jobsError: (any Error)?
+    /// `jobs()` fails once a render job has been submitted (the network dropped during the POST).
+    var jobsUnreachableAfterSubmit = false
+    var submitError: (any Error)?
     var onSubmit: @Sendable (FlamencoSubmission) -> Void = { _ in }
 
     private let lock = NSLock()
@@ -58,6 +61,9 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
     func jobs() async throws -> [FlamencoJob] {
         record("jobs")
         if let jobsError { throw jobsError }
+        if jobsUnreachableAfterSubmit, lock.withLock({ submitted.contains { $0.type == "shotreview-render" } }) {
+            throw FlamencoError.unreachable("Render PC not reachable.")
+        }
         guard listSubmitted else { return jobList }
         let ours: [FlamencoJob] = lock.withLock {
             submitted.enumerated().compactMap { index, job in
@@ -71,6 +77,7 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
 
     func submit(_ job: FlamencoSubmission) async throws -> FlamencoJob {
         onSubmit(job)
+        if let submitError, job.type == "shotreview-render" { throw submitError }
         let id: String = lock.withLock {
             log.append("submit \(job.type)")
             submitted.append(job)
@@ -262,13 +269,30 @@ private struct PCFixture {
         )
     }
 
-    func run(_ request: RenderExecutionRequest, _ executor: FlamencoRenderExecutor? = nil) async throws {
+    /// Runs `execute` with a time limit: a run that never ends fails the test instead of hanging it.
+    func run(
+        _ request: RenderExecutionRequest, _ executor: FlamencoRenderExecutor? = nil, within limit: Duration = .seconds(10)
+    ) async throws {
         let recorder = self.recorder
-        try await (executor ?? self.executor()).execute(
-            request: request,
-            onStarted: { recorder.started($0) },
-            onOutputLine: { recorder.line($0) }
-        )
+        let executor = executor ?? self.executor()
+        let task = Task {
+            try await executor.execute(
+                request: request,
+                onStarted: { recorder.started($0) },
+                onOutputLine: { recorder.line($0) }
+            )
+        }
+        // Cancelling the caller (an app quit in a test) cancels the run too.
+        let bounded = await withTaskCancellationHandler {
+            await outcome(of: task, within: limit)
+        } onCancel: {
+            task.cancel()
+        }
+        guard let result = bounded else {
+            Issue.record("execute didn't finish within \(limit)")
+            throw RunTimedOut()
+        }
+        try result.get()
     }
 
     func remoteFolder(attempt: Int) -> URL {
@@ -305,6 +329,20 @@ private let minimalPNG = Data([
     0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7A, 0x5E, 0xAB, 0x3F, 0x00, 0x00, 0x00, 0x00,
     0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ])
+
+private struct RunTimedOut: Error {}
+
+/// A share whose listing runs `hook` first (to stop a job mid-copy-pass).
+private struct HookedShare: RenderPCShareAccess {
+    let hook: @Sendable () -> Void
+    func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
+        hook()
+        return try FileShareAccess(requireMountPoint: false).listPNGs(in: folder, shareRoot: shareRoot)
+    }
+    func copy(_ source: URL, to destination: URL) throws {
+        try FileShareAccess(requireMountPoint: false).copy(source, to: destination)
+    }
+}
 
 private struct AlwaysMounted: ShareMounting {
     func ensureMounted(sharePath: String, shareURL: String) async -> Bool { true }
@@ -897,10 +935,10 @@ struct RenderPCExecutorTests {
         }
         let request = f.request(.final)
         let started = ContinuousClock.now
-        #expect(isCancellation(await outcome(of: Task { try await f.run(request) }, within: .seconds(2))))
-        #expect(ContinuousClock.now - started < .seconds(2))
+        #expect(isCancellation(await outcome(of: Task { try await f.run(request) }, within: .seconds(6))))
+        #expect(ContinuousClock.now - started < .seconds(6))  // less than two listing time-outs, even under a loaded test run
 
-        let saved = try JSONDecoder().decode([PendingCancel].self, from: Data(contentsOf: f.pendingCancelsFile))
+        let saved = try ShotReviewJSON.makeDecoder().decode([PendingCancel].self, from: Data(contentsOf: f.pendingCancelsFile))
         #expect(saved.map(\.jobId) == ["job-1"])
         #expect(saved.first?.folder == "\(f.uuid)-1")
         #expect(f.fake.deleted.isEmpty)
@@ -924,6 +962,7 @@ struct RenderPCExecutorTests {
         let executor = f.executor()
 
         #expect(await executor.availability(kind: .final, settings: AppSettings()) == .available)
+        await store.waitForDrain()  // the drain runs in the background
 
         #expect(f.fake.statusChanges.map(\.jobId) == ["job-old", "lost-1"])
         #expect(f.fake.statusChanges.allSatisfy { $0.status == "cancel-requested" })
@@ -933,6 +972,7 @@ struct RenderPCExecutorTests {
 
         // Sent once only.
         _ = await executor.availability(kind: .final, settings: AppSettings())
+        await store.waitForDrain()
         #expect(f.fake.statusChanges.count == 2)
         #expect(!f.fake.deleted.contains("theirs"))
     }
@@ -965,8 +1005,8 @@ struct RenderPCExecutorTests {
         let request = f.request(.final)
         let runner = Task { try await f.run(request, executor) }
 
-        #expect(await eventually { f.recorder.stages.contains("Reconnecting…") && mounter.calls > 0 })
-        #expect(await eventually { f.fake.jobPolls > 12 })  // past the missing-frame re-checks: still no verdict
+        #expect(await eventually(.seconds(10)) { f.recorder.stages.contains("Reconnecting…") && mounter.calls > 0 })
+        #expect(await eventually(.seconds(10)) { f.fake.jobPolls > 12 })  // past the missing-frame re-checks: still no verdict
         f.recorder.handle?.detach()
         #expect(isCancellation(await outcome(of: runner)))
         #expect(f.fake.deleted.isEmpty)
@@ -995,5 +1035,172 @@ struct RenderPCExecutorTests {
         #expect(checks.withLock { $0 } == [false])
         #expect(f.recorder.savedLines.count == 1)
         #expect(try Data(contentsOf: f.localDir.appendingPathComponent("0001.png")) == minimalPNG)
+    }
+
+    // MARK: Fix round 2
+
+    /// Starts a run whose POST is accepted but whose answer is lost, with both listings empty.
+    private func loseTheSubmitAnswer(_ f: PCFixture, _ executor: FlamencoRenderExecutor) async {
+        f.fake.submitHangs = true
+        let failed = await failure { try await f.run(f.request(.final), executor) }
+        #expect(failed == RenderQueueError.uploadInterrupted.localizedDescription)
+        f.fake.submitHangs = false
+        let watches = PendingCancelStore(paths: f.paths).load()
+        #expect(watches.count == 1)
+        #expect(watches.first?.isWatch == true && watches.first?.folder == "\(f.uuid)-1")
+    }
+
+    private func makeHealthy(_ fake: FakeFlamenco) {
+        fake.workerList = [FlamencoWorker(id: "w1", name: "render-pc", status: "awake")]
+        fake.types = [FlamencoJobType(name: "shotreview-render", scriptVersion: FlamencoRenderExecutor.jobScriptVersion)]
+    }
+
+    @Test func lostAnswerJobListedLateIsCancelledByALaterDrain() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        makeHealthy(f.fake)
+        let executor = f.executor(listTimeout: .milliseconds(400))
+        await loseTheSubmitAnswer(f, executor)
+
+        // The user never resumes; the Manager now lists the job it accepted.
+        f.fake.listSubmitted = true
+        _ = await executor.availability(kind: .final, settings: AppSettings())
+        let store = PendingCancelStore(paths: f.paths)
+        await store.waitForDrain()
+
+        #expect(f.fake.statusChanges == [.init(jobId: "job-1", status: "cancel-requested", reason: "Stopped in Shot Review")])
+        #expect(f.fake.deleted == ["job-1"])
+        #expect(f.fake.submissions.filter { $0.type == "shotreview-cleanup" }.map { $0.settings["folder"] }
+            == [.string("\(f.uuid)-1")])
+        #expect(store.load().isEmpty)
+
+        _ = await executor.availability(kind: .final, settings: AppSettings())
+        await store.waitForDrain()
+        #expect(f.fake.statusChanges.count == 1)
+    }
+
+    @Test func lostAnswerThenResumeAdoptsAndDoesNotCancel() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let executor = f.executor(listTimeout: .milliseconds(400))
+        await loseTheSubmitAnswer(f, executor)
+
+        f.fake.listSubmitted = true
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1, attempt: 1); f.writeRemote(2, attempt: 1) }
+            return "completed"
+        }
+        try await f.run(f.request(.final, remoteAttempt: 1), executor)
+
+        #expect(f.fake.statusChanges.isEmpty)
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.fake.submissions.filter { $0.type == "shotreview-render" }.count == 1)
+        #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
+        #expect(f.hasLocal(1) && f.hasLocal(2))
+    }
+
+    @Test func watchEntryExpiresAfterADay() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        let store = PendingCancelStore(paths: f.paths)
+        let old = PendingCancel(jobId: nil, shotreviewJob: UUID().uuidString.lowercased(), attempt: 1,
+                                rendersRoot: "D:/Flamenco/renders", recordedAt: Date().addingTimeInterval(-25 * 3600))
+        let recent = PendingCancel(jobId: nil, shotreviewJob: UUID().uuidString.lowercased(), attempt: 1,
+                                   rendersRoot: "D:/Flamenco/renders", recordedAt: Date().addingTimeInterval(-3600))
+        store.add(old)
+        store.add(recent)
+
+        await store.drain(client: f.fake, timeout: .seconds(2))
+
+        #expect(store.load().map(\.id) == [recent.id])
+        #expect(f.fake.statusChanges.isEmpty && f.fake.deleted.isEmpty && f.fake.submissions.isEmpty)
+    }
+
+    @Test func unreachableListingBeforeSubmitThrowsUploadInterrupted() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobsError = FlamencoError.unreachable("Render PC not reachable.")
+
+        #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.uploadInterrupted.localizedDescription)
+        #expect(f.fake.submissions.isEmpty)
+        #expect(f.recorder.remoteJobs.isEmpty)
+        #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
+    }
+
+    @Test func lostAnswerWithUnreachableListingRecordsAWatch() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.submitError = FlamencoError.unreachable("Render PC not reachable.")
+        f.fake.jobsUnreachableAfterSubmit = true
+
+        #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.uploadInterrupted.localizedDescription)
+        let saved = PendingCancelStore(paths: f.paths).load()
+        #expect(saved.map(\.jobId) == [nil])
+        #expect(saved.first?.shotreviewJob == f.uuid && saved.first?.attempt == 1)
+        #expect(f.recorder.remoteJobs == ["nil@1"])
+    }
+
+    @Test func refusedSubmitIsAFailureNotALostAnswer() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let refusal = FlamencoError.server(status: 400, message: "setting 'frames' is not valid")
+        f.fake.submitError = refusal
+
+        #expect(await failure { try await f.run(f.request(.final)) } == refusal.localizedDescription)
+        #expect(f.fake.calls.filter { $0 == "jobs" }.count == 1)  // no second look: nothing was created
+        #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
+    }
+
+    @Test func detachDuringTheLastCopyPassTouchesNothing() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let recorder = f.recorder
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        // Someone cancels the job on the PC; the app quits while the last frames are being looked at.
+        f.fake.jobPoll = { _ in
+            cancelled.withLock { $0 = true }
+            return "canceled"
+        }
+        let share = HookedShare { if cancelled.withLock({ $0 }) { recorder.handle?.detach() } }
+        let request = f.request(.final, remoteJobId: "job-4", remoteAttempt: 1)
+        let result = await outcome(of: Task { try await f.run(request, f.executor(share: share)) })
+
+        #expect(isCancellation(result))
+        #expect(f.fake.deleted.isEmpty)
+        #expect(f.fake.submissions.isEmpty)
+        #expect(f.fake.statusChanges.isEmpty)
+    }
+
+    @Test func unreadableStopListIsKeptAside() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        let store = PendingCancelStore(paths: f.paths)
+        try FileManager.default.createDirectory(at: f.paths.appSupportDir, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: store.url)
+
+        store.add(PendingCancel(jobId: "job-1", shotreviewJob: f.uuid, attempt: 1, rendersRoot: "D:/Flamenco/renders"))
+
+        #expect(store.load().map(\.jobId) == ["job-1"])
+        let aside = try FileManager.default.contentsOfDirectory(atPath: f.paths.appSupportDir.path)
+            .filter { $0.hasPrefix("render-pc-pending-cancels.corrupt-") }
+        #expect(aside.count == 1)
+    }
+
+    @Test func resumeThatResubmitsKeepsWatchingTheLostAttempt() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let executor = f.executor(listTimeout: .milliseconds(400))
+        await loseTheSubmitAnswer(f, executor)
+
+        // Resume: attempt 1 still isn't listed, so attempt 2 is submitted.
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1, attempt: 2); f.writeRemote(2, attempt: 2) }
+            return "completed"
+        }
+        try await f.run(f.request(.final, remoteAttempt: 1), executor)
+        #expect(f.recorder.remoteJobs.suffix(2) == ["nil@2", "job-2@2"])
+        let kept = PendingCancelStore(paths: f.paths).load()
+        #expect(kept.map(\.attempt) == [1])
+        #expect(kept.first?.isWatch == true)
     }
 }

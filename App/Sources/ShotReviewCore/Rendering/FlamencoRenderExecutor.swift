@@ -15,8 +15,6 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     static let stopReason = "Stopped in Shot Review"
     static let liveStatuses: Set<String> = ["queued", "active", "requeueing", "paused", "pause-requested", "under-construction"]
 
-    /// Kept for the pinned initializer; clients come from `checker` so both use the same address rules.
-    let makeClient: @Sendable (URL) -> any FlamencoAPI
     let packer: any RenderPCPacking
     let checker: RenderPCChecker
     let pollInterval: Duration
@@ -40,7 +38,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         blenderVersion: @escaping @Sendable (String) -> String? = BlenderVersionProbe.version(blenderPath:),
         paths: AppPaths = .default
     ) {
-        self.makeClient = makeClient
+        // `makeClient` stays in the pinned initializer, but clients come from `checker.client(for:)` so the
+        // check and the render use the same address rules; callers pass the same factory to both.
         self.packer = packer
         self.checker = checker
         self.pollInterval = pollInterval
@@ -58,7 +57,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
         let status = await checker.status(settings: settings.renderPC)
         if status.state != .unreachable, let client = checker.client(for: settings.renderPC) {
-            await pendingCancels.drain(client: client, timeout: listTimeout)
+            // In the background: the answer never waits for saved stops.
+            pendingCancels.startDrain(client: client, timeout: listTimeout)
         }
         return Self.availability(for: status, kind: kind)
     }
@@ -125,7 +125,13 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         guard let client = checker.client(for: request.settings.renderPC) else {
             throw FlamencoError.unreachable("Render PC not reachable.")
         }
-        // Stops this run couldn't send earlier go out first (they never hold up the render).
+        // Stops saved earlier go out first (bounded; they never hold up the render). This Shot Review
+        // job's own entries are left to `startFresh` (it may want an accepted job back), so it is claimed
+        // first and any drain already running is waited out.
+        let uuid = Self.jobUUID(request)
+        pendingCancels.claim(uuid)
+        defer { pendingCancels.release(uuid) }
+        await pendingCancels.waitForDrain()
         await pendingCancels.drain(client: client, timeout: listTimeout)
 
         let remote: (id: String, attempt: Int)
@@ -228,6 +234,10 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         guard let earlier = await ourRenderJobs(request: request, client: client) else {
             throw RenderQueueError.uploadInterrupted
         }
+        // Listed and decided: saved stops and watches for this job are settled here (adopted or swept).
+        pendingCancels.removeSettled(
+            shotreviewJob: Self.jobUUID(request), listedAttempts: Set(earlier.compactMap(Self.attempt(of:)))
+        )
         if let live = earlier.first(where: { Self.liveStatuses.contains($0.status) }) {
             return adopt(live, request: request, log: log)
         }
@@ -281,18 +291,17 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             // A clear refusal: nothing was created.
             throw FlamencoError.server(status: status, message: message)
         }
-        // The answer was lost: the Manager may have accepted the job anyway.
-        guard let after = await ourRenderJobs(request: request, client: client) else {
-            pendingCancels.add(PendingCancel(
-                jobId: nil, shotreviewJob: Self.jobUUID(request), attempt: attempt,
-                rendersRoot: Self.rendersRoot(request.settings.renderPC)
-            ))
-            log.append("[shotreview] Lost the render PC while submitting; a job it may have accepted will be cancelled.")
-            throw RenderQueueError.uploadInterrupted
-        }
-        if let live = after.first(where: { Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) }) {
+        // The answer was lost: the Manager may have accepted the job anyway (and may list it late).
+        if let after = await ourRenderJobs(request: request, client: client),
+           let live = after.first(where: { Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) }) {
             return adopt(live, request: request, log: log)
         }
+        // Watched until Resume adopts it or a later drain finds and cancels it (or a day passes).
+        pendingCancels.add(PendingCancel(
+            jobId: nil, shotreviewJob: Self.jobUUID(request), attempt: attempt,
+            rendersRoot: Self.rendersRoot(request.settings.renderPC)
+        ))
+        log.append("[shotreview] Lost the render PC's answer while submitting; a job it may have accepted is watched and cancelled unless this render resumes.")
         throw RenderQueueError.uploadInterrupted
     }
 

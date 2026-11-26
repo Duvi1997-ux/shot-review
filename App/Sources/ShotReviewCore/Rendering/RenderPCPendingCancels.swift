@@ -1,43 +1,65 @@
 import Foundation
 import os
 
-/// A stop Shot Review couldn't send because the render PC was out of reach.
+/// A stop Shot Review couldn't send because the render PC was out of reach, or a job that may exist
+/// without Shot Review knowing its id (a submit whose answer was lost: a "watch" entry).
 struct PendingCancel: Codable, Equatable, Sendable {
     var id: UUID
-    /// The Flamenco job; nil when only the Shot Review job is known (a submit whose answer was lost).
+    /// The Flamenco job; nil for a watch entry (only the Shot Review job and attempt are known).
     var jobId: String?
     /// The Shot Review job id (lower-case uuid) and attempt: they name the frames folder.
     var shotreviewJob: String
     var attempt: Int
     var rendersRoot: String
+    var recordedAt: Date
 
-    init(id: UUID = UUID(), jobId: String?, shotreviewJob: String, attempt: Int, rendersRoot: String) {
+    init(
+        id: UUID = UUID(), jobId: String?, shotreviewJob: String, attempt: Int, rendersRoot: String,
+        recordedAt: Date = Date()
+    ) {
         self.id = id
         self.jobId = jobId
         self.shotreviewJob = shotreviewJob
         self.attempt = attempt
         self.rendersRoot = rendersRoot
+        self.recordedAt = recordedAt
     }
 
     var folder: String { "\(shotreviewJob)-\(attempt)" }
+    var isWatch: Bool { jobId == nil }
 }
 
 /// Stops waiting for the render PC, kept in `<app support>/render-pc-pending-cancels.json`.
 struct PendingCancelStore: Sendable {
+    /// A watch entry whose job never shows up is dropped after this long.
+    static let watchLifetime: TimeInterval = 24 * 60 * 60
+
     let url: URL
+    private let logger: RotatingLogger
+
     /// One lock for every store in the process: they may share the file.
-    private static let lock = OSAllocatedUnfairLock()
+    private static let fileLock = OSAllocatedUnfairLock()
+    private struct DrainState {
+        var running: [URL: (token: Int, task: Task<Void, Never>)] = [:]
+        var nextToken = 0
+        /// Shot Review jobs an `execute` is handling right now: their fate is decided there, not by a drain.
+        var claimed: Set<String> = []
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: DrainState())
 
     init(paths: AppPaths) {
         url = paths.appSupportDir.appendingPathComponent("render-pc-pending-cancels.json")
+        logger = RotatingLogger(logsDir: paths.logsDir)
     }
 
+    // MARK: Entries
+
     func load() -> [PendingCancel] {
-        Self.lock.withLock { read() }
+        Self.fileLock.withLock { read() }
     }
 
     func add(_ entry: PendingCancel) {
-        Self.lock.withLock {
+        Self.fileLock.withLock {
             var entries = read()
             entries.append(entry)
             write(entries)
@@ -45,14 +67,37 @@ struct PendingCancelStore: Sendable {
     }
 
     func remove(id: UUID) {
-        Self.lock.withLock {
+        Self.fileLock.withLock {
             write(read().filter { $0.id != id })
+        }
+    }
+
+    /// Forgets the entries of a Shot Review job that `startFresh` just settled: saved stops (their jobs
+    /// were adopted, swept or are gone) and watches for the attempts it saw listed. Watches for attempts
+    /// not listed yet stay, so a job the Manager lists even later is still cancelled.
+    func removeSettled(shotreviewJob: String, listedAttempts: Set<Int>) {
+        Self.fileLock.withLock {
+            let entries = read()
+            let kept = entries.filter {
+                $0.shotreviewJob != shotreviewJob || ($0.isWatch && !listedAttempts.contains($0.attempt))
+            }
+            if kept.count != entries.count { write(kept) }
         }
     }
 
     private func read() -> [PendingCancel] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([PendingCancel].self, from: data)) ?? []
+        do {
+            return try ShotReviewJSON.makeDecoder().decode([PendingCancel].self, from: data)
+        } catch {
+            // Never let the next write silently drop saved stops: keep the unreadable file beside it.
+            let stamp = Int(Date().timeIntervalSince1970)
+            let aside = url.deletingLastPathComponent()
+                .appendingPathComponent("render-pc-pending-cancels.corrupt-\(stamp).json")
+            try? FileManager.default.moveItem(at: url, to: aside)
+            logger.log("Unreadable render PC stop list moved to \(aside.lastPathComponent)", category: "render")
+            return []
+        }
     }
 
     private func write(_ entries: [PendingCancel]) {
@@ -60,52 +105,122 @@ struct PendingCancelStore: Sendable {
         try? AtomicStore.encodeAndWriteAtomic(entries, to: url)
     }
 
-    /// Sends the saved stops: cancel, delete, then the frames-folder cleanup. An entry is removed only
-    /// once the PC answered; the first unreachable call ends the drain. Never longer than `timeout`
-    /// in all, never throws.
+    // MARK: Claims
+
+    func claim(_ shotreviewJob: String) {
+        _ = Self.state.withLock { $0.claimed.insert(shotreviewJob) }
+    }
+
+    func release(_ shotreviewJob: String) {
+        _ = Self.state.withLock { $0.claimed.remove(shotreviewJob) }
+    }
+
+    private static func isClaimed(_ shotreviewJob: String) -> Bool {
+        state.withLock { $0.claimed.contains(shotreviewJob) }
+    }
+
+    // MARK: Drain
+
+    /// Waits for a drain of this file that is already running (none: returns at once).
+    func waitForDrain() async {
+        let running = Self.state.withLock { $0.running[url]?.task }
+        await running?.value
+    }
+
+    /// Sends the saved stops in the background, unless a drain of this file is already running.
+    @discardableResult
+    func startDrain(client: any FlamencoAPI, timeout: Duration) -> Task<Void, Never>? {
+        guard !load().isEmpty else { return nil }
+        let url = self.url
+        return Self.state.withLock { state in
+            if let running = state.running[url] { return running.task }
+            state.nextToken += 1
+            let token = state.nextToken
+            let task = Task.detached {
+                await self.runDrain(client: client, timeout: timeout)
+                Self.state.withLock { state in
+                    if state.running[url]?.token == token { state.running[url] = nil }
+                }
+            }
+            state.running[url] = (token, task)
+            return task
+        }
+    }
+
+    /// Sends the saved stops and waits for them (never longer than `timeout`, never throws).
     func drain(client: any FlamencoAPI, timeout: Duration) async {
+        await startDrain(client: client, timeout: timeout)?.value
+    }
+
+    private enum Resolution { case done, keep, expired }
+
+    /// Cancel, delete, then the frames-folder cleanup for each entry. An entry is removed only once
+    /// the PC answered for it; an entry that can't be settled now is skipped, not a reason to stop.
+    private func runDrain(client: any FlamencoAPI, timeout: Duration) async {
         let entries = load()
         guard !entries.isEmpty else { return }
+        // One overall limit; each call gets a share of it, so one stuck entry can't use it all up.
+        let callLimit = timeout / 4
         _ = await RenderPCAsync.race(timeout: timeout) {
+            var listing: [FlamencoJob]?
+            var listed = false
             for entry in entries {
-                guard await Self.resolve(entry, client: client, timeout: timeout) else { return }
-                self.remove(id: entry.id)
+                if Self.isClaimed(entry.shotreviewJob) { continue }
+                if entry.isWatch && !listed {
+                    listed = true
+                    if case .value(let jobs) = await RenderPCAsync.race(timeout: callLimit, { try await client.jobs() }) {
+                        listing = jobs
+                    }
+                }
+                switch await Self.resolve(entry, listing: listing, client: client, timeout: callLimit) {
+                case .done:
+                    self.remove(id: entry.id)
+                case .expired:
+                    self.remove(id: entry.id)
+                    self.logger.log("Gave up watching for render PC job \(entry.folder): it never showed up.", category: "render")
+                case .keep:
+                    continue
+                }
             }
         }
     }
 
-    /// True when the PC answered for this entry (it is done with).
-    private static func resolve(_ entry: PendingCancel, client: any FlamencoAPI, timeout: Duration) async -> Bool {
-        var jobIds: [String] = []
+    private static func resolve(
+        _ entry: PendingCancel, listing: [FlamencoJob]?, client: any FlamencoAPI, timeout: Duration
+    ) async -> Resolution {
+        var jobs: [(id: String, live: Bool)] = []
         if let jobId = entry.jobId {
-            jobIds = [jobId]
+            jobs = [(jobId, true)]
         } else {
-            let listed = await RenderPCAsync.race(timeout: timeout) { try await client.jobs() }
-            guard case .value(let jobs) = listed else { return false }
-            jobIds = jobs.filter {
+            guard let listing else { return .keep }
+            jobs = listing.filter {
                 $0.type == FlamencoRenderExecutor.renderJobType
                     && $0.metadata?["submitter"] == FlamencoRenderExecutor.submitter
                     && $0.metadata?["shotreview_job"] == entry.shotreviewJob
                     && FlamencoRenderExecutor.attempt(of: $0) == entry.attempt
-            }.map(\.id)
-        }
-        for id in jobIds {
-            let cancel = await RenderPCAsync.race(timeout: timeout) {
-                try await client.setStatus(jobId: id, status: "cancel-requested", reason: FlamencoRenderExecutor.stopReason)
+            }.map { ($0.id, FlamencoRenderExecutor.liveStatuses.contains($0.status)) }
+            if jobs.isEmpty {
+                // Not listed (yet): the Manager may list it late. Keep watching for a day.
+                return Date().timeIntervalSince(entry.recordedAt) > watchLifetime ? .expired : .keep
             }
-            if FlamencoRenderExecutor.isUnreachable(cancel) { return false }  // a 404 or a refusal is an answer
-            let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: id) }
-            if FlamencoRenderExecutor.isUnreachable(delete) { return false }
         }
-        if entry.jobId != nil || !jobIds.isEmpty {
-            let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-                folder: entry.folder,
-                rendersRoot: entry.rendersRoot,
-                metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
-                           "attempt": String(entry.attempt)]
-            )
-            _ = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
+        for job in jobs {
+            if job.live {
+                let cancel = await RenderPCAsync.race(timeout: timeout) {
+                    try await client.setStatus(jobId: job.id, status: "cancel-requested", reason: FlamencoRenderExecutor.stopReason)
+                }
+                if FlamencoRenderExecutor.isUnreachable(cancel) { return .keep }  // a 404 or a refusal is an answer
+            }
+            let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: job.id) }
+            if FlamencoRenderExecutor.isUnreachable(delete) { return .keep }
         }
-        return true
+        let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+            folder: entry.folder,
+            rendersRoot: entry.rendersRoot,
+            metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
+                       "attempt": String(entry.attempt)]
+        )
+        _ = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
+        return .done
     }
 }

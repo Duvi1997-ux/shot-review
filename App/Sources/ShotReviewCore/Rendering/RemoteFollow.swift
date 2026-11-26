@@ -85,7 +85,7 @@ final class RemoteFollow {
         case .value(let job): status = job.status
         case .failure(FlamencoError.notFound):
             if control.stop == .detach { throw CancellationError() }
-            await endRemotely()
+            try await endRemotely()
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
             return .reconnect
@@ -95,11 +95,11 @@ final class RemoteFollow {
 
         switch status {
         case "canceled", "cancel-requested":
-            await endRemotely()
+            try await endRemotely()
             throw RenderQueueError.remoteCancelled
         case "failed":
             if case .value(let tasks) = await fetchTasks() { await readLogs(of: tasks) }
-            await endRemotely()
+            try await endRemotely()
             throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
         case "completed":
             switch await copyPass(taskDone: true) {
@@ -145,7 +145,7 @@ final class RemoteFollow {
         }
         switch outcome {
         case .value:
-            await endRemotely()
+            try? await endRemotely()
         case .timedOut, .failure(FlamencoError.unreachable):
             // Offline: don't wait (the user may be moving this render to the Mac). The stop is saved and
             // sent the next time the PC answers.
@@ -159,13 +159,14 @@ final class RemoteFollow {
             log.append("[shotreview] Couldn't reach the render PC to cancel job \(remoteId); it will be cancelled when the PC is back.")
         case .failure(let error):
             log.append("[shotreview] Couldn't cancel render PC job \(remoteId): \(error.localizedDescription)")
-            await endRemotely()
+            try? await endRemotely()
         }
     }
 
-    /// The remote job is over: copy what's ready, then tidy.
-    private func endRemotely() async {
+    /// The remote job is over: copy what's ready, then tidy. A quit during the copy touches nothing more.
+    private func endRemotely() async throws {
         _ = await copyPass(taskDone: false, interruptible: false)
+        if control.stop == .detach { throw CancellationError() }
         await tidy()
     }
 
