@@ -1533,4 +1533,30 @@ struct RenderPCExecutorTests {
         #expect(!f.recorder.stages.contains("Reconnecting…"))
         #expect(f.fake.jobPolls > 10)  // it looked again before deciding
     }
+
+    // I4
+
+    @Test func noCleanupIsSentForARendersRootThatIsNotAPlainDrivePath() async throws {
+        #expect(FlamencoRenderExecutor.cleanupSubmission(folder: "x-1", rendersRoot: "D:/a,b", metadata: [:]) == nil)
+        #expect(FlamencoRenderExecutor.cleanupSubmission(folder: "x-1", rendersRoot: "D:/My Renders", metadata: [:]) != nil)
+
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            return "completed"
+        }
+        var request = f.request(.final)
+        var settings = request.settings
+        settings.renderPC.rendersRoot = "D:/a;b"
+        request = RenderExecutionRequest(
+            job: request.job, film: request.film, shot: request.shot, blendPath: request.blendPath,
+            blenderPath: request.blenderPath, scriptURL: request.scriptURL, useFactoryStartup: request.useFactoryStartup,
+            priority: request.priority, config: request.config, logURL: request.logURL, settings: settings,
+            onStage: request.onStage, onRemoteJob: request.onRemoteJob, onNotice: request.onNotice
+        )
+        try await f.run(request)
+        #expect(f.fake.deleted.contains("job-1"))
+        #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
+    }
 }

@@ -28,14 +28,26 @@ public struct RenderPCSettings: Codable, Equatable, Hashable, Sendable {
         rendersRoot = try c.decodeIfPresent(String.self, forKey: .rendersRoot) ?? d.rendersRoot
     }
 
-    /// The address trimmed and without a trailing slash, or nil unless it is an http(s) URL with a host.
+    /// The address trimmed and without a trailing slash, or nil unless it is an http(s) URL with a host
+    /// and no user or password (they would end up on command lines and in job logs).
     public static func normalizedAddress(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while text.hasSuffix("/") { text.removeLast() }
         guard let url = URL(string: text),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else { return nil }
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, !text.contains("@") else { return nil }
         return text
+    }
+
+    /// Whether `root` is a plain drive path on the render PC: a drive letter, then only letters, digits,
+    /// spaces and `_ . - / \`, and no `..` part. The cleanup job's `rmdir` gets it on a cmd line, where
+    /// `, ; =` and the like would split it (the job script checks the same rule).
+    public static func isValidRendersRoot(_ root: String) -> Bool {
+        guard root.range(of: #"^[A-Za-z]:[\\/][A-Za-z0-9 _.\-\\/]*$"#, options: .regularExpression) != nil else {
+            return false
+        }
+        return !root.split(whereSeparator: { $0 == "/" || $0 == "\\" }).contains("..")
     }
 }
 

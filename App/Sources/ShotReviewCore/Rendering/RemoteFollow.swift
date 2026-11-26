@@ -220,17 +220,19 @@ final class RemoteFollow {
 
         let folder = FlamencoRenderExecutor.folderName(request: request, attempt: attempt)
         let rendersRoot = FlamencoRenderExecutor.rendersRoot(request.settings.renderPC)
-        if removeFrames {
-            let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-                folder: folder,
-                rendersRoot: rendersRoot,
-                metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
-            )
+        if removeFrames, let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+            folder: folder,
+            rendersRoot: rendersRoot,
+            metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
+        ) {
             let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
             if case .value = submit {} else {
                 log.append("[shotreview] Couldn't clean up \(folder) on the render PC: \(submit)")
                 unanswered = unanswered || FlamencoRenderExecutor.isUnreachable(submit)
             }
+        }
+        if removeFrames, !RenderPCSettings.isValidRendersRoot(rendersRoot) {
+            log.append("[shotreview] The renders folder setting isn't a plain drive path, so \(folder) wasn't removed from the render PC.")
         }
         if unanswered {
             executor.pendingCancels.add(PendingCancel(

@@ -144,12 +144,13 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             }
             if case .value = delete {} else { logger.log("Couldn't delete render PC job \(id): \(delete)", category: "render") }
         }
-        guard let owner else { return }
-        let cleanup = Self.cleanupSubmission(
-            folder: "\(owner.job)-\(owner.attempt)",
-            rendersRoot: root,
-            metadata: ["submitter": Self.submitter, "shotreview_job": owner.job, "attempt": String(owner.attempt)]
-        )
+        guard let owner,
+              let cleanup = Self.cleanupSubmission(
+                  folder: "\(owner.job)-\(owner.attempt)",
+                  rendersRoot: root,
+                  metadata: ["submitter": Self.submitter, "shotreview_job": owner.job, "attempt": String(owner.attempt)]
+              )
+        else { return }
         let submit = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
         if Self.isUnreachable(submit) { saveForLater() }
     }
@@ -437,12 +438,12 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         }
         let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: job.id) }
         if Self.isUnreachable(delete) { return false }
-        if let attempt {
-            let cleanup = Self.cleanupSubmission(
-                folder: Self.folderName(request: request, attempt: attempt),
-                rendersRoot: Self.rendersRoot(request.settings.renderPC),
-                metadata: Self.metadata(request, attempt: attempt)
-            )
+        if let attempt,
+           let cleanup = Self.cleanupSubmission(
+               folder: Self.folderName(request: request, attempt: attempt),
+               rendersRoot: Self.rendersRoot(request.settings.renderPC),
+               metadata: Self.metadata(request, attempt: attempt)
+           ) {
             _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
         }
         log.append("[shotreview] Removed earlier render PC job \(job.id) (\(job.status)).")
@@ -511,8 +512,11 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         return root
     }
 
-    static func cleanupSubmission(folder: String, rendersRoot: String, metadata: [String: String]) -> FlamencoSubmission {
-        FlamencoSubmission(
+    /// Nil when `rendersRoot` isn't a plain drive path (`RenderPCSettings.isValidRendersRoot`): such a
+    /// cleanup is never sent.
+    static func cleanupSubmission(folder: String, rendersRoot: String, metadata: [String: String]) -> FlamencoSubmission? {
+        guard RenderPCSettings.isValidRendersRoot(rendersRoot) else { return nil }
+        return FlamencoSubmission(
             name: "Shot Review · cleanup · \(folder)",
             type: cleanupJobType,
             priority: flamencoPriority,

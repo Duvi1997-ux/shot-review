@@ -2893,6 +2893,14 @@ public actor HubService {
             }
             renderPCAddress = address
         }
+        var renderPCRendersRoot: String?
+        if let raw = patch.renderPCRendersRoot {
+            let root = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard RenderPCSettings.isValidRendersRoot(root) else {
+                throw HubServiceError.invalidSettings("Enter the render PC's renders folder like D:/Flamenco/renders.")
+            }
+            renderPCRendersRoot = root
+        }
         let renderPCBefore = settings.renderPC
         if let blenderPath = patch.blenderPath, !blenderPath.isEmpty {
             settings.blenderPath = blenderPath
@@ -2918,8 +2926,8 @@ public actor HubService {
         if let sharePath = patch.renderPCSharePath {
             settings.renderPC.sharePath = sharePath
         }
-        if let rendersRoot = patch.renderPCRendersRoot {
-            settings.renderPC.rendersRoot = rendersRoot
+        if let renderPCRendersRoot {
+            settings.renderPC.rendersRoot = renderPCRendersRoot
         }
         if settings.renderPC != renderPCBefore {
             dropRenderPCStatus()

@@ -14,7 +14,9 @@ const JOB_TYPE = {
 
 const SHOT_REVIEW_FOLDER = /^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}-[0-9]+$/;
 const SPIKE_FOLDER = /^spike-[a-z0-9]+$/;
-const DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+// Only a plain drive path: cmd treats , ; = (and & % ^ | < > ") specially, so nothing else is allowed.
+// Shot Review's settings check the same rule.
+const RENDERS_ROOT = /^[A-Za-z]:[\\\/][A-Za-z0-9 _.\-\\\/]*$/;
 
 function compileJob(job) {
     if (process.platform != "windows") {
@@ -26,14 +28,11 @@ function compileJob(job) {
     if (typeof root !== "string" || root.trim() === "") {
         throw "Shot Review Cleanup needs the setting 'renders_root', but it is empty.";
     }
-    if (root.indexOf("..") >= 0) {
-        throw "The setting 'renders_root' must not contain '..'.";
+    if (!RENDERS_ROOT.test(root)) {
+        throw "The setting 'renders_root' must be a drive path with only letters, digits, spaces and _ . - / \\, like D:/Flamenco/renders.";
     }
-    if (/[&%^|<>"]/.test(root)) {
-        throw "The setting 'renders_root' must not contain any of these characters: & % ^ | < > \"";
-    }
-    if (!DRIVE_PATH.test(root)) {
-        throw "The setting 'renders_root' must be a full path that starts with a drive, like D:/Flamenco/renders.";
+    if (root.split(/[\\\/]/).indexOf("..") >= 0) {
+        throw "The setting 'renders_root' must not contain a '..' folder.";
     }
 
     const folder = settings.folder;

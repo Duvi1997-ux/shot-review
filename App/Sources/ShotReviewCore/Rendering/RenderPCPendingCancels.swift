@@ -232,13 +232,14 @@ struct PendingCancelStore: Sendable {
             if FlamencoRenderExecutor.isUnreachable(delete) { return .keep }
         }
         // The folder holds the only copy of frames that never reached the Mac: keep it.
-        guard entry.cleanFolder else { return .done }
-        let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-            folder: entry.folder,
-            rendersRoot: entry.rendersRoot,
-            metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
-                       "attempt": String(entry.attempt)]
-        )
+        guard entry.cleanFolder,
+              let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+                  folder: entry.folder,
+                  rendersRoot: entry.rendersRoot,
+                  metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
+                             "attempt": String(entry.attempt)]
+              )
+        else { return .done }
         let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
         return FlamencoRenderExecutor.isUnreachable(submit) ? .keep : .done
     }

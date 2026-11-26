@@ -358,4 +358,35 @@ struct RenderPCHubTests {
         #expect(spy.calls == 3)
         await hub.stop()
     }
+
+    @Test func rendersRootMustBeAPlainDrivePath() async throws {
+        let fx = try await HubFixture.make()
+        defer { Task { await fx.cleanup() } }
+        for bad in ["D:\\a,b", "D:/a;b", "D:/a=b", "D:/a&b", "renders", "D:/a/../b", "\\\\server\\share", "D:a"] {
+            do {
+                _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCRendersRoot: bad))
+                Issue.record("accepted \(bad)")
+            } catch {
+                #expect(error.localizedDescription == "Enter the render PC's renders folder like D:/Flamenco/renders.")
+            }
+        }
+        #expect(await fx.hub.getSettings().renderPC.rendersRoot == "D:/Flamenco/renders")
+        for good in ["D:/My Renders", "E:\\Flamenco\\renders", "D:/a..b/x_y-z.1"] {
+            #expect(try await fx.hub.updateSettings(PatchSettingsRequest(renderPCRendersRoot: good)).renderPC.rendersRoot == good)
+        }
+    }
+
+    @Test func addressWithAUserOrPasswordIsRefused() async throws {
+        let fx = try await HubFixture.make()
+        defer { Task { await fx.cleanup() } }
+        for bad in ["http://me:secret@render-pc:8080", "http://me@render-pc:8080"] {
+            do {
+                _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCAddress: bad))
+                Issue.record("accepted \(bad)")
+            } catch {
+                #expect(error.localizedDescription == "Enter the render PC's address like http://render-pc:8080.")
+            }
+        }
+        #expect(await fx.hub.getSettings().renderPC.address == "http://render-pc:8080")
+    }
 }
