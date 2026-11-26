@@ -349,18 +349,28 @@ struct RenderPCHubTests {
         await relaunched.loadStateWithoutHTTP(startRenderProcessing: false)
         #expect(await relaunched.getFilms().isEmpty)
         let release = DispatchSemaphore(value: 0)
-        await relaunched.setFilmReloadForTesting(timeout: .milliseconds(200)) { _, _ in
+        let reading = DispatchSemaphore(value: 0)
+        await relaunched.setFilmReloadForTesting(timeout: .seconds(2)) { _, _ in
+            reading.signal()
             release.wait()
             return nil
         }
+        let lookupDone = OSAllocatedUnfairLock(initialState: false)
+        let lookup = Task {
+            let film = await relaunched.filmForRender(id: film.id)
+            lookupDone.withLock { $0 = true }
+            return film
+        }
+        // Once the read hangs, the hub still answers (no timing margin: the lookup can't end before its 2 s limit).
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async { reading.wait(); done.resume() }
+        }
+        _ = await relaunched.getSettings()
+        #expect(!lookupDone.withLock { $0 })
+        // The lookup gives up at its limit instead of waiting for the volume.
         let started = ContinuousClock.now
-        let lookup = Task { await relaunched.filmForRender(id: film.id) }
-        // The hub answers while the read hangs.
-        let settings = Task { await relaunched.getSettings() }
-        _ = await settings.value
-        #expect(started.duration(to: .now) < .milliseconds(150))
         #expect(await lookup.value == nil)
-        #expect(started.duration(to: .now) < .seconds(2))
+        #expect(started.duration(to: .now) < .seconds(10))
         release.signal()
         await relaunched.stop()
     }
