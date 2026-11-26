@@ -97,7 +97,7 @@ final class RemoteRunControl: RenderRunningProcess, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var stopRequest: Stop?
     private var packProcess: (any RenderRunningProcess)?
-    private var napper: (token: Int, continuation: CheckedContinuation<Void, Never>)?
+    private var napper: (token: Int, continuation: CheckedContinuation<Void, Never>, nudgeable: Bool)?
     private var nextToken = 0
     /// A nudge that came while nobody was napping: the next nap returns at once.
     private var nudged = false
@@ -132,7 +132,7 @@ final class RemoteRunControl: RenderRunningProcess, @unchecked Sendable {
     /// Ends the current nap early (or the next one, when nobody is napping): something changed on the share.
     func nudge() {
         let sleeper: CheckedContinuation<Void, Never>? = lock.withLock {
-            guard let napper else {
+            guard let napper, napper.nudgeable else {
                 nudged = true
                 return nil
             }
@@ -142,16 +142,19 @@ final class RemoteRunControl: RenderRunningProcess, @unchecked Sendable {
         sleeper?.resume()
     }
 
-    /// Sleeps for `duration`, or less when the job is stopped or nudged meanwhile.
-    func nap(_ duration: Duration) async {
+    /// Forgets a nudge that came before now (a pass is starting anyway).
+    func clearNudge() { lock.withLock { nudged = false } }
+
+    /// Sleeps for `duration`, or less when the job is stopped (or, when `nudgeable`, nudged) meanwhile.
+    func nap(_ duration: Duration, nudgeable: Bool = true) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let token: Int? = lock.withLock {
-                guard stopRequest == nil, !nudged else {
-                    nudged = false
+                guard stopRequest == nil, !(nudgeable && nudged) else {
+                    if nudgeable { nudged = false }
                     return nil
                 }
                 nextToken += 1
-                napper = (nextToken, continuation)
+                napper = (nextToken, continuation, nudgeable)
                 return nextToken
             }
             guard let token else {

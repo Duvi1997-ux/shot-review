@@ -30,6 +30,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     let missingFramesGrace: Duration
     /// How long a listed frame that couldn't be opened or read is left alone before it is tried again.
     let failedNameBackoff: Duration
+    /// How long a listed frame that copied as an incomplete PNG is left alone before it is copied again.
+    let truncatedNameBackoff: Duration
     private let logger: RotatingLogger
 
     public init(
@@ -44,7 +46,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         blenderVersion: @escaping @Sendable (String) -> String? = BlenderVersionProbe.version(blenderPath:),
         paths: AppPaths = .default,
         missingFramesGrace: Duration = .seconds(180),
-        failedNameBackoff: Duration = .seconds(30)
+        failedNameBackoff: Duration = .seconds(30),
+        truncatedNameBackoff: Duration = .seconds(5)
     ) {
         // `makeClient` stays in the pinned initializer, but clients come from `checker.client(for:)` so the
         // check and the render use the same address rules; callers pass the same factory to both.
@@ -59,10 +62,16 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         self.pendingCancels = PendingCancelStore(paths: paths)
         self.missingFramesGrace = missingFramesGrace
         self.failedNameBackoff = failedNameBackoff
+        self.truncatedNameBackoff = truncatedNameBackoff
         self.logger = RotatingLogger(logsDir: paths.logsDir)
     }
 
     // MARK: RenderExecutor
+
+    /// One line in the app log for a key moment of following a job (never per pass or per frame).
+    func event(_ text: String) {
+        logger.log(text, category: "render-pc")
+    }
 
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
         await availability(kind: kind, sparing: nil, settings: settings)

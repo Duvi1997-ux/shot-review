@@ -348,28 +348,38 @@ struct RenderPCHubTests {
         )
         await relaunched.loadStateWithoutHTTP(startRenderProcessing: false)
         #expect(await relaunched.getFilms().isEmpty)
+        // The film read hangs until the test lets it go (its limit is far away, so only the test ends it).
         let release = DispatchSemaphore(value: 0)
         let reading = DispatchSemaphore(value: 0)
-        await relaunched.setFilmReloadForTesting(timeout: .seconds(2)) { _, _ in
+        await relaunched.setFilmReloadForTesting(timeout: .seconds(60)) { _, _ in
             reading.signal()
             release.wait()
             return nil
         }
         let lookupDone = OSAllocatedUnfairLock(initialState: false)
         let lookup = Task {
-            let film = await relaunched.filmForRender(id: film.id)
+            let found = await relaunched.filmForRender(id: film.id)
             lookupDone.withLock { $0 = true }
-            return film
+            return found
         }
-        // Once the read hangs, the hub still answers (no timing margin: the lookup can't end before its 2 s limit).
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             DispatchQueue.global().async { reading.wait(); done.resume() }
         }
+        // While it hangs, an unrelated call answers well within a second, before the read is released.
+        let asked = ContinuousClock.now
         _ = await relaunched.getSettings()
+        #expect(asked.duration(to: .now) < .seconds(1))
         #expect(!lookupDone.withLock { $0 })
-        // The lookup gives up at its limit instead of waiting for the volume.
-        let started = ContinuousClock.now
+        release.signal()
         #expect(await lookup.value == nil)
+
+        // A read that never returns is given up at the limit.
+        await relaunched.setFilmReloadForTesting(timeout: .milliseconds(200)) { _, _ in
+            release.wait()
+            return nil
+        }
+        let started = ContinuousClock.now
+        #expect(await relaunched.filmForRender(id: film.id) == nil)
         #expect(started.duration(to: .now) < .seconds(10))
         release.signal()
         await relaunched.stop()

@@ -30,7 +30,10 @@ struct RecentLineWindow {
 // MARK: - Following a remote job
 
 final class RemoteFollow {
-    private enum Step { case finished, wait, reconnect }
+    /// `reconnectShare`: the Manager answered but the share wasn't usable; retried soon (the share usually is
+    /// back within seconds), not with the growing back-off.
+    private enum Step { case finished, wait, reconnect, reconnectShare }
+    static let reconnectingStage = "Reconnecting…"
     private enum Pass { case done, pending, unreachable }
 
     private let executor: FlamencoRenderExecutor
@@ -78,6 +81,12 @@ final class RemoteFollow {
     private var usableTimeAfterCompleted: Duration = .zero
     /// The previous usable pass after `completed`; nil after a pass that was "Reconnecting…".
     private var lastUsablePass: ContinuousClock.Instant?
+    /// The previous pass after `completed`, usable or not (a usable pass after a "Reconnecting…" one is credited
+    /// at most one poll interval, so strictly alternating passes still use up the grace).
+    private var lastPassAt: ContinuousClock.Instant?
+    private var completedSeen = false
+    private var loggedTruncated: Set<String> = []
+    private var lastPassStart: ContinuousClock.Instant?
     /// The remote job is finished or cancelled and the PC has been tidied.
     private(set) var settled = false
 
@@ -106,9 +115,16 @@ final class RemoteFollow {
     }
 
     func run() async throws {
+        executor.event("Following render PC job \(remoteId) (attempt \(attempt)), frames folder \(remoteFolder.path)")
         defer { folderWatch.close() }
         var backoff = executor.reconnectDelay
         while true {
+            // Passes at most every half poll interval, however often the folder watch nudges (the PC is shared).
+            if let lastPassStart {
+                let gap = executor.pollInterval / 2
+                let since = lastPassStart.duration(to: .now)
+                if since < gap { await control.nap(gap - since, nudgeable: false) }
+            }
             switch control.stop {
             case .detach: throw CancellationError()
             case .terminate:
@@ -118,6 +134,9 @@ final class RemoteFollow {
             }
             // The frames folder lives on the film's drive: while it can't be made, wait (never a failure).
             guard ensureLocalDir() else {
+                // Not usable time: a drive away for long must not use up the grace after "completed".
+                lastUsablePass = nil
+                lastPassAt = nil
                 setStage(RenderQueue.waitingForDriveStage)
                 await control.nap(backoff)
                 backoff = min(backoff * 2, executor.maxReconnectDelay)
@@ -128,6 +147,8 @@ final class RemoteFollow {
                 removedStaleCopies = true
                 removeStaleCopies()
             }
+            control.clearNudge()
+            lastPassStart = .now
             switch try await pollOnce() {
             case .finished:
                 return
@@ -135,9 +156,14 @@ final class RemoteFollow {
                 backoff = executor.reconnectDelay
                 await control.nap(executor.pollInterval)
             case .reconnect:
-                setStage("Reconnecting…")
+                setStage(Self.reconnectingStage)
                 await control.nap(backoff)
                 backoff = min(backoff * 2, executor.maxReconnectDelay)
+            case .reconnectShare:
+                setStage(Self.reconnectingStage)
+                let cap = executor.pollInterval * 2
+                await control.nap(min(backoff, cap))
+                backoff = min(backoff * 2, cap)
             }
         }
     }
@@ -154,6 +180,7 @@ final class RemoteFollow {
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
             lastUsablePass = nil
+            if completedSeen { lastPassAt = .now }
             return .reconnect
         }
         // A quit never sends anything, whatever the job is doing.
@@ -169,34 +196,64 @@ final class RemoteFollow {
             throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
         case "completed":
             let pass = await copyPass(taskDone: true)
-            if missingFrameCount() == 0 {
+            // A quit or a stop during the last copies: never tidy or fail here, the run loop handles it.
+            if control.stop == .detach { throw CancellationError() }
+            if control.stop != nil { return .wait }
+            let missing = missingFrameCount()
+            if !completedSeen {
+                completedSeen = true
+                executor.event(missing == 0
+                    ? "Job completed on the render PC; every frame is on this Mac."
+                    : "Job completed on the render PC; \(missing) frames still to copy, waiting up to \(executor.missingFramesGrace) of usable time.")
+            }
+            if missing == 0 {
+                if usableTimeAfterCompleted > .zero || lastPassAt != nil {
+                    executor.event("Every frame arrived after \(usableTimeAfterCompleted) of usable time.")
+                }
                 await tidy()
                 return .finished
             }
+            let now = ContinuousClock.now
             if pass == .unreachable {
                 lastUsablePass = nil
-                return .reconnect
+                lastPassAt = now
+                return .reconnectShare
             }
             // A usable pass: a listing that stays stale or a name that won't open ends here once the grace
             // of usable time has passed.
-            let now = ContinuousClock.now
-            if let lastUsablePass { usableTimeAfterCompleted += lastUsablePass.duration(to: now) }
+            if let lastUsablePass {
+                usableTimeAfterCompleted += lastUsablePass.duration(to: now)
+            } else if let lastPassAt {
+                usableTimeAfterCompleted += min(lastPassAt.duration(to: now), executor.pollInterval)
+            }
             lastUsablePass = now
-            if usableTimeAfterCompleted >= executor.missingFramesGrace { try await failForMissingFrames() }
+            lastPassAt = now
+            if usableTimeAfterCompleted >= executor.missingFramesGrace {
+                executor.event("Gave up after \(usableTimeAfterCompleted) of usable time: \(missing) frames missing.")
+                try await failForMissingFrames()
+            }
             setStage("Copying frames")
             return .wait
         default:
             guard case .value(let tasks) = await fetchTasks() else { return .reconnect }
             let render = tasks.first { $0.name == "render" } ?? (tasks.count == 1 ? tasks.first : nil)
+            var taskStage: String??
             if tasks.contains(where: { $0.status == "active" }) {
-                setStage(nil)
+                taskStage = .some(nil)
             } else if render?.status == "queued" {
-                setStage(await anotherJobIsAhead() ? Self.waitingInLineStage : Self.startingStage)
+                taskStage = .some(await anotherJobIsAhead() ? Self.waitingInLineStage : Self.startingStage)
             }
             await readLogs(of: tasks)
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
             // A missing folder while the job isn't marked completed yet: wait for the job's verdict.
-            return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
+            // The stage changes only once the share's answer is known: "Reconnecting…" stays until a usable pass.
+            if await copyPass(taskDone: tasksDone) == .unreachable { return .reconnectShare }
+            if let taskStage {
+                setStage(taskStage)
+            } else if stage == .some(Self.reconnectingStage) {
+                setStage(nil)
+            }
+            return .wait
         }
     }
 
@@ -403,8 +460,9 @@ final class RemoteFollow {
         switch listing {
         case .value(let value?):
             files = value
+            if !folderSeen { executor.event("The frames folder is listed: \(folder.path)") }
             folderSeen = true
-            folderWatch.start(share: share, folder: folder, control: control)
+            folderWatch.start(share: share, folder: folder, control: control, event: executor.event)
         case .value(nil):
             // No folder in the (parent's) listing yet: nothing to copy this pass.
             // (`listPNGs` throws `ShareMissing` when the share itself isn't mounted.)
@@ -452,13 +510,19 @@ final class RemoteFollow {
             case .timedOut:
                 return .pending
             case .failure(let error) where error is PNGCheck.Truncated:
-                log.append("[shotreview] \(name) wasn't complete on the share yet; trying again.")
+                // Re-copying a bad frame every pass is wasted traffic: a short pause first.
+                notReadyUntil[name] = .now + executor.truncatedNameBackoff
+                if loggedTruncated.insert(name).inserted {
+                    log.append("[shotreview] \(name) wasn't complete on the share yet; trying again.")
+                    executor.event("\(name) copied incomplete; trying again in \(executor.truncatedNameBackoff).")
+                }
             case .failure:
                 // Listed but not readable yet ("No such file" from a cached answer, or a read error): not
                 // "Reconnecting". Asking again every poll would keep a cached "no such file" alive.
                 notReadyUntil[name] = .now + executor.failedNameBackoff
                 if loggedNotReady.insert(name).inserted {
                     log.append("[shotreview] \(name) is listed on the share but couldn't be read yet; trying again later.")
+                    executor.event("\(name) is listed but couldn't be read; trying again in \(executor.failedNameBackoff).")
                 }
             }
         }
@@ -491,6 +555,7 @@ final class RemoteFollow {
     private func setStage(_ text: String?) {
         guard stage != .some(text) else { return }
         stage = .some(text)
+        executor.event("Stage: \(text ?? "none")")
         request.onStage?(text)
     }
 }
@@ -504,9 +569,12 @@ final class FolderWatchBox: @unchecked Sendable {
     private var started = false
     private var closed = false
     private var watch: (any ShareWatch)?
+    private var event: (@Sendable (String) -> Void)?
 
     /// Opens the watch once (after `close(reopenable: true)`, once more). Each change nudges the follow loop.
-    func start(share: any RenderPCShareAccess, folder: URL, control: RemoteRunControl) {
+    func start(
+        share: any RenderPCShareAccess, folder: URL, control: RemoteRunControl, event: @escaping @Sendable (String) -> Void
+    ) {
         let go: Bool = lock.withLock {
             guard !started, !closed else { return false }
             started = true
@@ -518,18 +586,23 @@ final class FolderWatchBox: @unchecked Sendable {
             let keep: Bool = self.lock.withLock {
                 guard !self.closed, self.watch == nil else { return false }
                 self.watch = opened
+                self.event = event
                 return true
             }
             if !keep { opened?.cancel() }
+            if keep, opened != nil { event("Watching the frames folder for changes: \(folder.path)") }
         }
     }
 
     func close(reopenable: Bool = false) {
-        let old: (any ShareWatch)? = lock.withLock {
+        let (old, event): ((any ShareWatch)?, (@Sendable (String) -> Void)?) = lock.withLock {
             defer { watch = nil }
             if reopenable { started = false } else { closed = true }
-            return watch
+            return (watch, self.event)
         }
-        old?.cancel()
+        if let old {
+            old.cancel()
+            event?("Stopped watching the frames folder.")
+        }
     }
 }
