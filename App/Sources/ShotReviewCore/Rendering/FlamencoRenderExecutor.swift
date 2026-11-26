@@ -87,14 +87,71 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         }
     }
 
-    public func cancelRemoteJob(id: String, settings: AppSettings) async {
+    /// Sends the saved stops in the background (all of them: no job is about to start here).
+    public func housekeeping(settings: AppSettings) async {
         guard let client = checker.client(for: settings.renderPC) else { return }
-        let cancel = await RenderPCAsync.race(timeout: listTimeout) {
-            try await client.setStatus(jobId: id, status: "cancel-requested", reason: Self.stopReason)
+        pendingCancels.startDrain(client: client, timeout: listTimeout)
+    }
+
+    public func cancelRemoteJob(id: String, settings: AppSettings) async {
+        await cancelRemote(id: id, owner: nil, settings: settings)
+    }
+
+    public func cancelRemoteJob(id: String, job: RenderJob, settings: AppSettings) async {
+        await cancelRemote(id: id, owner: (job.id.uuidString.lowercased(), job.remoteAttempt), settings: settings)
+    }
+
+    /// Cancels and deletes the job, then cleans its frames folder (named by the job's own metadata, else by
+    /// `owner`). When the PC can't be reached the stop is saved and sent later.
+    private func cancelRemote(id: String, owner fallback: (job: String, attempt: Int)?, settings: AppSettings) async {
+        let root = Self.rendersRoot(settings.renderPC)
+        var owner = fallback
+        func saveForLater() {
+            guard let owner else {
+                logger.log("Couldn't reach the render PC to cancel job \(id)", category: "render")
+                return
+            }
+            pendingCancels.add(PendingCancel(jobId: id, shotreviewJob: owner.job, attempt: owner.attempt, rendersRoot: root))
+            logger.log("Couldn't reach the render PC to cancel job \(id); it will be cancelled when the PC is back", category: "render")
         }
-        if case .value = cancel {} else { logger.log("Couldn't cancel render PC job \(id): \(cancel)", category: "render") }
-        let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: id) }
-        if case .value = delete {} else { logger.log("Couldn't delete render PC job \(id): \(delete)", category: "render") }
+        guard let client = checker.client(for: settings.renderPC) else {
+            saveForLater()
+            return
+        }
+        let read = await RenderPCAsync.race(timeout: listTimeout) { try await client.job(id: id) }
+        if Self.isUnreachable(read) {
+            saveForLater()
+            return
+        }
+        if case .value(let job) = read, let uuid = job.metadata?["shotreview_job"], let attempt = Self.attempt(of: job) {
+            owner = (uuid, attempt)
+        }
+        var gone = false
+        if case .failure(FlamencoError.notFound) = read { gone = true }
+        if !gone {
+            let cancel = await RenderPCAsync.race(timeout: listTimeout) {
+                try await client.setStatus(jobId: id, status: "cancel-requested", reason: Self.stopReason)
+            }
+            if Self.isUnreachable(cancel) {
+                saveForLater()
+                return
+            }
+            if case .value = cancel {} else { logger.log("Couldn't cancel render PC job \(id): \(cancel)", category: "render") }
+            let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: id) }
+            if Self.isUnreachable(delete) {
+                saveForLater()
+                return
+            }
+            if case .value = delete {} else { logger.log("Couldn't delete render PC job \(id): \(delete)", category: "render") }
+        }
+        guard let owner else { return }
+        let cleanup = Self.cleanupSubmission(
+            folder: "\(owner.job)-\(owner.attempt)",
+            rendersRoot: root,
+            metadata: ["submitter": Self.submitter, "shotreview_job": owner.job, "attempt": String(owner.attempt)]
+        )
+        let submit = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
+        if Self.isUnreachable(submit) { saveForLater() }
     }
 
     public func execute(

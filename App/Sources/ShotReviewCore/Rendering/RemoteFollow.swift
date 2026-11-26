@@ -194,18 +194,35 @@ final class RemoteFollow {
             }
         }
         let remoteId = self.remoteId
+        // Nothing may be left on the shared PC for good: what got no answer is saved and sent later.
+        var unanswered = false
         let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: remoteId) }
-        if case .value = delete {} else { log.append("[shotreview] Couldn't delete render PC job \(remoteId): \(delete)") }
+        if case .value = delete {} else {
+            log.append("[shotreview] Couldn't delete render PC job \(remoteId): \(delete)")
+            unanswered = FlamencoRenderExecutor.isUnreachable(delete)
+        }
 
-        guard removeFrames else { return }
         let folder = FlamencoRenderExecutor.folderName(request: request, attempt: attempt)
-        let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-            folder: folder,
-            rendersRoot: FlamencoRenderExecutor.rendersRoot(request.settings.renderPC),
-            metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
-        )
-        let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
-        if case .value = submit {} else { log.append("[shotreview] Couldn't clean up \(folder) on the render PC: \(submit)") }
+        let rendersRoot = FlamencoRenderExecutor.rendersRoot(request.settings.renderPC)
+        if removeFrames {
+            let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+                folder: folder,
+                rendersRoot: rendersRoot,
+                metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
+            )
+            let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
+            if case .value = submit {} else {
+                log.append("[shotreview] Couldn't clean up \(folder) on the render PC: \(submit)")
+                unanswered = unanswered || FlamencoRenderExecutor.isUnreachable(submit)
+            }
+        }
+        if unanswered {
+            executor.pendingCancels.add(PendingCancel(
+                jobId: remoteId, shotreviewJob: FlamencoRenderExecutor.jobUUID(request), attempt: attempt,
+                rendersRoot: rendersRoot, cleanFolder: removeFrames
+            ))
+            log.append("[shotreview] The render PC didn't answer; job \(remoteId) will be tidied when it is back.")
+        }
     }
 
     // MARK: Tasks and logs

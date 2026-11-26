@@ -32,6 +32,11 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
     /// `jobs()` fails once a render job has been submitted (the network dropped during the POST).
     var jobsUnreachableAfterSubmit = false
     var submitError: (any Error)?
+    /// Cleanup submissions fail with this (render submissions use `submitError`).
+    var cleanupSubmitError: (any Error)?
+    var deleteError: (any Error)?
+    /// Metadata `job(id:)` answers with, per job id.
+    var jobMetadata: [String: [String: String]] = [:]
     var onSubmit: @Sendable (FlamencoSubmission) -> Void = { _ in }
 
     private let lock = NSLock()
@@ -78,6 +83,10 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
     func submit(_ job: FlamencoSubmission) async throws -> FlamencoJob {
         onSubmit(job)
         if let submitError, job.type == "shotreview-render" { throw submitError }
+        if let cleanupSubmitError, job.type == "shotreview-cleanup" {
+            record("submit failed \(job.type)")
+            throw cleanupSubmitError
+        }
         let id: String = lock.withLock {
             log.append("submit \(job.type)")
             submitted.append(job)
@@ -93,7 +102,7 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
             polls += 1
             return polls
         }
-        return FlamencoJob(id: id, name: "x", status: try jobPoll(n), type: "shotreview-render")
+        return FlamencoJob(id: id, name: "x", status: try jobPoll(n), type: "shotreview-render", metadata: jobMetadata[id])
     }
 
     func tasks(jobId: String) async throws -> [FlamencoTask] {
@@ -115,6 +124,10 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
     }
 
     func deleteJob(id: String) async throws {
+        if let deleteError {
+            record("delete failed \(id)")
+            throw deleteError
+        }
         lock.withLock {
             log.append("delete \(id)")
             deletedIds.append(id)
@@ -1410,5 +1423,99 @@ struct RenderPCExecutorTests {
         let render = try #require(f.fake.submissions.first { $0.type == "shotreview-render" })
         #expect(render.metadata["revision"] == "2" && render.metadata["attempt"] == "2")
         #expect(f.recorder.remoteJobs == ["nil@2", "job-2@2"])
+    }
+
+    // I3
+
+    @Test func housekeepingSendsSavedStopsWithoutSparingAnyJob() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        let store = PendingCancelStore(paths: f.paths)
+        store.add(PendingCancel(jobId: "job-old", shotreviewJob: f.uuid, attempt: 2, rendersRoot: "D:/Flamenco/renders"))
+
+        await f.executor().housekeeping(settings: AppSettings())
+        await store.waitForDrain()
+
+        #expect(f.fake.statusChanges.map(\.jobId) == ["job-old"])
+        #expect(f.fake.deleted == ["job-old"])
+        #expect(f.fake.submissions.map { $0.settings["folder"] } == [.string("\(f.uuid)-2")])
+        #expect(store.load().isEmpty)
+    }
+
+    @Test func tidyThatGetsNoAnswerSavesTheStop() async throws {
+        // The delete gets no answer at the end of a successful final.
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        f.fake.deleteError = FlamencoError.unreachable("Render PC not reachable.")
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            return "completed"
+        }
+        try await f.run(f.request(.final))
+        let saved = PendingCancelStore(paths: f.paths).load()
+        #expect(saved.map(\.jobId) == ["job-1"])
+        #expect(saved.first?.folder == "\(f.uuid)-1")
+        #expect(saved.first?.cleanFolder == true)
+
+        // The cleanup submission gets no answer.
+        let g = try PCFixture(frames: 1...1)
+        defer { g.cleanup() }
+        g.fake.cleanupSubmitError = FlamencoError.unreachable("Render PC not reachable.")
+        g.fake.jobPoll = { n in
+            if n == 1 { g.writeRemote(1) }
+            return "completed"
+        }
+        try await g.run(g.request(.final))
+        #expect(g.fake.deleted.contains("job-1"))
+        #expect(PendingCancelStore(paths: g.paths).load().map(\.folder) == ["\(g.uuid)-1"])
+
+        // Frames missing: the PC's folder is kept, so the saved stop must not clean it.
+        let h = try PCFixture(frames: 1...2)
+        defer { h.cleanup() }
+        h.fake.deleteError = FlamencoError.unreachable("Render PC not reachable.")
+        h.fake.jobPoll = { n in
+            if n == 1 { h.writeRemote(1) }
+            return "completed"
+        }
+        _ = await failure { try await h.run(h.request(.final)) }
+        let kept = PendingCancelStore(paths: h.paths).load()
+        #expect(kept.map(\.jobId) == ["job-1"])
+        #expect(kept.first?.cleanFolder == false)
+
+        // A later drain then cleans only when it should.
+        h.fake.deleteError = nil
+        await PendingCancelStore(paths: h.paths).drain(client: h.fake, timeout: .seconds(2))
+        #expect(h.fake.deleted == ["job-1"])
+        #expect(!h.fake.submissions.contains { $0.type == "shotreview-cleanup" })
+        #expect(PendingCancelStore(paths: h.paths).load().isEmpty)
+    }
+
+    @Test func cancelRemoteJobCleansTheFramesFolderAndSavesTheStopWhenOffline() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        f.fake.jobMetadata["job-9"] = ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": "3"]
+        f.fake.jobPoll = { _ in "active" }
+        let job = f.request(.final, remoteJobId: "job-9", remoteAttempt: 3).job
+
+        await f.executor().cancelRemoteJob(id: "job-9", job: job, settings: AppSettings())
+
+        #expect(f.fake.statusChanges == [.init(jobId: "job-9", status: "cancel-requested", reason: "Stopped in Shot Review")])
+        #expect(f.fake.deleted == ["job-9"])
+        let cleanup = try #require(f.fake.submissions.first)
+        #expect(cleanup.type == "shotreview-cleanup")
+        #expect(cleanup.settings["folder"] == .string("\(f.uuid)-3"))
+        #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
+
+        // Offline: nothing reaches the PC, the stop is saved by id with its folder.
+        let offline = try PCFixture()
+        defer { offline.cleanup() }
+        offline.fake.jobPoll = { _ in throw FlamencoError.unreachable("Render PC not reachable.") }
+        offline.fake.setStatusError = FlamencoError.unreachable("Render PC not reachable.")
+        let offlineJob = offline.request(.final, remoteJobId: "job-4", remoteAttempt: 2).job
+        await offline.executor(listTimeout: .milliseconds(300)).cancelRemoteJob(id: "job-4", job: offlineJob, settings: AppSettings())
+        let saved = PendingCancelStore(paths: offline.paths).load()
+        #expect(saved.map(\.jobId) == ["job-4"])
+        #expect(saved.first?.folder == "\(offline.uuid)-2")
+        #expect(offline.fake.deleted.isEmpty)
     }
 }

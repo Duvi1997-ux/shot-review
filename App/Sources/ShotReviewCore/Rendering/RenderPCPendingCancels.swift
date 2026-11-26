@@ -12,10 +12,12 @@ struct PendingCancel: Codable, Equatable, Sendable {
     var attempt: Int
     var rendersRoot: String
     var recordedAt: Date
+    /// Whether the frames folder is removed too (false when it holds the only copy of rendered frames).
+    var cleanFolder: Bool
 
     init(
         id: UUID = UUID(), jobId: String?, shotreviewJob: String, attempt: Int, rendersRoot: String,
-        recordedAt: Date = Date()
+        recordedAt: Date = Date(), cleanFolder: Bool = true
     ) {
         self.id = id
         self.jobId = jobId
@@ -23,11 +25,14 @@ struct PendingCancel: Codable, Equatable, Sendable {
         self.attempt = attempt
         self.rendersRoot = rendersRoot
         self.recordedAt = recordedAt
+        self.cleanFolder = cleanFolder
     }
 
-    private enum CodingKeys: String, CodingKey { case id, jobId, shotreviewJob, attempt, rendersRoot, recordedAt }
+    private enum CodingKeys: String, CodingKey {
+        case id, jobId, shotreviewJob, attempt, rendersRoot, recordedAt, cleanFolder
+    }
 
-    /// Lists written before `recordedAt` existed still load (their entries count as recorded now).
+    /// Lists written before `recordedAt` or `cleanFolder` existed still load (recorded now, folder cleaned).
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -36,6 +41,7 @@ struct PendingCancel: Codable, Equatable, Sendable {
         attempt = try c.decode(Int.self, forKey: .attempt)
         rendersRoot = try c.decode(String.self, forKey: .rendersRoot)
         recordedAt = try c.decodeIfPresent(Date.self, forKey: .recordedAt) ?? Date()
+        cleanFolder = try c.decodeIfPresent(Bool.self, forKey: .cleanFolder) ?? true
     }
 
     var folder: String { "\(shotreviewJob)-\(attempt)" }
@@ -225,13 +231,15 @@ struct PendingCancelStore: Sendable {
             let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: job.id) }
             if FlamencoRenderExecutor.isUnreachable(delete) { return .keep }
         }
+        // The folder holds the only copy of frames that never reached the Mac: keep it.
+        guard entry.cleanFolder else { return .done }
         let cleanup = FlamencoRenderExecutor.cleanupSubmission(
             folder: entry.folder,
             rendersRoot: entry.rendersRoot,
             metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
                        "attempt": String(entry.attempt)]
         )
-        _ = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
-        return .done
+        let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
+        return FlamencoRenderExecutor.isUnreachable(submit) ? .keep : .done
     }
 }

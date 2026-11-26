@@ -341,6 +341,7 @@ public actor HubService {
     private let bridgeClient: any BridgeCommunicating
     private let snapshotProvider: any SnapshotProviding
     private let renderExecutor: any RenderExecutor
+    private let remoteRenderExecutor: (any RenderExecutor)?
     private let renderPCChecker: RenderPCChecker?
     private var cachedRenderPCStatus: (status: RenderPCStatus, at: Date)?
     private var renderPCRefreshTask: Task<RenderPCStatus, Never>?
@@ -396,6 +397,7 @@ public actor HubService {
         self.store = FilmStore(paths: paths)
         self.detector = detector
         self.renderExecutor = executor
+        self.remoteRenderExecutor = remoteExecutor
         self.renderPCChecker = renderPCChecker
         self.renderScriptURLOverride = renderScriptURLOverride
         let sharedTokenBox = OSAllocatedUnfairLock(initialState: "")
@@ -432,6 +434,15 @@ public actor HubService {
         let loadedJobs = await renderQueue.loadPersistedJobs(startProcessing: startRenderProcessing)
         self.jobs = loadedJobs
         self.waitingOnFinal = await renderQueue.waitingOnFinalDescription
+        startRenderPCHousekeeping()
+    }
+
+    /// Stops saved for the render PC go out in the background: at launch and after every check that
+    /// found the PC (ready or busy), so nothing waits for the next render PC job to be sent.
+    private func startRenderPCHousekeeping() {
+        guard let remote = remoteRenderExecutor else { return }
+        let settings = self.settings
+        Task.detached { await remote.housekeeping(settings: settings) }
     }
 
     @discardableResult
@@ -1580,6 +1591,9 @@ public actor HubService {
         if generation == renderPCStatusGeneration {
             cachedRenderPCStatus = (result, Date())
             renderPCRefreshTask = nil
+            if result.state == .ready || result.state == .busy {
+                startRenderPCHousekeeping()
+            }
         }
         return result
     }

@@ -48,6 +48,20 @@ private final class HoldingExecutor: RenderExecutor, @unchecked Sendable {
     }
 }
 
+/// Counts `housekeeping` calls (and otherwise holds its jobs like `HoldingExecutor`).
+private final class HousekeepingSpy: RenderExecutor, @unchecked Sendable {
+    private let count = OSAllocatedUnfairLock(initialState: 0)
+    var calls: Int { count.withLock { $0 } }
+    func housekeeping(settings: AppSettings) async { count.withLock { $0 += 1 } }
+    func execute(
+        request: RenderExecutionRequest,
+        onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws {
+        throw CancellationError()
+    }
+}
+
 private func healthyPC() -> FakeFlamenco {
     let fake = FakeFlamenco()
     fake.workerList = [FlamencoWorker(id: "w1", name: "render-pc", status: "awake")]
@@ -316,5 +330,32 @@ struct RenderPCHubTests {
         #expect(await relaunched.filmForRender(id: film.id)?.id == film.id)
         #expect(await relaunched.getFilms().count == 1)
         await relaunched.stop()
+    }
+
+    @Test func housekeepingRunsAtLaunchAndAfterChecksThatFindThePC() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("shotreview-rpchk-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = healthyPC()
+        let spy = HousekeepingSpy()
+        let hub = HubService(
+            paths: AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: NoDetector(), executor: HoldingExecutor(), remoteExecutor: spy,
+            renderPCChecker: RenderPCChecker(makeClient: { _ in fake }, mounter: StubMounter()), portRange: 0...0
+        )
+        await hub.loadStateWithoutHTTP(startRenderProcessing: false)
+        #expect(await waitUntil { spy.calls == 1 })
+
+        _ = await hub.renderPCStatus(refresh: true)
+        #expect(await waitUntil { spy.calls == 2 })
+
+        // Busy counts too; an unreachable PC doesn't.
+        fake.jobList = [FlamencoJob(id: "theirs", name: "t", status: "active", type: "simple-blender-render")]
+        #expect(await hub.renderPCStatus(refresh: true)?.state == .busy)
+        #expect(await waitUntil { spy.calls == 3 })
+        fake.versionError = FlamencoError.unreachable("Render PC not reachable.")
+        #expect(await hub.renderPCStatus(refresh: true)?.state == .unreachable)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(spy.calls == 3)
+        await hub.stop()
     }
 }
