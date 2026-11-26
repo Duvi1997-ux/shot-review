@@ -222,69 +222,94 @@ private struct ActiveRenderJobCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Brand.Space.s12) {
-            HStack(alignment: .center, spacing: Brand.Space.s8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: Brand.Space.s8) {
-                        Text(job.shotName)
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Brand.Colors.text)
-
-                        RenderKindPill(kind: job.kind, revision: job.revision)
-
-                        if job.target == .renderPC {
-                            RenderPCTag()
-                        } else {
-                            // The PC doesn't use this Mac's process priority.
-                            Text(job.priority.displayName)
-                                .font(.caption)
-                                .foregroundStyle(Brand.Colors.text2)
-                                .padding(BrandChrome.Inset.badge)
-                                .brandBadge()
-                        }
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: job.stage))")
-
-                    Text(filmName)
-                        .font(.callout)
-                        .foregroundStyle(Brand.Colors.text2)
-
-                    if let notice = job.notice, !notice.isEmpty {
-                        RenderNoticeCaption(notice: notice)
-                    }
+            // The buttons go under the title when the window is too narrow for both on one line.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: Brand.Space.s8) {
+                    titleBlock
+                    Spacer(minLength: Brand.Space.s8)
+                    buttons
                 }
-
-                Spacer()
-
-                HStack(spacing: Brand.Space.s8) {
-                    Button(action: onViewLog) {
-                        Label("Log", systemImage: "doc.text")
-                    }
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .controlSize(.small)
-
-                    Button(action: onReveal) {
-                        Label("Reveal", systemImage: "folder")
-                    }
-                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                    .controlSize(.small)
-
-                    if job.target == .renderPC {
-                        RenderOnThisMacButton(action: onMoveToThisMac)
-                    }
-
-                    if job.kind == .final {
-                        Button("Pause Final", action: onPause)
-                            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
-                            .controlSize(.small)
-                    }
-
-                    Button("Stop", role: .destructive, action: onStop)
-                        .buttonStyle(BrandDestructiveCapsuleButtonStyle())
-                        .controlSize(.small)
+                VStack(alignment: .leading, spacing: Brand.Space.s8) {
+                    titleBlock
+                    buttons
                 }
             }
 
+            progressBlock
+        }
+        .padding(Brand.Space.s16)
+        .brandPanel()
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Brand.Space.s8) {
+                Text(job.shotName)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Brand.Colors.text)
+                    .lineLimit(1)
+
+                RenderKindPill(kind: job.kind, revision: job.revision)
+
+                if job.target == .renderPC {
+                    RenderPCTag()
+                } else {
+                    // The PC doesn't use this Mac's process priority.
+                    Text(job.priority.displayName)
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                        .padding(BrandChrome.Inset.badge)
+                        .brandBadge()
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, revision: job.revision, target: job.target, priority: job.priority, stage: job.stage))")
+
+            Text(filmName)
+                .font(.callout)
+                .foregroundStyle(Brand.Colors.text2)
+                .lineLimit(1)
+
+            if let notice = job.notice, !notice.isEmpty {
+                RenderNoticeCaption(notice: notice)
+            }
+        }
+    }
+
+    /// Harmless buttons first; the two that end the job here (moving it, stopping it) sit together at the end.
+    private var buttons: some View {
+        HStack(spacing: Brand.Space.s8) {
+            Button(action: onViewLog) {
+                Label("Log", systemImage: "doc.text")
+            }
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+
+            Button(action: onReveal) {
+                Label("Reveal", systemImage: "folder")
+            }
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+
+            if job.kind == .final {
+                Button("Pause Final", action: onPause)
+                    .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                    .controlSize(.small)
+            }
+
+            if job.target == .renderPC {
+                RenderOnThisMacButton(action: onMoveToThisMac)
+            }
+
+            Button("Stop", role: .destructive, action: onStop)
+                .buttonStyle(BrandDestructiveCapsuleButtonStyle())
+                .controlSize(.small)
+        }
+        .fixedSize()
+    }
+
+    private var progressBlock: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s12) {
             ProgressView(value: job.progress)
                 .progressViewStyle(.linear)
                 .tint(Brand.Colors.accent)
@@ -320,8 +345,6 @@ private struct ActiveRenderJobCard: View {
                 }
             }
         }
-        .padding(Brand.Space.s16)
-        .brandPanel()
     }
 }
 
@@ -346,13 +369,14 @@ private struct QueuedRenderJobRow: View {
                     Text(job.shotName)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Brand.Colors.text)
+                        .lineLimit(1)
                     RenderKindPill(kind: job.kind, revision: job.revision)
                     if job.target == .renderPC {
                         RenderPCTag()
                     }
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: job.stage))")
+                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, revision: job.revision, target: job.target, priority: job.priority, stage: job.stage))")
                 Text("\(filmName) · \(job.completedFrames)/\(job.totalFrames) frames")
                     .font(.caption)
                     .foregroundStyle(Brand.Colors.text2)
@@ -487,6 +511,7 @@ private struct HistoryRenderJobRow: View {
                     Text(job.shotName)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Brand.Colors.text)
+                        .lineLimit(1)
                     RenderKindPill(kind: job.kind, revision: job.revision)
                     if job.target == .renderPC {
                         RenderPCTag()
@@ -496,12 +521,16 @@ private struct HistoryRenderJobRow: View {
                         .foregroundStyle(statusColor)
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: nil)), \(statusLabel)")
+                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, revision: job.revision, target: job.target, priority: job.priority, stage: nil)), \(statusLabel)")
                 if let error = job.errorMessage, !error.isEmpty {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(BrandChrome.Status.destructive)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .help(error)
+                    if let excerpt = job.renderPCLogExcerpt, !excerpt.isEmpty {
+                        RenderPCLogExcerptCaption(excerpt: excerpt)
+                    }
                 } else if let deliveredPath {
                     Text("\(filmName) · \(job.totalFrames) frames\(durationSuffix)")
                         .font(.caption)
@@ -654,6 +683,21 @@ private struct RenderNoticeCaption: View {
             .foregroundStyle(Brand.Colors.text2)
             .fixedSize(horizontal: false, vertical: true)
             .help(notice)
+    }
+}
+
+/// What the render PC's own log said about a failure (e.g. "Render PC has Blender 5.2, this Mac has 5.3."),
+/// under the error, in the notice's caption style.
+private struct RenderPCLogExcerptCaption: View {
+    let excerpt: String
+
+    var body: some View {
+        Label("Render PC log: \(excerpt)", systemImage: "text.quote")
+            .font(.caption)
+            .foregroundStyle(Brand.Colors.text2)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(excerpt)
     }
 }
 

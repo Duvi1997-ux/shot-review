@@ -11,13 +11,14 @@ struct RenderPCPresentationTests {
         #expect(RenderPCState.busy.tone == .warning)
         #expect(RenderPCState.unreachable.tone == .problem)
         #expect(RenderPCState.shamanOff.tone == .problem)
-        #expect(RenderPCState.workerAsleep.tone == .neutral)
-        #expect(RenderPCState.needsSetup.tone == .neutral)
-        #expect(RenderPCState.shareNotConnected.tone == .neutral)
+        // B5: every state that keeps the PC from rendering is amber at least; grey is only for "checking".
+        #expect(RenderPCState.workerAsleep.tone == .warning)
+        #expect(RenderPCState.needsSetup.tone == .warning)
+        #expect(RenderPCState.shareNotConnected.tone == .warning)
     }
 
     @Test func onlySetupAndShareOfferAFix() {
-        #expect(RenderPCState.needsSetup.fixAction == .showSetupFile)
+        #expect(RenderPCState.needsSetup.fixAction == .showSetupFolder)
         #expect(RenderPCState.shareNotConnected.fixAction == .connectShare)
         for state in [RenderPCState.ready, .busy, .unreachable, .workerAsleep, .shamanOff] {
             #expect(state.fixAction == nil)
@@ -45,6 +46,50 @@ struct RenderPCPresentationTests {
         #expect(RenderPCPresentation.jobSpeech(kind: .preview, target: .thisMac, stage: nil) == "Preview render")
         #expect(RenderPCPresentation.jobSpeech(kind: .final, target: .renderPC, stage: "Waiting in line on the render PC")
             == "Final render, Render PC, waiting in line on the render PC")
+        // B9: the version, and for this Mac the priority, are read too.
+        #expect(RenderPCPresentation.jobSpeech(kind: .final, revision: 2, target: .renderPC, priority: .background, stage: nil)
+            == "Final render version 2, Render PC")
+        #expect(RenderPCPresentation.jobSpeech(kind: .preview, revision: 3, target: .thisMac, priority: .background, stage: nil)
+            == "Preview render version 3, Background priority")
+    }
+
+    // A5: the setup button selects every file the installer needs.
+    @Test func theSetupFolderHasEveryInstallerFile() {
+        #expect(RenderPCPresentation.setupFileNames == [
+            "Install Shot Review Jobs.cmd", "install-shotreview-jobs.ps1", "shotreview_render.js", "shotreview_cleanup.js",
+        ])
+        #expect(RenderPCPresentation.setupFileURLs().count == 4)
+    }
+
+    // A6, B6, B11: what the status row and the final sheet say.
+    @Test func statusAndFinalSheetTexts() {
+        let down = RenderPCStatus(.unreachable)
+        #expect(RenderPCPresentation.statusText(status: down, hasChecked: true, isChecking: false) == down.detail)
+        #expect(RenderPCPresentation.statusText(status: down, hasChecked: true, isChecking: true) == "Checking the render PC…")
+        #expect(RenderPCPresentation.statusText(status: nil, hasChecked: true, isChecking: false)
+            == "Render PC isn't available in this version of Shot Review.")
+        #expect(RenderPCPresentation.finalSheetNote(status: RenderPCStatus(.ready), hasChecked: true) == nil)
+        #expect(RenderPCPresentation.finalSheetNote(status: down, hasChecked: true)?.hasSuffix("This final will render on this Mac.") == true)
+        #expect(RenderPCPresentation.finalSheetNote(status: nil, hasChecked: true)
+            == "Render PC isn't available in this version of Shot Review. This final will render on this Mac.")
+        #expect(RenderPCPresentation.finalSheetNote(status: nil, hasChecked: false) == "Checking the render PC…")
+        #expect(RenderPCPresentation.finalSheetNote(status: RenderPCStatus(.busy), hasChecked: true) == RenderPCStatus(.busy).detail)
+    }
+
+    // A6: nothing the user reads names Flamenco's parts; each status ends with what to do.
+    @Test func statusTextsUsePlainWords() {
+        let states: [RenderPCState] = [.ready, .busy, .unreachable, .workerAsleep, .needsSetup, .shamanOff, .shareNotConnected]
+        for state in states {
+            let detail = RenderPCStatus(state).detail
+            let notice = "\(state.reason) Rendering on this Mac."
+            for text in [detail, notice] {
+                for word in ["worker", "Worker", "Shaman", "job script", "Manager"] {
+                    #expect(!text.contains(word), "\(state): \(text)")
+                }
+                #expect(!text.contains("—"))
+            }
+            #expect(state == .ready || state.nextStep != nil)
+        }
     }
 }
 

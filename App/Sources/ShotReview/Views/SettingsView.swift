@@ -58,6 +58,11 @@ struct SettingsView: View {
         .onAppear {
             syncRenderPCDrafts()
         }
+        .onDisappear {
+            // Closing the window with a field still focused saves it too (⌘W doesn't move the focus).
+            commitRenderPCAddress()
+            commitRenderPCShare()
+        }
         .onChange(of: viewModel.settings.renderPC) { _, _ in
             syncRenderPCDrafts()
         }
@@ -347,6 +352,8 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+            // The Render Priority section above has rows with the same visible names.
+            .accessibilityLabel("Render on, preview renders")
 
             Picker(
                 "Final renders",
@@ -360,14 +367,15 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .accessibilityLabel("Render on, final renders")
 
             RenderPCStatusRow(
                 status: viewModel.renderPCStatus,
                 hasChecked: viewModel.hasCheckedRenderPC,
                 isChecking: viewModel.isCheckingRenderPC,
-                setupFileURL: Self.renderPCSetupFileURL,
+                setupFileURLs: Self.renderPCSetupFileURLs,
                 onCheckAgain: { viewModel.refreshRenderPCStatus() },
-                onShowSetupFile: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) },
+                onShowSetupFolder: { urls in NSWorkspace.shared.activateFileViewerSelecting(urls) },
                 onConnectShare: { connectRenderPCShare() }
             )
 
@@ -678,9 +686,9 @@ struct SettingsView: View {
         }
     }
 
-    /// The script that installs Shot Review's job types on the render PC (bundled under Scripts/render-pc/,
-    /// or Tools/render-pc/ in development). Nil hides nothing: the button is just disabled.
-    private static let renderPCSetupFileURL = AppPaths.scriptURL(named: "render-pc/Install Shot Review Jobs.cmd")
+    /// The files that install Shot Review's job types on the render PC (bundled under Scripts/render-pc/, or
+    /// Tools/render-pc/ in development). Empty hides nothing: the button is just disabled.
+    private static let renderPCSetupFileURLs = RenderPCPresentation.setupFileURLs()
 
     private func syncRenderPCDrafts() {
         if focusedRenderPCField != .address {
@@ -873,22 +881,21 @@ private struct SetupCheckRow: View {
 
 // MARK: - Render PC Status Row
 
-/// "Render PC  ● Ready. The worker is awake.  [Check Again]", plus Show Setup File or Connect when they help.
+/// "Render PC  ● Ready to render.  [Check Again]", plus Show Setup Folder or Connect when they help.
 private struct RenderPCStatusRow: View {
     let status: RenderPCStatus?
     let hasChecked: Bool
     let isChecking: Bool
-    let setupFileURL: URL?
+    let setupFileURLs: [URL]
     let onCheckAgain: () -> Void
-    let onShowSetupFile: (URL) -> Void
+    let onShowSetupFolder: ([URL]) -> Void
     let onConnectShare: () -> Void
 
     /// A finished check with no status: this build's hub has no render PC lane.
-    private var isUnavailable: Bool { status == nil && hasChecked }
+    private var isUnavailable: Bool { status == nil && hasChecked && !isChecking }
 
     private var detail: String {
-        if let status { return status.detail }
-        return isUnavailable ? RenderPCPresentation.unavailableText : RenderPCPresentation.checkingText
+        RenderPCPresentation.statusText(status: status, hasChecked: hasChecked, isChecking: isChecking)
     }
 
     var body: some View {
@@ -896,15 +903,15 @@ private struct RenderPCStatusRow: View {
             if !isUnavailable {
                 HStack(spacing: Brand.Space.s8) {
                     switch status?.state.fixAction {
-                    case .showSetupFile:
-                        Button("Show Setup File") {
-                            if let setupFileURL { onShowSetupFile(setupFileURL) }
+                    case .showSetupFolder:
+                        Button("Show Setup Folder") {
+                            onShowSetupFolder(setupFileURLs)
                         }
                         .controlSize(.small)
-                        .disabled(setupFileURL == nil)
-                        .help(setupFileURL == nil
-                            ? "The setup file isn't in this copy of Shot Review."
-                            : "Show Install Shot Review Jobs.cmd in Finder. Copy it to the render PC and open it there.")
+                        .disabled(setupFileURLs.isEmpty)
+                        .help(setupFileURLs.isEmpty
+                            ? "The setup files aren't in this copy of Shot Review."
+                            : "Selects the four setup files in Finder. Copy them together to the render PC and double-click Install Shot Review Jobs there.")
                     case .connectShare:
                         Button("Connect", action: onConnectShare)
                             .controlSize(.small)
@@ -922,16 +929,25 @@ private struct RenderPCStatusRow: View {
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Render PC")
-                HStack(spacing: Brand.Space.s8) {
-                    // The dot is decoration: the text says the state.
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
+                HStack(alignment: .firstTextBaseline, spacing: Brand.Space.s8) {
+                    // The dot (or the spinner while checking) is decoration: the text says the state.
+                    Group {
+                        if isChecking {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 8, height: 8)
+                        }
+                    }
+                    .frame(width: 12, height: 12)
+                    .accessibilityHidden(true)
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(Brand.Colors.text2)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .accessibilityElement(children: .combine)

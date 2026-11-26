@@ -254,12 +254,10 @@ struct RenderFinalSheetView: View {
         renderPCUsable ? renderOn : .thisMac
     }
 
-    /// Why the PC can't be picked, or what it's doing now; nil when there's nothing to add.
+    /// Why the PC can't be picked (and that this final renders here), or what it's doing now; nil when there's
+    /// nothing to add.
     private var renderPCNote: String? {
-        guard let status = renderPC.status else {
-            return renderPC.hasChecked ? RenderPCPresentation.unavailableText : RenderPCPresentation.checkingText
-        }
-        return status.state == .ready ? nil : status.detail
+        RenderPCPresentation.finalSheetNote(status: renderPC.status, hasChecked: renderPC.hasChecked)
     }
 
     private var renderOnPicker: some View {
@@ -268,6 +266,8 @@ struct RenderFinalSheetView: View {
                 Text("Render on")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(Brand.Colors.text)
+                    // The picker beside it carries the same name for VoiceOver: read it once.
+                    .accessibilityHidden(true)
                 Spacer()
                 Picker(
                     "Render on",
@@ -288,9 +288,12 @@ struct RenderFinalSheetView: View {
                     .font(.caption)
                     .foregroundStyle(Brand.Colors.text)
             }
-            Text(RenderPCPresentation.finalSheetCaption)
-                .font(.caption)
-                .foregroundStyle(Brand.Colors.text2)
+            // Which machine is quicker only matters while there is a choice.
+            if renderPCUsable {
+                Text(RenderPCPresentation.finalSheetCaption)
+                    .font(.caption)
+                    .foregroundStyle(Brand.Colors.text2)
+            }
         }
     }
 
