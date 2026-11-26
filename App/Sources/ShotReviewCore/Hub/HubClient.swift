@@ -94,11 +94,16 @@ public struct HubClient: Sendable {
         )
     }
 
-    public func queueFinals(filmId: UUID, shots: [String]? = nil, all: Bool = false) async throws -> [RenderJob] {
+    public func queueFinals(
+        filmId: UUID,
+        shots: [String]? = nil,
+        all: Bool = false,
+        renderOn: RenderTarget? = nil
+    ) async throws -> [RenderJob] {
         try await send(
             method: "POST",
             path: "/api/films/\(filmId.uuidString)/render",
-            body: QueueRenderRequest(shots: shots, all: all)
+            body: QueueRenderRequest(shots: shots, all: all, renderOn: renderOn)
         )
     }
 
@@ -127,6 +132,14 @@ public struct HubClient: Sendable {
 
     public func pauseJob(id: UUID) async throws -> RenderJob {
         try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/pause")
+    }
+
+    public func moveJobToThisMac(id: UUID) async throws -> RenderJob {
+        try await send(method: "POST", path: "/api/jobs/\(id.uuidString)/move-to-this-mac")
+    }
+
+    public func renderPCStatus(refresh: Bool = false) async throws -> RenderPCStatus {
+        try await send(method: "GET", path: "/api/render-pc/status" + (refresh ? "?refresh=1" : ""))
     }
 
     public func resumeJob(id: UUID) async throws -> RenderJob {

@@ -88,7 +88,19 @@ final class AppViewModel {
     private var didLoadLibrary = false
     private var pendingLinkPaths: [String] = []
 
-    init(hub: HubService = HubService()) {
+    /// The hub the app runs: This Mac renders plus the render PC lane through Flamenco.
+    static func makeHub() -> HubService {
+        let makeClient: @Sendable (URL) -> any FlamencoAPI = { FlamencoClient(baseURL: $0) }
+        let checker = RenderPCChecker(makeClient: makeClient, mounter: NetFSShareMounter())
+        let remote = FlamencoRenderExecutor(
+            makeClient: makeClient,
+            packer: BlenderPackRunner(),
+            checker: checker
+        )
+        return HubService(remoteExecutor: remote, renderPCChecker: checker)
+    }
+
+    init(hub: HubService = AppViewModel.makeHub()) {
         self.hub = hub
         plainKeyGate = PlainKeyShortcutGate { [weak self] accepts in
             guard let self, self.mainWindowAcceptsPlainKeys != accepts else { return }

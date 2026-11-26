@@ -65,6 +65,8 @@ public struct HubStatusResponse: Codable, Equatable, Sendable {
     public let bridges: [BridgeRegistration]
     public let films: [FilmSummary]
     public let queue: QueueSummary
+    /// The render PC's last known state; nil when the hub has no checker or has not checked yet.
+    public let renderPC: RenderPCStatus?
 
     public init(
         ok: Bool = true,
@@ -73,7 +75,8 @@ public struct HubStatusResponse: Codable, Equatable, Sendable {
         port: Int,
         bridges: [BridgeRegistration],
         films: [FilmSummary],
-        queue: QueueSummary
+        queue: QueueSummary,
+        renderPC: RenderPCStatus? = nil
     ) {
         self.ok = ok
         self.version = version
@@ -82,6 +85,20 @@ public struct HubStatusResponse: Codable, Equatable, Sendable {
         self.bridges = bridges
         self.films = films
         self.queue = queue
+        self.renderPC = renderPC
+    }
+
+    /// `renderPC` is always written (null when unknown) so clients can rely on the key.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(version, forKey: .version)
+        try c.encode(pid, forKey: .pid)
+        try c.encode(port, forKey: .port)
+        try c.encode(bridges, forKey: .bridges)
+        try c.encode(films, forKey: .films)
+        try c.encode(queue, forKey: .queue)
+        try c.encode(renderPC, forKey: .renderPC)
     }
 }
 
@@ -123,10 +140,13 @@ public struct QueuePreviewRequest: Codable, Equatable, Sendable {
 public struct QueueRenderRequest: Codable, Equatable, Sendable {
     public var shots: [String]?
     public var all: Bool?
+    /// Where to run the finals; absent uses the setting.
+    public var renderOn: RenderTarget?
 
-    public init(shots: [String]? = nil, all: Bool? = nil) {
+    public init(shots: [String]? = nil, all: Bool? = nil, renderOn: RenderTarget? = nil) {
         self.shots = shots
         self.all = all
+        self.renderOn = renderOn
     }
 }
 
@@ -321,6 +341,11 @@ public actor HubService {
     private let bridgeClient: any BridgeCommunicating
     private let snapshotProvider: any SnapshotProviding
     private let renderExecutor: any RenderExecutor
+    private let renderPCChecker: RenderPCChecker?
+    private var cachedRenderPCStatus: (status: RenderPCStatus, at: Date)?
+    private var renderPCRefreshTask: Task<RenderPCStatus, Never>?
+    /// How long a render PC check is reused.
+    static let renderPCStatusTTL: TimeInterval = 30
     private let renderScriptURLOverride: URL?
     private let tokenBox: OSAllocatedUnfairLock<String>
     private let logger: RotatingLogger
@@ -354,6 +379,8 @@ public actor HubService {
         paths: AppPaths = .default,
         detector: any ShotDetecting = ShotDetector(),
         executor: any RenderExecutor = BlenderRenderExecutor(),
+        remoteExecutor: (any RenderExecutor)? = nil,
+        renderPCChecker: RenderPCChecker? = nil,
         snapshotProvider: (any SnapshotProviding)? = nil,
         bridgeClient: (any BridgeCommunicating)? = nil,
         renderScriptURLOverride: URL? = nil,
@@ -367,6 +394,7 @@ public actor HubService {
         self.store = FilmStore(paths: paths)
         self.detector = detector
         self.renderExecutor = executor
+        self.renderPCChecker = renderPCChecker
         self.renderScriptURLOverride = renderScriptURLOverride
         let sharedTokenBox = OSAllocatedUnfairLock(initialState: "")
         self.tokenBox = sharedTokenBox
@@ -384,7 +412,8 @@ public actor HubService {
             paths: paths,
             executor: executor,
             snapshotProvider: resolvedSnapshotProvider,
-            scriptURLOverride: renderScriptURLOverride
+            scriptURLOverride: renderScriptURLOverride,
+            remoteExecutor: remoteExecutor
         )
         self.logger = RotatingLogger(logsDir: paths.logsDir)
         self.portRange = portRange
@@ -1492,12 +1521,38 @@ public actor HubService {
         }
         let queueSummary = await renderQueue.queueSummary()
         let bridges = await bridgeClient.listBridges()
+        // Never waits for the render PC: answer with the cached check, or start one for next time.
+        let renderPCStatus = cachedRenderPCStatus?.status
+        if renderPCChecker != nil, !isRenderPCStatusFresh {
+            Task { _ = await self.renderPCStatus(refresh: true) }
+        }
         return HubStatusResponse(
             port: discovery?.port ?? 0,
             bridges: bridges,
             films: summaries,
-            queue: queueSummary
+            queue: queueSummary,
+            renderPC: renderPCStatus
         )
+    }
+
+    private var isRenderPCStatusFresh: Bool {
+        guard let cached = cachedRenderPCStatus else { return false }
+        return Date().timeIntervalSince(cached.at) < Self.renderPCStatusTTL
+    }
+
+    /// The render PC's state, cached for 30 s (`refresh: true` checks again). Nil when this hub has no checker.
+    /// One check runs at a time; callers during a check share its answer.
+    public func renderPCStatus(refresh: Bool = false) async -> RenderPCStatus? {
+        guard let checker = renderPCChecker else { return nil }
+        if !refresh, isRenderPCStatusFresh { return cachedRenderPCStatus?.status }
+        if let running = renderPCRefreshTask { return await running.value }
+        let checkSettings = settings.renderPC
+        let task = Task { await checker.status(settings: checkSettings) }
+        renderPCRefreshTask = task
+        let result = await task.value
+        cachedRenderPCStatus = (result, Date())
+        renderPCRefreshTask = nil
+        return result
     }
 
     public func getFilmDetail(id: UUID) throws -> FilmDetailResponse {
@@ -3029,9 +3084,10 @@ public actor HubService {
     public func queueFinals(
         filmId: UUID,
         shotIdentifiers: [String]? = nil,
-        all: Bool = false
+        all: Bool = false,
+        renderOn: RenderTarget? = nil
     ) async throws -> [RenderJob] {
-        try await enqueueBatch(kind: .final, filmId: filmId, shotIdentifiers: shotIdentifiers, includeAllEnabled: all)
+        try await enqueueBatch(kind: .final, filmId: filmId, shotIdentifiers: shotIdentifiers, includeAllEnabled: all, renderOn: renderOn)
     }
 
     /// Shared by preview and final batches: picks the shots, gives the batch a new film revision,
@@ -3042,6 +3098,7 @@ public actor HubService {
         filmId: UUID,
         shotIdentifiers: [String]?,
         includeAllEnabled: Bool,
+        renderOn: RenderTarget? = nil,
         prepare: ((inout Film) -> Void)? = nil
     ) async throws -> [RenderJob] {
         guard let requested = films.first(where: { $0.id == filmId }) else {
@@ -3078,6 +3135,7 @@ public actor HubService {
 
         let snapshotsByBlend = await captureBatchSnapshots(for: film, shots: targetShots, revision: targetRev)
         let priority = kind == .preview ? settings.previewPriority : settings.finalPriority
+        let target = renderOn ?? (kind == .preview ? settings.previewTarget : settings.finalTarget)
 
         let newJobs = targetShots.map { shot -> RenderJob in
             let absBlend = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
@@ -3090,7 +3148,8 @@ public actor HubService {
                 status: .queued,
                 priority: priority,
                 totalFrames: shot.frameCount,
-                snapshotPath: snapshotsByBlend[absBlend]
+                snapshotPath: snapshotsByBlend[absBlend],
+                target: target
             )
         }
 
@@ -3138,6 +3197,11 @@ public actor HubService {
 
     public func pauseJob(id: UUID) async throws -> RenderJob {
         try await renderQueue.pauseJob(id: id)
+    }
+
+    /// Takes a render PC job back and runs it on this Mac.
+    public func moveJobToThisMac(id: UUID) async throws -> RenderJob {
+        try await renderQueue.moveToThisMac(id: id)
     }
 
     public func pauseRunningFinal() async throws -> RenderJob {
@@ -3644,7 +3708,8 @@ public actor HubService {
                 let queued = try await queueFinals(
                     filmId: filmId,
                     shotIdentifiers: body.shots,
-                    all: body.all ?? false
+                    all: body.all ?? false,
+                    renderOn: body.renderOn
                 )
                 return .json(value: queued)
             }
@@ -3703,6 +3768,21 @@ public actor HubService {
                 }
                 let updated = try await pauseJob(id: jobId)
                 return .json(value: updated)
+            }
+
+            if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "jobs", segments[3] == "move-to-this-mac" {
+                guard let jobId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid job UUID")
+                }
+                let updated = try await moveJobToThisMac(id: jobId)
+                return .json(value: updated)
+            }
+
+            if request.method == "GET", segments == ["api", "render-pc", "status"] {
+                guard let status = await renderPCStatus(refresh: request.queryItems["refresh"] == "1") else {
+                    return .error(status: 404, message: "No render PC configured in this hub")
+                }
+                return .json(value: status)
             }
 
             if request.method == "POST", segments.count == 4, segments[0] == "api", segments[1] == "jobs", segments[3] == "resume" {

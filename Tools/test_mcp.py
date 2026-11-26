@@ -389,7 +389,9 @@ def run_sandbox_tests(binary: Path, repo_root: Path, with_blender: bool = False)
             status_json = json.loads(status_res["content"][0]["text"])
             assert status_json["ok"] is True
             assert status_json["version"] == "1.0.0"
-            print("    [ok] shot_status")
+            # The render PC key is always there (null when the hub has no render PC checker).
+            assert "renderPC" in status_json, status_json
+            print("    [ok] shot_status (has renderPC)")
 
             if with_blender:
                 open_res = client1.call_tool("shot_open", {"path": str(blend_path)})
@@ -411,6 +413,13 @@ def run_sandbox_tests(binary: Path, repo_root: Path, with_blender: bool = False)
             assert film_detail["film"]["id"] == film_id
             assert len(film_detail["film"]["shots"]) == 2
             print("    [ok] shot_film")
+
+            # A queued job says where it runs (this hub has no render PC lane, so it is this Mac).
+            preview_res = client1.call_tool("shot_preview", {"film": film_id, "shots": ["sh010"]})
+            preview_json = json.loads(preview_res["content"][0]["text"])
+            assert len(preview_json["jobs"]) == 1, preview_json
+            assert preview_json["jobs"][0]["renderedOn"] == "this-mac", preview_json
+            print("    [ok] shot_preview job has renderedOn")
         finally:
             client1.close()
 
