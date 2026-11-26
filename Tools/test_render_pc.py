@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -130,6 +131,42 @@ class ParseExtraTests(unittest.TestCase):
         local, inside = pack.parse_extra("/tmp/My Film/cfg.json=shotreview/cfg.json")
         self.assertEqual(local, Path("/tmp/My Film/cfg.json"))
         self.assertEqual(inside, "shotreview/cfg.json")
+
+
+class RenderShotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        sys.modules.setdefault("bpy", types.ModuleType("bpy"))
+        import render_shot
+
+        cls.rs = render_shot
+
+    def test_parse_frames_merges_and_sorts(self) -> None:
+        self.assertEqual(self.rs.parse_frames("3,5-10,11"), [(3, 3), (5, 11)])
+        self.assertEqual(self.rs.parse_frames("10-12, 1-3,4"), [(1, 4), (10, 12)])
+
+    def test_parse_frames_rejects_junk(self) -> None:
+        for bad in ("", "a", "1-", "5-3", "1,,2", "1-2-3"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.rs.parse_frames(bad)
+
+    def test_gpu_backends_by_platform(self) -> None:
+        self.assertEqual(self.rs.pick_gpu_backends("darwin"), ["METAL"])
+        self.assertEqual(self.rs.pick_gpu_backends("win32"), ["OPTIX", "CUDA"])
+
+    def test_version_error_on_minor_mismatch(self) -> None:
+        error, warning = self.rs.blender_version_problem("5.3.0", (5, 2, 0))
+        self.assertEqual(error, "Render PC has Blender 5.2, this Mac has 5.3.")
+        self.assertIsNone(warning)
+
+    def test_version_warning_on_patch_mismatch(self) -> None:
+        error, warning = self.rs.blender_version_problem("5.3.0", (5, 3, 1))
+        self.assertIsNone(error)
+        self.assertIsNotNone(warning)
+
+    def test_no_expectation_no_check(self) -> None:
+        self.assertEqual(self.rs.blender_version_problem(None, (5, 2, 0)), (None, None))
+        self.assertEqual(self.rs.blender_version_problem("5.3.0", (5, 3, 0)), (None, None))
 
 
 if __name__ == "__main__":

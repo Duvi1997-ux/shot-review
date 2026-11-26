@@ -15,8 +15,11 @@ Config JSON schema:
       "engine": "eevee" | "workbench" | "cycles",
       "percent": 50,
       "samples": 16,
-      "overrideSamples": null
+      "overrideSamples": null,
+      "expectBlender": "5.3.0"        (optional; refuse to run on a different major.minor)
     }
+
+Optional flags: --output-dir <dir> replaces outputDir; --frames "3,5-10" renders only those frames.
 """
 
 from __future__ import annotations
@@ -40,33 +43,89 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(description="Render a Shot Review shot in Blender.")
     parser.add_argument("--config", required=True, help="Path to JSON render configuration.")
+    parser.add_argument("--output-dir", help="Replaces outputDir from the config.")
+    parser.add_argument("--frames", help='Frames to render, e.g. "3,5-10,11".')
     return parser.parse_args(script_args)
 
 
-def configure_cycles_metal(scene: Any) -> bool:
-    """Enable Metal GPU rendering for Cycles (required under --factory-startup).
+def pick_gpu_backends(platform: str) -> list[str]:
+    """Cycles compute backends to try, best first, for a sys.platform value."""
+    if platform == "darwin":
+        return ["METAL"]
+    return ["OPTIX", "CUDA"]
 
-    Returns True if GPU setup succeeded, False if it safely fell back to CPU.
+
+def parse_frames(text: str) -> list[tuple[int, int]]:
+    """Parse "3,5-10,11" into merged, sorted inclusive ranges: [(3, 3), (5, 11)]."""
+    ranges: list[tuple[int, int]] = []
+    for part in text.split(","):
+        pieces = part.strip().split("-")
+        if len(pieces) > 2 or not all(piece.strip().isdigit() for piece in pieces):
+            raise ValueError(f"Bad frame list entry: {part.strip()!r}")
+        first = int(pieces[0])
+        last = int(pieces[-1])
+        if last < first:
+            raise ValueError(f"Frame range runs backwards: {part.strip()!r}")
+        ranges.append((first, last))
+    ranges.sort()
+    merged: list[tuple[int, int]] = []
+    for first, last in ranges:
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def blender_version_problem(
+    expected: str | None, actual: tuple[int, int, int]
+) -> tuple[str | None, str | None]:
+    """Compare the Blender the config expects with the running one: (error, warning)."""
+    if not expected:
+        return None, None
+    want = tuple(int(part) for part in expected.split("."))
+    want = want + (0,) * (3 - len(want))
+    if want[:2] != tuple(actual[:2]):
+        return (
+            f"Render PC has Blender {actual[0]}.{actual[1]}, this Mac has {want[0]}.{want[1]}.",
+            None,
+        )
+    if want[2] != actual[2]:
+        return (
+            None,
+            f"Blender patch version differs: expected {expected}, running "
+            f"{actual[0]}.{actual[1]}.{actual[2]}.",
+        )
+    return None, None
+
+
+def configure_cycles_gpu(scene: Any) -> bool:
+    """Enable GPU rendering for Cycles (required under --factory-startup).
+
+    Tries each backend for this platform and enables only the devices of the backend
+    that works (CPU off). Returns True on GPU, False after falling back to CPU.
     """
     try:
-        addons = bpy.context.preferences.addons
-        cycles_addon = addons["cycles"]
-        prefs = cycles_addon.preferences
-        prefs.compute_device_type = "METAL"
-        prefs.get_devices()
-        any_device = False
-        for device in prefs.devices:
-            device.use = True
-            any_device = True
-        if any_device:
-            scene.cycles.device = "GPU"
-            print("[shotreview] Cycles configured for METAL GPU.", flush=True)
-            return True
-        print("[shotreview] No Metal devices reported; keeping Cycles CPU.", flush=True)
-        return False
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for backend in pick_gpu_backends(sys.platform):
+            try:
+                prefs.compute_device_type = backend
+                prefs.get_devices()
+            except Exception:
+                continue
+            chosen = []
+            for device in prefs.devices:
+                device.use = device.type == backend
+                if device.use:
+                    chosen.append(device.name)
+            if chosen:
+                scene.cycles.device = "GPU"
+                print(f"[shotreview] Cycles device: {backend} ({', '.join(chosen)})", flush=True)
+                return True
     except Exception as exc:  # pragma: no cover - defensive fallback
-        print(f"[shotreview] Cycles Metal GPU setup failed ({exc}); falling back to CPU.", flush=True)
-        return False
+        print(f"[shotreview] Cycles GPU setup failed ({exc})", flush=True)
+    print("[shotreview] warning: no GPU found, rendering on CPU", flush=True)
+    return False
 
 
 def available_render_engines(scene: Any) -> set[str]:
@@ -186,7 +245,7 @@ def configure_scene_for_render(config: dict[str, Any]) -> Any:
         if engine_id in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
             apply_eevee_samples(scene, samples)
         elif engine_id == "CYCLES":
-            configure_cycles_metal(scene)
+            configure_cycles_gpu(scene)
             scene.cycles.samples = samples
             scene.cycles.use_denoising = True
 
@@ -198,7 +257,7 @@ def configure_scene_for_render(config: dict[str, Any]) -> Any:
         # Final mode: preserve the file's own render engine, color management (AgX baked in),
         # motion blur, compositor, and samples (unless overrideSamples is explicitly provided).
         if render.engine == "CYCLES":
-            configure_cycles_metal(scene)
+            configure_cycles_gpu(scene)
 
         render.resolution_percentage = 100
 
@@ -225,8 +284,7 @@ def configure_scene_for_render(config: dict[str, Any]) -> Any:
     return scene
 
 
-def run_from_config(config: dict[str, Any]) -> None:
-    scene = configure_scene_for_render(config)
+def render_animation(scene: Any) -> None:
     context_scene = getattr(bpy.context, "scene", None)
     if context_scene is not None and getattr(context_scene, "name", None) != scene.name:
         bpy.ops.render.render(animation=True, scene=scene.name)
@@ -234,11 +292,34 @@ def run_from_config(config: dict[str, Any]) -> None:
         bpy.ops.render.render(animation=True)
 
 
+def run_from_config(config: dict[str, Any], frames: list[tuple[int, int]] | None = None) -> None:
+    scene = configure_scene_for_render(config)
+    if not frames:
+        render_animation(scene)
+        return
+    for first, last in frames:
+        scene.frame_start = first
+        scene.frame_end = last
+        render_animation(scene)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     config_path = Path(args.config)
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    run_from_config(config)
+
+    error, warning = blender_version_problem(config.get("expectBlender"), tuple(bpy.app.version))
+    if error:
+        print(f"[shotreview] error: {error}", flush=True)
+        sys.exit(3)
+    if warning:
+        print(f"[shotreview] warning: {warning}", flush=True)
+
+    if args.output_dir:
+        config["outputDir"] = args.output_dir
+    frames = parse_frames(args.frames) if args.frames else None
+    print(f"[shotreview] add-ons: {', '.join(sorted(bpy.context.preferences.addons.keys()))}", flush=True)
+    run_from_config(config, frames)
 
 
 if __name__ == "__main__":
