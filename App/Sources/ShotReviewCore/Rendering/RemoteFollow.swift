@@ -109,7 +109,7 @@ final class RemoteFollow {
     }
 
     private static func shareRoot(executor: FlamencoRenderExecutor, settings: RenderPCSettings) -> URL {
-        let path = executor.checker.mounter.mountPoint(sharePath: settings.sharePath, shareURL: settings.shareURL)
+        let path = executor.checker.mounter.mountPoint(sharePath: settings.sharePath, shareURL: settings.effectiveShareURL)
         return URL(fileURLWithPath: path ?? settings.sharePath, isDirectory: true)
     }
 
@@ -532,7 +532,7 @@ final class RemoteFollow {
         let mounter = executor.checker.mounter
         let settings = request.settings.renderPC
         _ = await RenderPCAsync.race(timeout: executor.listTimeout) {
-            await mounter.ensureMounted(sharePath: settings.sharePath, shareURL: settings.shareURL)
+            await mounter.ensureMounted(sharePath: settings.sharePath, shareURL: settings.effectiveShareURL)
         }
         // The share may have come back somewhere else (`/Volumes/Renders-1`).
         let root = Self.shareRoot(executor: executor, settings: settings)

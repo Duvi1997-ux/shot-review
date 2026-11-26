@@ -748,7 +748,7 @@ struct SettingsView: View {
     }
 
     private func connectRenderPCShare() {
-        guard let url = URL(string: viewModel.settings.renderPC.shareURL) else { return }
+        guard let url = URL(string: viewModel.settings.renderPC.effectiveShareURL) else { return }
         NSWorkspace.shared.open(url)
     }
 

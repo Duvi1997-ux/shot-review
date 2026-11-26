@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import ShotReviewCore
 import Testing
 
@@ -6,7 +7,11 @@ import Testing
 
 private struct FakeMounter: ShareMounting {
     let mounted: Bool
-    func ensureMounted(sharePath: String, shareURL: String) async -> Bool { mounted }
+    var asked: OSAllocatedUnfairLock<[String]>? = nil
+    func ensureMounted(sharePath: String, shareURL: String) async -> Bool {
+        asked?.withLock { $0.append(shareURL) }
+        return mounted
+    }
 }
 
 private func checker(_ fake: FakeFlamenco, mounted: Bool = true, limit: Duration = .seconds(5)) -> RenderPCChecker {
@@ -153,5 +158,14 @@ struct RenderPCStatusTests {
         let status = await checker(fake, limit: .milliseconds(200)).status(settings: RenderPCSettings())
         #expect(status.state == .unreachable)
         #expect(ContinuousClock.now - started < .seconds(3))
+    }
+
+    // A3: the check mounts the share on the host the address names.
+    @Test func theCheckMountsTheShareOnTheAddressHost() async throws {
+        let asked = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let fake = healthyPC()
+        let checker = RenderPCChecker(makeClient: { _ in fake }, mounter: FakeMounter(mounted: true, asked: asked))
+        _ = await checker.status(settings: RenderPCSettings(address: "http://100.100.80.59:8080"))
+        #expect(asked.withLock { $0 } == ["smb://100.100.80.59/Renders"])
     }
 }

@@ -10,7 +10,7 @@ public struct RenderPCSettings: Codable, Equatable, Hashable, Sendable {
     public init(
         address: String = "http://render-pc:8080",
         sharePath: String = "/Volumes/Renders",
-        shareURL: String = "smb://render-pc/Renders",
+        shareURL: String = RenderPCSettings.defaultShareURL,
         rendersRoot: String = "D:/Flamenco/renders"
     ) {
         self.address = address
@@ -26,6 +26,30 @@ public struct RenderPCSettings: Codable, Equatable, Hashable, Sendable {
         sharePath = try c.decodeIfPresent(String.self, forKey: .sharePath) ?? d.sharePath
         shareURL = try c.decodeIfPresent(String.self, forKey: .shareURL) ?? d.shareURL
         rendersRoot = try c.decodeIfPresent(String.self, forKey: .rendersRoot) ?? d.rendersRoot
+    }
+
+    public static let defaultShareURL = "smb://render-pc/Renders"
+
+    /// The frames share's `smb://` address, used to mount it, to find it in the mount table and by **Connect**.
+    /// While the stored one is the default, the share is looked for on the host the address names
+    /// (`http://100.1.2.3:8080` → `smb://100.1.2.3/Renders`); a share address set on purpose is used as it is.
+    public var effectiveShareURL: String {
+        guard shareURL == Self.defaultShareURL,
+              let address = Self.normalizedAddress(address),
+              let host = URL(string: address)?.host, !host.isEmpty else { return shareURL }
+        let smbHost = host.contains(":") ? "[\(host)]" : host
+        return "smb://\(smbHost)/Renders"
+    }
+
+    /// The frames share's folder on this Mac, trimmed and without a trailing slash: `/Volumes/<name>`, or nil.
+    public static func normalizedSharePath(_ raw: String) -> String? {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        let parts = path.dropFirst("/Volumes/".count).split(separator: "/", omittingEmptySubsequences: false)
+        guard let name = parts.first, !name.isEmpty,
+              !parts.contains(where: { $0 == ".." || $0 == "." || $0.isEmpty }) else { return nil }
+        return path
     }
 
     /// The address trimmed and without a trailing slash, or nil unless it is an http(s) URL with a host

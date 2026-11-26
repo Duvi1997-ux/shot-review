@@ -2921,6 +2921,15 @@ public actor HubService {
             }
             renderPCRendersRoot = root
         }
+        var renderPCSharePath: String?
+        if let raw = patch.renderPCSharePath {
+            guard let path = RenderPCSettings.normalizedSharePath(raw) else {
+                throw HubServiceError.invalidSettings(
+                    "Enter the folder where the Renders share appears on this Mac, like /Volumes/Renders."
+                )
+            }
+            renderPCSharePath = path
+        }
         let renderPCBefore = settings.renderPC
         if let blenderPath = patch.blenderPath, !blenderPath.isEmpty {
             settings.blenderPath = blenderPath
@@ -2943,8 +2952,8 @@ public actor HubService {
         if let renderPCAddress {
             settings.renderPC.address = renderPCAddress
         }
-        if let sharePath = patch.renderPCSharePath {
-            settings.renderPC.sharePath = sharePath
+        if let renderPCSharePath {
+            settings.renderPC.sharePath = renderPCSharePath
         }
         if let renderPCRendersRoot {
             settings.renderPC.rendersRoot = renderPCRendersRoot

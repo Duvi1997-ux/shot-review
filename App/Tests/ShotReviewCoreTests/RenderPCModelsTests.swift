@@ -105,4 +105,34 @@ struct RenderPCModelsTests {
         #expect(String(decoding: data, as: UTF8.self).contains("\"renderPCLogExcerpt\""))
         #expect(try JSONDecoder().decode(RenderJob.self, from: data).renderPCLogExcerpt == job.renderPCLogExcerpt)
     }
+
+    // A3: the share is found on the host the address names, unless a share address was set on purpose.
+    @Test func shareURLFollowsTheAddressHost() {
+        #expect(RenderPCSettings().effectiveShareURL == "smb://render-pc/Renders")
+        #expect(RenderPCSettings(address: "http://100.100.80.59:8080").effectiveShareURL == "smb://100.100.80.59/Renders")
+        #expect(RenderPCSettings(address: "http://render-pc.tail1234.ts.net:8080/").effectiveShareURL
+            == "smb://render-pc.tail1234.ts.net/Renders")
+        #expect(RenderPCSettings(address: "http://[fd7a::1]:8080").effectiveShareURL == "smb://[fd7a::1]/Renders")
+        #expect(RenderPCSettings(address: "not an address").effectiveShareURL == "smb://render-pc/Renders")
+        #expect(RenderPCSettings(address: "http://100.1.2.3:8080", shareURL: "smb://nas/Frames").effectiveShareURL
+            == "smb://nas/Frames")
+    }
+
+    // A3: the Frames share field takes a folder under /Volumes only.
+    @Test func sharePathMustBeAFolderUnderVolumes() async throws {
+        let (hub, tmp) = try await makeHub()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let message = "Enter the folder where the Renders share appears on this Mac, like /Volumes/Renders."
+        for bad in ["", "   ", "Renders", "/Users/me/Renders", "/Volumes/", "/Volumes", "/Volumes/../etc", "~/Renders"] {
+            do {
+                _ = try await hub.updateSettings(PatchSettingsRequest(renderPCSharePath: bad))
+                Issue.record("accepted \(bad)")
+            } catch {
+                #expect(error.localizedDescription == message)
+            }
+        }
+        #expect(await hub.getSettings().renderPC.sharePath == "/Volumes/Renders")
+        let ok = try await hub.updateSettings(PatchSettingsRequest(renderPCSharePath: "  /Volumes/Renders-1/ "))
+        #expect(ok.renderPC.sharePath == "/Volumes/Renders-1")
+    }
 }
