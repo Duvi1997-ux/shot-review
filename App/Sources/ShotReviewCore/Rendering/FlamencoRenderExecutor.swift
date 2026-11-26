@@ -55,10 +55,20 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     // MARK: RenderExecutor
 
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
+        await availability(kind: kind, sparing: nil, settings: settings)
+    }
+
+    /// Asked right before `job` starts on the PC: the drain leaves `job`'s own saved stops and watches to
+    /// its `execute` (a Resume after a lost answer adopts the job the PC accepted instead of cancelling it).
+    public func availability(job: RenderJob, settings: AppSettings) async -> RenderAvailability {
+        await availability(kind: job.kind, sparing: job.id.uuidString.lowercased(), settings: settings)
+    }
+
+    private func availability(kind: RenderJobKind, sparing: String?, settings: AppSettings) async -> RenderAvailability {
         let status = await checker.status(settings: settings.renderPC)
         if status.state != .unreachable, let client = checker.client(for: settings.renderPC) {
             // In the background: the answer never waits for saved stops.
-            pendingCancels.startDrain(client: client, timeout: listTimeout)
+            pendingCancels.startDrain(client: client, timeout: listTimeout, sparing: sparing)
         }
         return Self.availability(for: status, kind: kind)
     }
@@ -234,28 +244,34 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         guard let earlier = await ourRenderJobs(request: request, client: client) else {
             throw RenderQueueError.uploadInterrupted
         }
-        // Listed and decided: saved stops and watches for this job are settled here (adopted or swept).
-        pendingCancels.removeSettled(
-            shotreviewJob: Self.jobUUID(request), listedAttempts: Set(earlier.compactMap(Self.attempt(of:)))
-        )
-        if let live = earlier.first(where: { Self.liveStatuses.contains($0.status) }) {
-            return adopt(live, request: request, log: log)
-        }
-        var highest = request.job.remoteAttempt
-        for job in earlier {
+        // Live attempts: follow the newest, stop the others. Finished ones: remove them.
+        let uuid = Self.jobUUID(request)
+        let live = earlier
+            .filter { Self.liveStatuses.contains($0.status) }
+            .sorted { (Self.attempt(of: $0) ?? -1) > (Self.attempt(of: $1) ?? -1) }
+        var settled = Set<Int>()
+        for job in earlier where job.id != live.first?.id {
             let jobAttempt = Self.attempt(of: job)
-            highest = max(highest, jobAttempt ?? 0)
-            _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: job.id) }
-            if let jobAttempt {
-                let cleanup = Self.cleanupSubmission(
-                    folder: Self.folderName(request: request, attempt: jobAttempt),
-                    rendersRoot: Self.rendersRoot(request.settings.renderPC),
-                    metadata: Self.metadata(request, attempt: jobAttempt)
-                )
-                _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
+            let reached = await removeEarlier(job, attempt: jobAttempt, request: request, client: client, log: log)
+            guard let jobAttempt else { continue }
+            if reached {
+                settled.insert(jobAttempt)
+            } else if Self.liveStatuses.contains(job.status) {
+                // Still rendering and out of reach: a later drain stops it.
+                pendingCancels.add(PendingCancel(
+                    jobId: job.id, shotreviewJob: uuid, attempt: jobAttempt,
+                    rendersRoot: Self.rendersRoot(request.settings.renderPC)
+                ))
             }
-            log.append("[shotreview] Removed earlier render PC job \(job.id) (\(job.status)).")
         }
+        if let newest = live.first {
+            if let adoptedAttempt = Self.attempt(of: newest) { settled.insert(adoptedAttempt) }
+            pendingCancels.removeSettled(shotreviewJob: uuid, attempts: settled)
+            return adopt(newest, request: request, log: log)
+        }
+        pendingCancels.removeSettled(shotreviewJob: uuid, attempts: settled)
+        var highest = request.job.remoteAttempt
+        for job in earlier { highest = max(highest, Self.attempt(of: job) ?? 0) }
 
         let attempt = highest + 1
         // Saved before submitting: a retry never reuses this attempt's folder, even if the answer is lost.
@@ -303,6 +319,30 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         ))
         log.append("[shotreview] Lost the render PC's answer while submitting; a job it may have accepted is watched and cancelled unless this render resumes.")
         throw RenderQueueError.uploadInterrupted
+    }
+
+    /// Cancels (when live), deletes and cleans an earlier attempt; false when the PC couldn't be reached.
+    private func removeEarlier(
+        _ job: FlamencoJob, attempt: Int?, request: RenderExecutionRequest, client: any FlamencoAPI, log: JobLogFile
+    ) async -> Bool {
+        if Self.liveStatuses.contains(job.status) {
+            let cancel = await RenderPCAsync.race(timeout: listTimeout) {
+                try await client.setStatus(jobId: job.id, status: "cancel-requested", reason: Self.stopReason)
+            }
+            if Self.isUnreachable(cancel) { return false }
+        }
+        let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: job.id) }
+        if Self.isUnreachable(delete) { return false }
+        if let attempt {
+            let cleanup = Self.cleanupSubmission(
+                folder: Self.folderName(request: request, attempt: attempt),
+                rendersRoot: Self.rendersRoot(request.settings.renderPC),
+                metadata: Self.metadata(request, attempt: attempt)
+            )
+            _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
+        }
+        log.append("[shotreview] Removed earlier render PC job \(job.id) (\(job.status)).")
+        return true
     }
 
     private func adopt(_ job: FlamencoJob, request: RenderExecutionRequest, log: JobLogFile) -> (id: String, attempt: Int) {

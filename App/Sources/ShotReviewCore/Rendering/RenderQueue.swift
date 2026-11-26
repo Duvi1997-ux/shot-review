@@ -128,6 +128,9 @@ public protocol RenderExecutor: Sendable {
     /// Asked right before a render PC job starts (never for a job that already has a remote job id).
     func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability
 
+    /// The same question for a particular job (the render PC executor leaves that job's saved stops alone).
+    func availability(job: RenderJob, settings: AppSettings) async -> RenderAvailability
+
     /// Cancels a remote job no lane is running (e.g. a job waiting to re-attach after a relaunch that the
     /// user pauses, cancels or moves to this Mac). Errors are the executor's to swallow.
     func cancelRemoteJob(id: String, settings: AppSettings) async
@@ -136,6 +139,10 @@ public protocol RenderExecutor: Sendable {
 extension RenderExecutor {
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
         .available
+    }
+
+    public func availability(job: RenderJob, settings: AppSettings) async -> RenderAvailability {
+        await availability(kind: job.kind, settings: settings)
     }
 
     public func cancelRemoteJob(id: String, settings: AppSettings) async {}
@@ -975,7 +982,7 @@ public actor RenderQueue {
         if lane == .renderPC,
            let remoteExecutor,
            jobs.first(where: { $0.id == id })?.remoteJobId == nil {
-            let availability = await remoteExecutor.availability(kind: job.kind, settings: settings)
+            let availability = await remoteExecutor.availability(job: job, settings: settings)
             if case .unavailable(let notice) = availability {
                 fallBackToThisMac(id: id, notice: notice)
                 return

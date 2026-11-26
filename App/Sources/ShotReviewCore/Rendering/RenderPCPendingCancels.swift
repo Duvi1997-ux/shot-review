@@ -25,6 +25,19 @@ struct PendingCancel: Codable, Equatable, Sendable {
         self.recordedAt = recordedAt
     }
 
+    private enum CodingKeys: String, CodingKey { case id, jobId, shotreviewJob, attempt, rendersRoot, recordedAt }
+
+    /// Lists written before `recordedAt` existed still load (their entries count as recorded now).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        jobId = try c.decodeIfPresent(String.self, forKey: .jobId)
+        shotreviewJob = try c.decode(String.self, forKey: .shotreviewJob)
+        attempt = try c.decode(Int.self, forKey: .attempt)
+        rendersRoot = try c.decode(String.self, forKey: .rendersRoot)
+        recordedAt = try c.decodeIfPresent(Date.self, forKey: .recordedAt) ?? Date()
+    }
+
     var folder: String { "\(shotreviewJob)-\(attempt)" }
     var isWatch: Bool { jobId == nil }
 }
@@ -72,15 +85,12 @@ struct PendingCancelStore: Sendable {
         }
     }
 
-    /// Forgets the entries of a Shot Review job that `startFresh` just settled: saved stops (their jobs
-    /// were adopted, swept or are gone) and watches for the attempts it saw listed. Watches for attempts
-    /// not listed yet stay, so a job the Manager lists even later is still cancelled.
-    func removeSettled(shotreviewJob: String, listedAttempts: Set<Int>) {
+    /// Forgets the entries (saved stops and watches) of the attempts `startFresh` just adopted or swept.
+    /// Every other entry stays, so a job the Manager lists even later is still cancelled.
+    func removeSettled(shotreviewJob: String, attempts: Set<Int>) {
         Self.fileLock.withLock {
             let entries = read()
-            let kept = entries.filter {
-                $0.shotreviewJob != shotreviewJob || ($0.isWatch && !listedAttempts.contains($0.attempt))
-            }
+            let kept = entries.filter { $0.shotreviewJob != shotreviewJob || !attempts.contains($0.attempt) }
             if kept.count != entries.count { write(kept) }
         }
     }
@@ -129,7 +139,8 @@ struct PendingCancelStore: Sendable {
 
     /// Sends the saved stops in the background, unless a drain of this file is already running.
     @discardableResult
-    func startDrain(client: any FlamencoAPI, timeout: Duration) -> Task<Void, Never>? {
+    /// `sparing`: a Shot Review job whose entries this drain leaves alone (it is about to run).
+    func startDrain(client: any FlamencoAPI, timeout: Duration, sparing: String? = nil) -> Task<Void, Never>? {
         guard !load().isEmpty else { return nil }
         let url = self.url
         return Self.state.withLock { state in
@@ -137,7 +148,7 @@ struct PendingCancelStore: Sendable {
             state.nextToken += 1
             let token = state.nextToken
             let task = Task.detached {
-                await self.runDrain(client: client, timeout: timeout)
+                await self.runDrain(client: client, timeout: timeout, sparing: sparing)
                 Self.state.withLock { state in
                     if state.running[url]?.token == token { state.running[url] = nil }
                 }
@@ -156,7 +167,7 @@ struct PendingCancelStore: Sendable {
 
     /// Cancel, delete, then the frames-folder cleanup for each entry. An entry is removed only once
     /// the PC answered for it; an entry that can't be settled now is skipped, not a reason to stop.
-    private func runDrain(client: any FlamencoAPI, timeout: Duration) async {
+    private func runDrain(client: any FlamencoAPI, timeout: Duration, sparing: String?) async {
         let entries = load()
         guard !entries.isEmpty else { return }
         // One overall limit; each call gets a share of it, so one stuck entry can't use it all up.
@@ -165,7 +176,7 @@ struct PendingCancelStore: Sendable {
             var listing: [FlamencoJob]?
             var listed = false
             for entry in entries {
-                if Self.isClaimed(entry.shotreviewJob) { continue }
+                if entry.shotreviewJob == sparing || Self.isClaimed(entry.shotreviewJob) { continue }
                 if entry.isWatch && !listed {
                     listed = true
                     if case .value(let jobs) = await RenderPCAsync.race(timeout: callLimit, { try await client.jobs() }) {
