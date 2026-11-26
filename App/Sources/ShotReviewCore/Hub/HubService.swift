@@ -582,18 +582,38 @@ public actor HubService {
         settings
     }
 
+    /// How long a render job's film reload may read the disk before it counts as out of reach.
+    private var filmReloadTimeout: Duration = .seconds(5)
+    /// Reads a film's `film.json` for that reload (a test can make it hang like an unresponsive volume).
+    private var readFilmForReload: @Sendable (FilmStore, String) throws -> Film? = { store, path in
+        try store.loadFilm(mainBlendPath: path)
+    }
+
+    func setFilmReloadForTesting(timeout: Duration, read: @escaping @Sendable (FilmStore, String) throws -> Film?) {
+        filmReloadTimeout = timeout
+        readFilmForReload = read
+    }
+
     /// The film a render job belongs to. A Blender film skipped at launch because its `film.json` was out
     /// of reach (its drive wasn't mounted) is looked for again, so a render PC job waiting for that drive
-    /// carries on once it is back, without a relaunch.
-    func filmForRender(id: UUID) -> Film? {
+    /// carries on once it is back, without a relaunch. The disk is read off the hub, with a time limit,
+    /// so a volume that hangs never stalls the hub.
+    func filmForRender(id: UUID) async -> Film? {
         if let film = getFilm(id: id) { return film }
-        guard let entry = store.loadFilmLibrary().first(where: { $0.id == id }),
-              !VideoProbe.isVideoPath(entry.mainBlendPath),
-              let diskFilm = try? store.loadFilm(mainBlendPath: entry.mainBlendPath)
-        else {
-            return nil
+        let store = self.store
+        let read = readFilmForReload
+        let outcome = await RenderPCAsync.blocking(timeout: filmReloadTimeout) { () -> (Film, String)? in
+            guard let entry = store.loadFilmLibrary().first(where: { $0.id == id }),
+                  !VideoProbe.isVideoPath(entry.mainBlendPath),
+                  let film = try read(store, entry.mainBlendPath)
+            else { return nil }
+            return (film, entry.mainBlendPath)
         }
-        let (film, foreign) = adoptLoadedFilm(diskFilm, mainBlendPath: entry.mainBlendPath)
+        // Loaded meanwhile (another job of the same film): that one.
+        if let film = getFilm(id: id) { return film }
+        guard case .value(let loaded?) = outcome else { return nil }
+        let (diskFilm, mainBlendPath) = loaded
+        let (film, foreign) = adoptLoadedFilm(diskFilm, mainBlendPath: mainBlendPath)
         guard film.id == id, !films.contains(where: { $0.id == id }) else { return nil }
         films.append(film)
         loadNotesAndChannel(for: film, foreign: foreign)

@@ -546,6 +546,8 @@ public actor RenderQueue {
     private var deliveringJobIds: Set<UUID> = []
     /// Render PC jobs waiting for something on this Mac (their film's drive): not picked until then.
     private var heldUntil: [UUID: ContinuousClock.Instant] = [:]
+    /// Held jobs whose hold was logged; the end of the hold is logged once too.
+    private var holdLogged: Set<UUID> = []
     private let remoteHoldInterval: Duration
 
     public init(
@@ -699,12 +701,15 @@ public actor RenderQueue {
                 candidate.target = .thisMac
             }
 
-            // Avoid duplicate queued jobs for the exact same (filmId, shotId, kind).
+            // Avoid duplicate queued jobs for the exact same (filmId, shotId, kind). Without a remote
+            // executor a saved render PC job is never merged into: it is left exactly as it is (the app
+            // re-attaches to it), and the request becomes a new This Mac job.
             if let existingIdx = jobs.firstIndex(where: {
                 $0.filmId == candidate.filmId &&
                 $0.shotId == candidate.shotId &&
                 $0.kind == candidate.kind &&
-                $0.status == .queued
+                $0.status == .queued &&
+                !(remoteExecutor == nil && $0.target == .renderPC)
             }) {
                 // A remote job renders the scene it was sent: a newer revision or snapshot can't use it.
                 if jobs[existingIdx].remoteJobId != nil,
@@ -924,6 +929,7 @@ public actor RenderQueue {
         let job = jobs[idx]
         jobs[idx].remoteJobId = nil
         heldUntil[job.id] = nil
+        holdLogged.remove(job.id)
         guard lane(runningJobId: job.id) == nil, let remoteExecutor else { return }
         let callbacks = self.callbacks
         Task {
@@ -995,12 +1001,10 @@ public actor RenderQueue {
     /// A local precondition failed (film or shot out of reach, no render script). A job that already has
     /// a job on the render PC must never be failed or cancelled for a local reason: it stays queued with
     /// its remote job, is held for a while, and is tried again. Any other job fails as before.
+    /// A job that was paused, cancelled or moved meanwhile (during `await resolveFilm`) is left as it is.
     private func failOrHold(id: UUID, message: String, stage: String?) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }),
-              jobs[idx].status == .queued,
-              jobs[idx].target == .renderPC,
-              jobs[idx].remoteJobId != nil
-        else {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }), jobs[idx].status == .queued else { return }
+        guard jobs[idx].target == .renderPC, jobs[idx].remoteJobId != nil else {
             markFailed(id: id, message: message)
             return
         }
@@ -1009,7 +1013,9 @@ public actor RenderQueue {
             jobs[idx].stage = stage
             notifyJobsUpdated()
         }
-        logger.log("\(jobs[idx].shotName): \(message) Keeping its render PC job and trying again.", category: "render")
+        if holdLogged.insert(id).inserted {
+            logger.log("\(jobs[idx].shotName): \(message) Keeping its render PC job and trying again.", category: "render")
+        }
         let interval = remoteHoldInterval
         Task { [weak self] in
             try? await Task.sleep(for: interval)
@@ -1070,6 +1076,9 @@ public actor RenderQueue {
         guard let scriptURL = scriptURLOverride ?? AppPaths.scriptURL(named: "render_shot.py") else {
             failOrHold(id: id, message: RenderQueueError.renderScriptNotFound.localizedDescription, stage: nil)
             return
+        }
+        if holdLogged.remove(id) != nil {
+            logger.log("\(job.shotName): within reach again; its render PC job carries on.", category: "render")
         }
 
         let settings = await callbacks.resolveSettings()

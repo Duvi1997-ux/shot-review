@@ -213,6 +213,35 @@ private actor Broadcasts {
     }
 }
 
+/// Holds every `resolveFilm` call until the test opens the gate (the film's drive is slow to answer).
+private final class ResolveGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    var waitingCount: Int { lock.withLock { waiting.count } }
+
+    func pass() async {
+        await withCheckedContinuation { continuation in
+            let proceed: Bool = lock.withLock {
+                if open { return true }
+                waiting.append(continuation)
+                return false
+            }
+            if proceed { continuation.resume() }
+        }
+    }
+
+    func openGate() {
+        let released: [CheckedContinuation<Void, Never>] = lock.withLock {
+            open = true
+            defer { waiting.removeAll() }
+            return waiting
+        }
+        released.forEach { $0.resume() }
+    }
+}
+
 // MARK: - Fixture
 
 private struct LaneFixture {
@@ -233,7 +262,8 @@ private struct LaneFixture {
         pcAvailability: RenderAvailability = .available,
         holdAvailabilityCalls: Int = 0,
         filmReachable reachable: Bool = true,
-        remoteHoldInterval: Duration = .seconds(15)
+        remoteHoldInterval: Duration = .seconds(15),
+        resolveGate: ResolveGate? = nil
     ) throws -> LaneFixture {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("shotreview-lanes-\(label)-\(UUID().uuidString)", isDirectory: true)
@@ -270,6 +300,7 @@ private struct LaneFixture {
         let callbacks = RenderQueueCallbacks(
             resolveFilm: { id in
                 resolveCount.withLock { $0 += 1 }
+                await resolveGate?.pass()
                 return id == film.id && filmReachable.withLock({ $0 }) ? film : nil
             },
             resolveSettings: { AppSettings() },
@@ -1011,5 +1042,92 @@ struct RenderPCLanesTests {
         #expect(text.components(separatedBy: "\n").filter { $0 == "[shotreview] \(notice)" }.count == 1)
         fx.mac.release(job.id)
         #expect(await waitUntil { await fx.status(job.id) == .completed })
+    }
+
+    // MARK: Live run 2
+
+    @Test("R1: without a remote executor, a new request never rewrites a saved render PC job")
+    func queueWithoutRemoteExecutorLeavesSavedPCJobAlone() async throws {
+        let fx = try LaneFixture.make("no-remote-merge", remote: false)
+        defer { Task { await fx.cleanup() } }
+
+        // Queued on the PC when the app quit; the MCP's in-process hub (no remote executor) runs now.
+        let saved = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-30")
+        try FilmStore(paths: fx.paths).saveJobs([saved])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let savedEntry = try encoder.encode(try #require(FilmStore(paths: fx.paths).loadJobs().first))
+        _ = await fx.queue.loadPersistedJobs(startProcessing: false)
+
+        var newer = fx.job("sh010", .final, on: .renderPC)
+        newer.revision = 2
+        let added = await fx.queue.enqueue([newer], autoStart: false)[0]
+
+        #expect(added.id != saved.id)
+        #expect(added.target == .thisMac)
+        #expect(added.revision == 2)
+        let onDisk = FilmStore(paths: fx.paths).loadJobs()
+        #expect(onDisk.count == 2)
+        let kept = try #require(onDisk.first { $0.id == saved.id })
+        #expect(try encoder.encode(kept) == savedEntry)
+        #expect(kept.target == .renderPC && kept.remoteJobId == "flamenco-30" && kept.revision == 1)
+    }
+
+    @Test("R2: a job cancelled or paused while its film is being looked up is not marked failed")
+    func stopDuringFilmLookupIsNotOverwritten() async throws {
+        let gate = ResolveGate()
+        let fx = try LaneFixture.make("lookup-race", filmReachable: false, resolveGate: gate)
+        defer { Task { await fx.cleanup() } }
+
+        let local = await fx.enqueue(fx.job("sh020", .final, on: .thisMac))[0]
+        #expect(await waitUntil { gate.waitingCount == 1 })
+        _ = try await fx.queue.cancelJob(id: local.id)
+        gate.openGate()
+        try await Task.sleep(for: .milliseconds(200))
+        let cancelled = try #require(await fx.queue.getJob(id: local.id))
+        #expect(cancelled.status == .cancelled)
+        #expect(cancelled.errorMessage == nil)
+
+        // A render PC job (re-attaching) paused during the lookup stays paused.
+        let gate2 = ResolveGate()
+        let fx2 = try LaneFixture.make("lookup-race-pc", filmReachable: false, resolveGate: gate2)
+        defer { Task { await fx2.cleanup() } }
+        let pcJob = fx2.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-31")
+        try FilmStore(paths: fx2.paths).saveJobs([pcJob])
+        _ = await fx2.queue.loadPersistedJobs(startProcessing: true)
+        #expect(await waitUntil { gate2.waitingCount == 1 })
+        _ = try await fx2.queue.pauseJob(id: pcJob.id)
+        gate2.openGate()
+        try await Task.sleep(for: .milliseconds(200))
+        let paused = try #require(await fx2.queue.getJob(id: pcJob.id))
+        #expect(paused.status == .paused)
+        #expect(paused.errorMessage == nil)
+    }
+
+    @Test("R3: a job held for its drive logs once when the hold starts and once when it ends")
+    func holdLogsOnce() async throws {
+        let fx = try LaneFixture.make("hold-log", filmReachable: false, remoteHoldInterval: .milliseconds(20))
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+        let waiting = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-32")
+        try FilmStore(paths: fx.paths).saveJobs([waiting])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: true)
+
+        #expect(await waitUntil { fx.resolveCount.withLock { $0 } >= 6 })  // held and tried again several times
+        let logsDir = fx.paths.logsDir
+        @Sendable func logLines(_ text: String) throws -> Int {
+            let files = (try? FileManager.default.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil)) ?? []
+            return try files.reduce(0) { count, url in
+                count + (try String(contentsOf: url, encoding: .utf8)).components(separatedBy: "\n").filter { $0.contains(text) }.count
+            }
+        }
+        #expect(try logLines("Keeping its render PC job") == 1)
+
+        fx.filmReachable.withLock { $0 = true }
+        #expect(await waitUntil { pc.isActive(waiting.id) })
+        #expect(await waitUntil { (try? logLines("within reach again; its render PC job carries on")) == 1 })
+        #expect(try logLines("Keeping its render PC job") == 1)
+        pc.release(waiting.id)
+        #expect(await waitUntil { await fx.status(waiting.id) == .completed })
     }
 }

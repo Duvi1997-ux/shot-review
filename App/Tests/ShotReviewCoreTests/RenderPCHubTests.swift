@@ -332,6 +332,39 @@ struct RenderPCHubTests {
         await relaunched.stop()
     }
 
+    @Test func aHungFilmVolumeNeverStallsTheHub() async throws {
+        let fx = try await HubFixture.make()
+        let film = try await fx.openFilm()
+        await fx.hub.stop()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+
+        // Relaunched with the film's drive away, so the film isn't loaded; then the drive answers nothing at all.
+        let filmDir = fx.blend.deletingLastPathComponent()
+        let away = fx.root.appendingPathComponent("Unmounted", isDirectory: true)
+        try FileManager.default.moveItem(at: filmDir, to: away)
+        let relaunched = HubService(
+            paths: AppPaths(appSupportDir: fx.root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: NoDetector(), executor: HoldingExecutor(), remoteExecutor: HoldingExecutor(), portRange: 0...0
+        )
+        await relaunched.loadStateWithoutHTTP(startRenderProcessing: false)
+        #expect(await relaunched.getFilms().isEmpty)
+        let release = DispatchSemaphore(value: 0)
+        await relaunched.setFilmReloadForTesting(timeout: .milliseconds(200)) { _, _ in
+            release.wait()
+            return nil
+        }
+        let started = ContinuousClock.now
+        let lookup = Task { await relaunched.filmForRender(id: film.id) }
+        // The hub answers while the read hangs.
+        let settings = Task { await relaunched.getSettings() }
+        _ = await settings.value
+        #expect(started.duration(to: .now) < .milliseconds(150))
+        #expect(await lookup.value == nil)
+        #expect(started.duration(to: .now) < .seconds(2))
+        release.signal()
+        await relaunched.stop()
+    }
+
     @Test func housekeepingRunsAtLaunchAndAfterChecksThatFindThePC() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shotreview-rpchk-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
