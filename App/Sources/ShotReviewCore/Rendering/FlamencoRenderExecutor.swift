@@ -6,21 +6,27 @@ import os
 /// Lists and copies frames on the render PC's share. Blocking calls: the executor runs them on a GCD
 /// thread with a time-out, because SMB can hang when the network drops.
 public protocol RenderPCShareAccess: Sendable {
-    /// Non-hidden `*.png` files in `folder` with their sizes; empty when the folder doesn't exist yet.
-    /// Throws when the share itself (`shareRoot`) isn't there.
-    func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]
+    /// Non-hidden `*.png` files in `folder` with their sizes; nil when the folder doesn't exist (yet).
+    /// Throws `FileShareAccess.ShareMissing` when the share itself isn't mounted.
+    func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]?
     func copy(_ source: URL, to destination: URL) throws
 }
 
 public struct FileShareAccess: RenderPCShareAccess {
     public struct ShareMissing: Error {}
 
-    public init() {}
+    private let requireMountPoint: Bool
 
-    public func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64] {
+    /// `requireMountPoint`: an unmounted `/Volumes/Renders` can be a plain folder; it must not look empty.
+    public init(requireMountPoint: Bool = true) {
+        self.requireMountPoint = requireMountPoint
+    }
+
+    public func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: shareRoot.path) else { throw ShareMissing() }
-        guard fm.fileExists(atPath: folder.path) else { return [:] }
+        guard fm.fileExists(atPath: shareRoot.path),
+              !requireMountPoint || NetFSShareMounter.isMountPoint(shareRoot.path) else { throw ShareMissing() }
+        guard fm.fileExists(atPath: folder.path) else { return nil }
         let items = try fm.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
         )
@@ -48,7 +54,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     static let submitter = "shot-review"
     static let flamencoPriority = 80
     static let stopReason = "Stopped in Shot Review"
+    static let liveStatuses: Set<String> = ["queued", "active", "requeueing", "paused", "pause-requested", "under-construction"]
 
+    /// Kept for the pinned initializer; clients come from `checker` so both use the same address rules.
     let makeClient: @Sendable (URL) -> any FlamencoAPI
     let packer: any RenderPCPacking
     let checker: RenderPCChecker
@@ -58,6 +66,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     let maxReconnectDelay: Duration
     let share: any RenderPCShareAccess
     let blenderVersion: @Sendable (String) -> String?
+    let pendingCancels: PendingCancelStore
     private let logger: RotatingLogger
 
     public init(
@@ -81,13 +90,18 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         self.maxReconnectDelay = maxReconnectDelay
         self.share = share
         self.blenderVersion = blenderVersion
+        self.pendingCancels = PendingCancelStore(paths: paths)
         self.logger = RotatingLogger(logsDir: paths.logsDir)
     }
 
     // MARK: RenderExecutor
 
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
-        Self.availability(for: await checker.status(settings: settings.renderPC), kind: kind)
+        let status = await checker.status(settings: settings.renderPC)
+        if status.state != .unreachable, let client = checker.client(for: settings.renderPC) {
+            await pendingCancels.drain(client: client, timeout: listTimeout)
+        }
+        return Self.availability(for: status, kind: kind)
     }
 
     static func availability(for status: RenderPCStatus, kind: RenderJobKind) -> RenderAvailability {
@@ -105,7 +119,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     }
 
     public func cancelRemoteJob(id: String, settings: AppSettings) async {
-        guard let client = client(for: settings.renderPC) else { return }
+        guard let client = checker.client(for: settings.renderPC) else { return }
         let cancel = await RenderPCAsync.race(timeout: listTimeout) {
             try await client.setStatus(jobId: id, status: "cancel-requested", reason: Self.stopReason)
         }
@@ -137,34 +151,35 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         let localDir = URL(fileURLWithPath: request.config.outputDir, isDirectory: true)
         try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
         let log = JobLogFile(url: request.logURL)
-        let shotFrames = Array(request.config.frameStart...max(request.config.frameStart, request.config.frameEnd))
         let present = Self.localFrames(in: localDir)
 
-        let remoteId: String
-        let attempt: Int
-        if let existing = request.job.remoteJobId {
-            onStarted(control)
-            remoteId = existing
-            attempt = request.job.remoteAttempt
-            log.append("[shotreview] Re-attaching to render PC job \(existing).")
-        } else {
-            let frames = request.job.kind == .final ? shotFrames.filter { !present.contains($0) } : shotFrames
+        var frames: [Int] = []
+        if request.job.remoteJobId == nil {
+            let shotFrames = Self.shotFrames(request.config)
+            frames = request.job.kind == .final ? shotFrames.filter { !present.contains($0) } : shotFrames
             guard !frames.isEmpty else {
                 log.append("[shotreview] Every frame is already on this Mac.")
                 return
             }
-            onStarted(control)
-            attempt = request.job.remoteAttempt + 1
-            remoteId = try await submitFresh(request: request, frames: frames, attempt: attempt, control: control, log: log)
-            request.onRemoteJob?(remoteId, attempt)
         }
-
-        guard let client = client(for: request.settings.renderPC) else {
+        onStarted(control)
+        guard let client = checker.client(for: request.settings.renderPC) else {
             throw FlamencoError.unreachable("Render PC not reachable.")
         }
+        // Stops this run couldn't send earlier go out first (they never hold up the render).
+        await pendingCancels.drain(client: client, timeout: listTimeout)
+
+        let remote: (id: String, attempt: Int)
+        if let existing = request.job.remoteJobId {
+            remote = (existing, request.job.remoteAttempt)
+            log.append("[shotreview] Re-attaching to render PC job \(existing).")
+        } else {
+            remote = try await startFresh(request: request, frames: frames, client: client, control: control, log: log)
+        }
+
         let follow = RemoteFollow(
             executor: self, client: client, control: control, request: request,
-            remoteId: remoteId, attempt: attempt, localDir: localDir,
+            remoteId: remote.id, attempt: remote.attempt, localDir: localDir,
             // Finals keep their earlier frames (the queue already counts them); previews take every frame.
             announced: request.job.kind == .final ? Set(present.map(Self.frameFileName)) : [],
             log: log, onOutputLine: onOutputLine
@@ -180,17 +195,18 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         }
     }
 
-    // MARK: Pack and submit
+    // MARK: Pack, adopt or submit
 
-    private func submitFresh(
+    /// Packs the scene, then either adopts a live Flamenco job this Shot Review job already has (a submit
+    /// whose answer was lost, or an id lost at quit) or submits a new attempt. Returns the job to follow.
+    private func startFresh(
         request: RenderExecutionRequest,
         frames: [Int],
-        attempt: Int,
+        client: any FlamencoAPI,
         control: RemoteRunControl,
         log: JobLogFile
-    ) async throws -> String {
-        guard let address = RenderPCSettings.normalizedAddress(request.settings.renderPC.address),
-              let client = client(for: request.settings.renderPC) else {
+    ) async throws -> (id: String, attempt: Int) {
+        guard let address = RenderPCSettings.normalizedAddress(request.settings.renderPC.address) else {
             throw FlamencoError.unreachable("Render PC not reachable.")
         }
         var notices: [String] = []
@@ -209,12 +225,11 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         try AtomicStore.encodeAndWriteAtomic(config, to: configURL)
         defer { try? FileManager.default.removeItem(at: configURL) }
 
-        let uuid = request.job.id.uuidString.lowercased()
         let pack = PackRequest(
             blendPath: request.blendPath,
             projectFolder: request.film.folder,
             managerURL: address,
-            checkoutName: "shotreview/\(uuid)",
+            checkoutName: "shotreview/\(Self.jobUUID(request))",
             extras: [
                 (local: request.scriptURL, inCheckout: "_shotreview/render_shot.py"),
                 (local: configURL, inCheckout: "_shotreview/config.json"),
@@ -224,6 +239,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         )
         let lastPercent = OSAllocatedUnfairLock(initialState: -1)
         let onStage = request.onStage
+        if control.stop != nil { throw CancellationError() }
         onStage?("Sending scene 0%")
         let packed = try await packer.pack(
             pack,
@@ -249,6 +265,33 @@ public struct FlamencoRenderExecutor: RenderExecutor {
                 : "\(count) files are missing on this Mac: \(names.joined(separator: ", "))\(more)")
         }
 
+        // What does the PC already have for this Shot Review job?
+        guard let earlier = await ourRenderJobs(request: request, client: client) else {
+            throw RenderQueueError.uploadInterrupted
+        }
+        if let live = earlier.first(where: { Self.liveStatuses.contains($0.status) }) {
+            return adopt(live, request: request, log: log)
+        }
+        var highest = request.job.remoteAttempt
+        for job in earlier {
+            let jobAttempt = Self.attempt(of: job)
+            highest = max(highest, jobAttempt ?? 0)
+            _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: job.id) }
+            if let jobAttempt {
+                let cleanup = Self.cleanupSubmission(
+                    folder: Self.folderName(request: request, attempt: jobAttempt),
+                    rendersRoot: Self.rendersRoot(request.settings.renderPC),
+                    metadata: Self.metadata(request, attempt: jobAttempt)
+                )
+                _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
+            }
+            log.append("[shotreview] Removed earlier render PC job \(job.id) (\(job.status)).")
+        }
+
+        let attempt = highest + 1
+        // Saved before submitting: a retry never reuses this attempt's folder, even if the answer is lost.
+        request.onRemoteJob?(nil, attempt)
+
         let checkout = packed.checkoutPath
         let folder = Self.folderName(request: request, attempt: attempt)
         let submission = FlamencoSubmission(
@@ -264,41 +307,86 @@ public struct FlamencoRenderExecutor: RenderExecutor {
                 "factory_startup": .bool(!request.film.renderWithUserAddons),
                 "script_version": .int(Self.jobScriptVersion),
             ],
-            metadata: Self.metadata(request),
+            metadata: Self.metadata(request, attempt: attempt),
             shamanCheckoutId: checkout
         )
-        switch await RenderPCAsync.race(timeout: listTimeout, { try await client.submit(submission) }) {
-        case .value(let job):
+        let submitted = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(submission) }
+        if case .value(let job) = submitted {
             log.append("[shotreview] Submitted render PC job \(job.id) for frames \(Self.compactFrames(frames)).")
-            return job.id
-        case .failure(FlamencoError.unreachable), .timedOut:
+            request.onRemoteJob?(job.id, attempt)
+            return (job.id, attempt)
+        }
+        // An app quit: touch nothing. A relaunch adopts the job by its Shot Review id if it was accepted.
+        if control.stop == .detach { throw CancellationError() }
+        if case .failure(FlamencoError.server(let status, let message)) = submitted, (400..<500).contains(status) {
+            // A clear refusal: nothing was created.
+            throw FlamencoError.server(status: status, message: message)
+        }
+        // The answer was lost: the Manager may have accepted the job anyway.
+        guard let after = await ourRenderJobs(request: request, client: client) else {
+            pendingCancels.add(PendingCancel(
+                jobId: nil, shotreviewJob: Self.jobUUID(request), attempt: attempt,
+                rendersRoot: Self.rendersRoot(request.settings.renderPC)
+            ))
+            log.append("[shotreview] Lost the render PC while submitting; a job it may have accepted will be cancelled.")
             throw RenderQueueError.uploadInterrupted
-        case .failure(let error):
-            throw error
+        }
+        if let live = after.first(where: { Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) }) {
+            return adopt(live, request: request, log: log)
+        }
+        throw RenderQueueError.uploadInterrupted
+    }
+
+    private func adopt(_ job: FlamencoJob, request: RenderExecutionRequest, log: JobLogFile) -> (id: String, attempt: Int) {
+        let attempt = Self.attempt(of: job) ?? request.job.remoteAttempt
+        log.append("[shotreview] Following render PC job \(job.id) (attempt \(attempt)) that was already submitted.")
+        request.onRemoteJob?(job.id, attempt)
+        return (job.id, attempt)
+    }
+
+    /// This Shot Review job's render jobs on the PC; nil when the Manager can't be reached.
+    private func ourRenderJobs(request: RenderExecutionRequest, client: any FlamencoAPI) async -> [FlamencoJob]? {
+        guard case .value(let jobs) = await RenderPCAsync.race(timeout: listTimeout, { try await client.jobs() }) else {
+            return nil
+        }
+        let uuid = Self.jobUUID(request)
+        return jobs.filter {
+            $0.type == Self.renderJobType && $0.metadata?["submitter"] == Self.submitter
+                && $0.metadata?["shotreview_job"] == uuid
         }
     }
 
     // MARK: Helpers
 
-    func client(for settings: RenderPCSettings) -> (any FlamencoAPI)? {
-        guard let address = RenderPCSettings.normalizedAddress(settings.address),
-              let url = URL(string: address) else { return nil }
-        return makeClient(url)
+    static func isUnreachable<T>(_ outcome: RenderPCAsync.Outcome<T>) -> Bool {
+        switch outcome {
+        case .timedOut, .failure(FlamencoError.unreachable): return true
+        default: return false
+        }
     }
 
-    static func metadata(_ request: RenderExecutionRequest) -> [String: String] {
+    static func jobUUID(_ request: RenderExecutionRequest) -> String {
+        request.job.id.uuidString.lowercased()
+    }
+
+    static func metadata(_ request: RenderExecutionRequest, attempt: Int) -> [String: String] {
         [
             "submitter": submitter,
             "film": request.film.name,
             "shot": request.shot.name,
             "kind": request.job.kind.rawValue,
             "revision": String(request.job.revision),
-            "shotreview_job": request.job.id.uuidString.lowercased(),
+            "shotreview_job": jobUUID(request),
+            "attempt": String(attempt),
         ]
     }
 
+    static func attempt(of job: FlamencoJob) -> Int? {
+        job.metadata?["attempt"].flatMap { Int($0) }
+    }
+
     static func folderName(request: RenderExecutionRequest, attempt: Int) -> String {
-        "\(request.job.id.uuidString.lowercased())-\(attempt)"
+        "\(jobUUID(request))-\(attempt)"
     }
 
     static func rendersRoot(_ settings: RenderPCSettings) -> String {
@@ -307,8 +395,23 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         return root
     }
 
+    static func cleanupSubmission(folder: String, rendersRoot: String, metadata: [String: String]) -> FlamencoSubmission {
+        FlamencoSubmission(
+            name: "Shot Review · cleanup · \(folder)",
+            type: cleanupJobType,
+            priority: flamencoPriority,
+            settings: ["renders_root": .string(rendersRoot), "folder": .string(folder)],
+            metadata: metadata,
+            shamanCheckoutId: nil
+        )
+    }
+
     static func isFinishedCleanupOfOurs(_ job: FlamencoJob) -> Bool {
         job.type == cleanupJobType && job.status == "completed" && job.metadata?["submitter"] == submitter
+    }
+
+    static func shotFrames(_ config: RenderExecutionConfig) -> [Int] {
+        Array(config.frameStart...max(config.frameStart, config.frameEnd))
     }
 
     /// `[1,2,3,5,6,9]` → `"1-3,5-6,9"`.
@@ -365,6 +468,9 @@ private final class RemoteFollow {
     private var recentLogLines: [String] = []
     private var scriptError: String?
     private var stage: String??
+    /// Re-listings done after the job completed with frames still missing (smbfs caches listings).
+    private var missingRechecks = 0
+    static let maxMissingRechecks = 10
     /// The remote job is finished or cancelled and the PC has been tidied.
     private(set) var settled = false
 
@@ -420,11 +526,14 @@ private final class RemoteFollow {
         switch await RenderPCAsync.race(timeout: executor.listTimeout, { try await client.job(id: remoteId) }) {
         case .value(let job): status = job.status
         case .failure(FlamencoError.notFound):
+            if control.stop == .detach { throw CancellationError() }
             await endRemotely()
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
             return .reconnect
         }
+        // A quit never sends anything, whatever the job is doing.
+        if control.stop == .detach { throw CancellationError() }
 
         switch status {
         case "canceled", "cancel-requested":
@@ -443,11 +552,21 @@ private final class RemoteFollow {
             case .done: break
             }
             let present = FlamencoRenderExecutor.localFrames(in: localDir)
-            let missing = (request.config.frameStart...max(request.config.frameStart, request.config.frameEnd))
-                .filter { !present.contains($0) }.count
-            await tidy()
-            if missing > 0 { throw RenderQueueError.remoteFramesMissing(missing) }
-            return .finished
+            let missing = FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
+            if missing == 0 {
+                await tidy()
+                return .finished
+            }
+            // A listing can lag behind the share: look again before deciding.
+            if missingRechecks < Self.maxMissingRechecks {
+                missingRechecks += 1
+                setStage("Copying frames")
+                return .wait
+            }
+            // Keep the PC's frames: they are the only copy of what did render.
+            log.append("[shotreview] \(missing) frames never arrived; the frames folder on the render PC is kept.")
+            await tidy(removeFrames: false)
+            throw RenderQueueError.remoteFramesMissing(missing)
         default:
             guard case .value(let tasks) = await fetchTasks() else { return .reconnect }
             setStage(tasks.contains { $0.status == "active" } ? nil : "Waiting in line on the render PC")
@@ -470,9 +589,16 @@ private final class RemoteFollow {
         case .value:
             await endRemotely()
         case .timedOut, .failure(FlamencoError.unreachable):
-            // Offline: every other call would wait out its time-out too. The job may keep rendering.
+            // Offline: don't wait (the user may be moving this render to the Mac). The stop is saved and
+            // sent the next time the PC answers.
             settled = true
-            log.append("[shotreview] Couldn't reach the render PC to cancel job \(remoteId).")
+            executor.pendingCancels.add(PendingCancel(
+                jobId: remoteId,
+                shotreviewJob: FlamencoRenderExecutor.jobUUID(request),
+                attempt: attempt,
+                rendersRoot: FlamencoRenderExecutor.rendersRoot(request.settings.renderPC)
+            ))
+            log.append("[shotreview] Couldn't reach the render PC to cancel job \(remoteId); it will be cancelled when the PC is back.")
         case .failure(let error):
             log.append("[shotreview] Couldn't cancel render PC job \(remoteId): \(error.localizedDescription)")
             await endRemotely()
@@ -481,13 +607,13 @@ private final class RemoteFollow {
 
     /// The remote job is over: copy what's ready, then tidy.
     private func endRemotely() async {
-        _ = await copyPass(taskDone: false)
+        _ = await copyPass(taskDone: false, interruptible: false)
         await tidy()
     }
 
-    /// Deletes the job (and its checkout), asks the PC to delete the frames folder, and removes our
-    /// finished cleanup jobs from earlier. Errors are logged, never thrown.
-    private func tidy() async {
+    /// Deletes the job (and its checkout), asks the PC to delete the frames folder (unless
+    /// `removeFrames` is false), and removes our finished cleanup jobs from earlier. Errors are logged, never thrown.
+    private func tidy(removeFrames: Bool = true) async {
         settled = true
         let client = self.client
         let timeout = executor.listTimeout
@@ -500,17 +626,12 @@ private final class RemoteFollow {
         let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: remoteId) }
         if case .value = delete {} else { log.append("[shotreview] Couldn't delete render PC job \(remoteId): \(delete)") }
 
+        guard removeFrames else { return }
         let folder = FlamencoRenderExecutor.folderName(request: request, attempt: attempt)
-        let cleanup = FlamencoSubmission(
-            name: "Shot Review · cleanup · \(folder)",
-            type: FlamencoRenderExecutor.cleanupJobType,
-            priority: FlamencoRenderExecutor.flamencoPriority,
-            settings: [
-                "renders_root": .string(FlamencoRenderExecutor.rendersRoot(request.settings.renderPC)),
-                "folder": .string(folder),
-            ],
-            metadata: FlamencoRenderExecutor.metadata(request),
-            shamanCheckoutId: nil
+        let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+            folder: folder,
+            rendersRoot: FlamencoRenderExecutor.rendersRoot(request.settings.renderPC),
+            metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
         )
         let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
         if case .value = submit {} else { log.append("[shotreview] Couldn't clean up \(folder) on the render PC: \(submit)") }
@@ -568,7 +689,8 @@ private final class RemoteFollow {
 
     /// Copies frames that are ready: non-empty and the same size as at the previous look, or any
     /// non-empty one once the work is done. One copy runs at a time; a slow one is picked up later.
-    private func copyPass(taskDone: Bool) async -> Pass {
+    /// A copy that isn't a whole PNG is dropped and tried again later. An `interruptible` pass stops at a stop request.
+    private func copyPass(taskDone: Bool, interruptible: Bool = true) async -> Pass {
         announce(work.takeFinished())
         guard work.beginListing() else { return .unreachable }
         let share = executor.share
@@ -581,7 +703,11 @@ private final class RemoteFollow {
         }
         let files: [String: Int64]
         switch listing {
-        case .value(let value): files = value
+        case .value(let value?): files = value
+        case .value(nil):
+            // No folder yet: nothing rendered so far. Once the work is done it must be there.
+            if taskDone { return .unreachable }
+            files = [:]
         case .failure(let error):
             if error is FileShareAccess.ShareMissing { await remount() }
             return .unreachable
@@ -599,6 +725,7 @@ private final class RemoteFollow {
             .keys.sorted()
 
         for name in ready where !announced.contains(name) {
+            if let stop = control.stop, interruptible || stop == .detach { return .pending }
             guard work.beginCopy(name) else { return .pending }
             let source = folder.appendingPathComponent(name)
             let destination = localDir.appendingPathComponent(name)
@@ -606,6 +733,7 @@ private final class RemoteFollow {
             let outcome = await RenderPCAsync.blocking(timeout: executor.listTimeout * 12) {
                 do {
                     try share.copy(source, to: part)
+                    guard PNGCheck.isComplete(part) else { throw PNGCheck.Truncated() }
                     if rename(part.path, destination.path) != 0 { throw CocoaError(.fileWriteUnknown) }
                     work.endCopy(name, copied: true)
                 } catch {
@@ -618,6 +746,9 @@ private final class RemoteFollow {
             switch outcome {
             case .value: continue
             case .timedOut: return .pending
+            case .failure(let error) where error is PNGCheck.Truncated:
+                log.append("[shotreview] \(name) wasn't complete on the share yet; trying again.")
+                continue
             case .failure: return .unreachable
             }
         }
@@ -771,5 +902,24 @@ public enum BlenderVersionProbe {
         let version = full.flatMap { ClaudeSetup.extractMajorMinor(from: $0) != nil ? $0 : nil }
         cache.withLock { $0[blenderPath] = .some(version) }
         return version
+    }
+}
+
+/// A copied frame counts only when it is a whole PNG: the signature at the start, the IEND chunk at the end.
+enum PNGCheck {
+    struct Truncated: Error {}
+
+    static let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    static let iend: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]
+
+    static func isComplete(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size >= UInt64(signature.count + iend.count) else { return false }
+        try? handle.seek(toOffset: 0)
+        guard let head = try? handle.read(upToCount: signature.count), Array(head) == signature else { return false }
+        try? handle.seek(toOffset: size - UInt64(iend.count))
+        guard let tail = try? handle.read(upToCount: iend.count) else { return false }
+        return Array(tail) == iend
     }
 }
