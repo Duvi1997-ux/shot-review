@@ -20,62 +20,39 @@ beside local renders, and look exactly like a local render. Design approved by D
 - Build task by task with a reviewer after each (`superpowers:subagent-driven-development`), **one commit per task**
   on this branch. Never push or merge without asking.
 
-## Where it stands (2026-11-26, about 10:40, written because the usage limit was near)
+## Where it stands (2026-11-26, about 10:25)
 
-Everything is committed on branch `claude/shot-review-flamenco-connection-8e6880`, tip `bbb3cd2` plus this note.
-Nothing is pushed or merged. Working tree clean except the earlier chat's untracked files (never commit them).
+Everything is committed on branch `claude/shot-review-flamenco-connection-8e6880`, tip `db45d51` plus this note.
+Nothing is pushed. Working tree clean except the earlier chat's untracked files (never commit them).
 
 **Done**
 - All ten tasks built, reviewed, live-tested on the real render PC (see the ledger below).
-- Whole-branch final review + its fix wave + live-run bug fixes (frame copy is listing-only; see Gotchas).
-- Builds are now signed with Duvan's Developer ID (`Tools/build_app.sh`), so Little Snitch stops asking per build.
-- Finish checklist run (code-review high, security-review, simplify, swiftui-pro + macos-app-design, UX/wording):
-  combined list in `docs/FINISH-REVIEW-render-pc.md`. Duvan approved **A1–A10 and B1–B17**; all fixed in 13 commits
-  `108e1b0..bbb3cd2` (plus B18: the PC installer picks the newest copy of each file). Details:
-  `.superpowers/sdd/2026-11-25-render-pc-flamenco/finish-fix-list.md` and `finish-fix-report.md` (git-ignored
-  workspace in this worktree; if the worktree is gone, the ledger below has the summary).
-- Gates on the signed rebuild of `bbb3cd2`: 372 Swift tests, 29 Python tests, `test_e2e.py`, `test_mcp.py` all pass.
-- Installed in `/Applications` right now: the OLDER build from `a9fda08` (ad-hoc signed, before the finish fixes).
-  The previous app is in the Trash as "Shot Review (before render PC 20261126-080550)".
+- Whole-branch final review + fix wave; finish checklist (A1–A10, B1–B18) fixed in `108e1b0..bbb3cd2`.
+- Scoped re-review of that wave (`.superpowers/sdd/2026-11-25-render-pc-flamenco/finish-fix-rereview.md`): 27/28
+  addressed, one Important problem it introduced (a 4xx refusal lost the Manager's reason) fixed with one minor
+  (a finished preview re-rendered after a quit) in `db45d51`. Gates on it: 374 Swift tests ×2, 29 Python, e2e, MCP.
+- Visual check + live test of the fixed build on the PC (`task-10g-report.md`): all PASS or PARTIAL; leftovers are
+  C20–C25 on the can-wait list in `docs/FINISH-REVIEW-render-pc.md`. Open hand check: **Show Setup Folder** in
+  Settings (it did nothing under the tester's automation; the code is the same Finder call the Reveal buttons use).
+- Installed in `/Applications`: the signed build of `db45d51` (10:13). Previous app in the Trash as
+  "Shot Review (before fix round 20261126-…)". `~/.claude.json` `mcpServers.shot-review` points at `/Applications`
+  again (a test session had pointed it at this worktree's build).
+- Installer files re-sent to the PC at 10:11 (`shotreview_render.js`, `shotreview_cleanup.js`,
+  `install-shotreview-jobs.ps1`, `Install Shot Review Jobs.cmd`, Taildrop → PC Downloads). **Duvan still has to
+  double-click the newest "Install Shot Review Jobs" there.** After that, check with `POST /api/v3/jobs/check` that a
+  `shotreview-render` job with a bad `script` path is refused (400).
+- Real Gift Ad final on the PC (10:15–10:20): `03 Blender/Blowzer_Gift_Ad_all_shots.blend` (the folder was renamed
+  from `03 Scenes` in the drive reorg), shot `01_sleeve_front_34_left`, 1 frame 4000×4000. Queued 10:15:04, the
+  1.16 GB upload done 10:18:19 (~6 MB/s), waited in line behind another user's job, completed 10:20:09,
+  `renderedOn: render-pc`, frame identical in framing to the Mac preview, PC tidy afterwards. The PC's clock runs
+  about 38 s ahead of the Mac's.
 
-**In flight when this was written (results may not have been read)**
-1. Scoped re-review of the finish fix wave (range `108e1b0..bbb3cd2`): **arrived, clean.** All 28 items
-   addressed, nothing Critical or Important, settled rules intact. Its four minor notes are in the ledger
-   ("Finish fix wave re-review"); nothing to re-run.
-2. Visual check + live test of the fixed build on the PC → `task-10g-report.md` in the workspace (screenshots in
-   the old chat's scratchpad `task10g/`). Read its "Findings" table first.
-
-**Next steps, in order (Duvan already said yes to all of these on 2026-11-26)**
-1. Read the two in-flight results. If either has a Critical or Important problem: one small fix dispatch + scoped
-   re-check + rebuild (`./Tools/build_app.sh --release`) + gates. Minor problems go on the list in
-   `docs/FINISH-REVIEW-render-pc.md` under "can wait".
-2. Re-send the changed installer files to the PC: `tailscale file cp` these three from `Tools/render-pc/` to
-   `render-pc:` — `shotreview_render.js`, `install-shotreview-jobs.ps1`, `Install Shot Review Jobs.cmd` (send
-   `shotreview_cleanup.js` too so the set is complete). They land in the PC's Downloads beside the old ones as
-   "name (1)…". Tell Duvan in one sentence: double-click the NEWEST "Install Shot Review Jobs" file there. Then
-   check with `POST /api/v3/jobs/check` that a `shotreview-render` job with a bad `script` path is refused (400) and
-   that a normal app render still works (script_version stays 1; no Manager restart needed).
-3. Install the signed fixed build to `/Applications` (he asked for it): confirm no render is running in his app
-   (`~/Library/Application Support/Shot Review/jobs.json`), quit it with
-   `osascript -e 'tell application "/Applications/Shot Review.app" to quit'`, move the old app to the Trash, `ditto`
-   `build/Shot Review.app` in, `open` it. Tell him open Claude chats keep the old MCP until restarted.
-4. Real Gift Ad final on the PC (he chose: the shortest enabled shot of
-   `/Volumes/WORK DRIVE/Blowzer/03 3D/Blowzer Gift Ad/03 Scenes/Blowzer_Gift_Ad_all_shots.blend`): with the
-   `shot-review` MCP tools — `shot_status`, `shot_open` that .blend, `shot_film` to list shots, `shot_render` for the
-   shortest enabled one (one final only), `shot_job` to follow. Watch `renderedOn`, `stage`, `notice`. Report time,
-   where it ran, and compare one frame by eye. Never open/revert/quit his Blender.
-5. Merge into `feature/final-video-review` (his choice; nothing pushed): that branch is checked out in the MAIN
-   checkout `/Users/duvan/Desktop/Personal/Apps & Plug-ins/Shot Review`, which has uncommitted `TestFilm/TestFilm.blend`
-   and untracked files of other chats. Use `superpowers:finishing-a-development-branch`; a fast-forward is possible
-   (this branch was cut from its tip `48bac73`): `git -C "<main checkout>" merge --ff-only
-   claude/shot-review-flamenco-connection-8e6880`. Check first that no untracked file there would be overwritten
-   (`Tools/render-pc/` has other chats' files with different names; `docs/HANDOFF-render-pc-flamenco.md` and
-   `docs/remote-render-flamenco.md` are untracked there and not in this branch).
-6. Give Duvan the sentence for his Render PC Guide (in `finish-fix-report.md`, item A8): files uploaded to the
-   render PC can be read by everyone who has access to it.
-7. Offer (ask first; it is part of his synced setup): copy `Skill/shot-review/SKILL.md` to
-   `~/.claude/skills/shot-review/SKILL.md`, then `bash ~/.claude/setup/sync.sh`.
-8. Then per his global rules: move this app to "Done" in `~/Desktop/App Ideas.md` if it is listed, and show "Up next".
+**Next steps, in order**
+1. Merge into `feature/final-video-review` (Duvan's choice; fast-forward from the main checkout; nothing pushed).
+2. Duvan runs the installer on the PC; verify the 400 refusal.
+3. Offer (ask first): copy `Skill/shot-review/SKILL.md` to `~/.claude/skills/shot-review/SKILL.md`, then
+   `bash ~/.claude/setup/sync.sh`.
+4. App Ideas: Shot Review moves to "Done"; show "Up next".
 
 ## Models that worked
 
