@@ -71,9 +71,7 @@ fi
 
 # Render PC: the packer, the vendored Blender Asset Tracer wheel, and the files to install on the render PC.
 # The render-pc files are listed by name on purpose: the rest of Tools/render-pc/ is not part of the app.
-if [[ -f "${ROOT_DIR}/Tools/pack_for_render_pc.py" ]]; then
-    cp "${ROOT_DIR}/Tools/pack_for_render_pc.py" "${RESOURCES_DIR}/Scripts/pack_for_render_pc.py"
-fi
+cp "${ROOT_DIR}/Tools/pack_for_render_pc.py" "${RESOURCES_DIR}/Scripts/pack_for_render_pc.py"
 mkdir -p "${RESOURCES_DIR}/Scripts/vendor" "${RESOURCES_DIR}/Scripts/render-pc"
 cp "${ROOT_DIR}/Tools/vendor/blender_asset_tracer-2.1.0-py3-none-any.whl" "${RESOURCES_DIR}/Scripts/vendor/"
 cp "${ROOT_DIR}/Tools/vendor/README.md" "${RESOURCES_DIR}/Scripts/vendor/"
@@ -129,6 +127,13 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Shot Review connects to your render PC to send renders and bring frames back.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

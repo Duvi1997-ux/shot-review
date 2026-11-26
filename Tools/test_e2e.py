@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,18 @@ def verify_app_bundle() -> None:
         "plutil -lint Info.plist",
         ["plutil", "-lint", str(APP_BUNDLE / "Contents" / "Info.plist")],
     )
+    # The render PC's Manager is plain http on the local network: allowed for local networking only.
+    with (APP_BUNDLE / "Contents" / "Info.plist").open("rb") as f:
+        info = plistlib.load(f)
+    ats = info.get("NSAppTransportSecurity")
+    if not isinstance(ats, dict) or ats.get("NSAllowsLocalNetworking") is not True:
+        raise SystemExit("FAILED: Info.plist needs NSAppTransportSecurity > NSAllowsLocalNetworking = true")
+    if "NSAllowsArbitraryLoads" in ats:
+        raise SystemExit("FAILED: Info.plist must not set NSAllowsArbitraryLoads")
+    expected_reason = "Shot Review connects to your render PC to send renders and bring frames back."
+    if info.get("NSLocalNetworkUsageDescription") != expected_reason:
+        raise SystemExit("FAILED: Info.plist needs NSLocalNetworkUsageDescription for the render PC")
+    print("    [PASS] Info.plist allows local networking only (render PC)")
     print("    [PASS] App bundle layout and code signature verified")
 
 
