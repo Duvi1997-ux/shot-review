@@ -79,7 +79,7 @@ private struct HubFixture {
     let token: String
     let blend: URL
 
-    static func make(withRemote: Bool = true) async throws -> HubFixture {
+    static func make(withRemote: Bool = true, checker customChecker: RenderPCChecker? = nil) async throws -> HubFixture {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("shotreview-rpchub-\(UUID().uuidString)", isDirectory: true)
         let filmDir = root.appendingPathComponent("Film", isDirectory: true)
@@ -95,7 +95,7 @@ private struct HubFixture {
             ]
         )
         let fake = healthyPC()
-        let checker = RenderPCChecker(makeClient: { _ in fake }, mounter: StubMounter())
+        let checker = customChecker ?? RenderPCChecker(makeClient: { _ in fake }, mounter: StubMounter())
         let pc = HoldingExecutor()
         let mac = HoldingExecutor()
         let hub = HubService(
@@ -222,6 +222,42 @@ struct RenderPCHubTests {
         let missing = await fx.call("POST", "/api/jobs/\(UUID().uuidString)/move-to-this-mac")
         #expect(missing.statusCode == 404)
         await #expect(throws: RenderQueueError.self) { _ = try await fx.hub.moveJobToThisMac(id: UUID()) }
+    }
+
+    @Test func changingTheAddressDropsTheCachedAndRunningCheck() async throws {
+        // The old address hangs (so its check is still running), the new one answers at once.
+        let oldPC = healthyPC()
+        oldPC.hangVersion = true
+        let newPC = healthyPC()
+        let checker = RenderPCChecker(
+            makeClient: { url in url.host == "new-pc" ? newPC : oldPC },
+            mounter: StubMounter(),
+            limit: .milliseconds(500)
+        )
+        let fx = try await HubFixture.make(checker: checker)
+        defer { Task { await fx.cleanup() } }
+
+        let oldCheck = Task { await fx.hub.renderPCStatus(refresh: true) }
+        #expect(await waitUntil { oldPC.calls.contains("version") })
+
+        _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCAddress: "http://new-pc:8080"))
+        // Not the old check's answer: a new check against the new address.
+        #expect(await fx.hub.renderPCStatus(refresh: false)?.state == .ready)
+        #expect(newPC.calls.contains("version"))
+
+        // The old check ends later and must not overwrite the cache.
+        #expect(await oldCheck.value?.state == .unreachable)
+        let newChecks = newPC.calls.filter { $0 == "version" }.count
+        #expect(await fx.hub.renderPCStatus(refresh: false)?.state == .ready)
+        #expect(newPC.calls.filter { $0 == "version" }.count == newChecks)
+
+        // A cached answer for the old share is dropped too; a patch that changes nothing keeps the cache.
+        _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCAddress: "http://new-pc:8080"))
+        _ = await fx.hub.renderPCStatus(refresh: false)
+        #expect(newPC.calls.filter { $0 == "version" }.count == newChecks)
+        _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCSharePath: "/Volumes/Other"))
+        _ = await fx.hub.renderPCStatus(refresh: false)
+        #expect(newPC.calls.filter { $0 == "version" }.count == newChecks + 1)
     }
 
     @Test func videoFilmsStillRefuseRenders() async throws {

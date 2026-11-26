@@ -182,7 +182,7 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
         case .remoteCancelled:
             "This render was cancelled on the render PC."
         case .remoteFramesMissing(let count):
-            "The render PC finished, but \(count) frames didn't arrive."
+            "The render PC finished, but \(count == 1 ? "1 frame" : "\(count) frames") didn't reach this Mac. Frames that arrived are kept. Press Retry to try again."
         case .uploadInterrupted:
             "Lost the render PC while sending the scene. Resume to continue."
         }

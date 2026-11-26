@@ -118,7 +118,7 @@ public struct RenderPCChecker: Sendable {
             return (RenderPCStatus(state: .needsSetup, detail: "The render PC needs its one-time setup."), [])
         }
         guard try await client.shamanEnabled() else {
-            return (RenderPCStatus(state: .shamanOff, detail: "Shaman file storage is turned off on the render PC."), [])
+            return (RenderPCStatus(state: .shamanOff, detail: "Shaman storage is off on the render PC. Turn it on in the Flamenco Manager's settings."), [])
         }
         guard await mounter.ensureMounted(sharePath: settings.sharePath, shareURL: settings.shareURL) else {
             return (RenderPCStatus(state: .shareNotConnected, detail: "The Renders share isn't connected."), [])
@@ -134,7 +134,7 @@ public struct RenderPCChecker: Sendable {
         }
         let ready = RenderPCStatus(
             state: .ready,
-            detail: "Ready · worker awake · job script v\(FlamencoRenderExecutor.jobScriptVersion)"
+            detail: "Ready. The worker is awake and the job script is up to date."
         )
         return (ready, finishedCleanups)
     }

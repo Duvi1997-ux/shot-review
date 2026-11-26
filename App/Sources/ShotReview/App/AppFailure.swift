@@ -39,6 +39,7 @@ enum AppFailure {
     case pauseRender
     case resumeRender
     case cancelRender
+    case moveToThisMac
     case saveSettings
 
     var message: String {
@@ -101,6 +102,8 @@ enum AppFailure {
             "The render didn't resume. Frames that were already rendered are kept."
         case .cancelRender:
             "The render wasn't stopped. It's still in the queue."
+        case .moveToThisMac:
+            "The render wasn't moved to this Mac. It stays on the render PC, so you can try again."
         case .saveSettings:
             "The setting wasn't saved. Settings went back to what was saved before."
         }

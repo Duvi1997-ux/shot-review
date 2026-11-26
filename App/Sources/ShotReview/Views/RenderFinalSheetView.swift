@@ -3,22 +3,45 @@ import ShotReviewCore
 import SwiftUI
 
 struct RenderFinalSheetView: View {
+    /// What the sheet knows about the render PC: its last status, and whether a check has finished
+    /// (a finished check with no status means this build has no render PC).
+    struct RenderPCAvailability: Equatable {
+        let status: RenderPCStatus?
+        let hasChecked: Bool
+    }
+
+    typealias Confirm = (
+        _ renderAll: Bool,
+        _ customRendersFolder: String?,
+        _ renderWithUserAddons: Bool,
+        _ renderOn: RenderTarget
+    ) -> Void
+
     let film: Film
+    let renderPC: RenderPCAvailability
+    let onCheckRenderPC: () -> Void
     let onCancel: () -> Void
-    let onConfirm: (_ renderAll: Bool, _ customRendersFolder: String?, _ renderWithUserAddons: Bool) -> Void
+    let onConfirm: Confirm
 
     @State private var renderAllEnabled: Bool = false
     @State private var customRendersFolder: String?
     @State private var renderWithUserAddons: Bool
+    @State private var renderOn: RenderTarget
 
     init(
         film: Film,
+        defaultTarget: RenderTarget,
+        renderPC: RenderPCAvailability,
+        onCheckRenderPC: @escaping () -> Void,
         onCancel: @escaping () -> Void,
-        onConfirm: @escaping (_ renderAll: Bool, _ customRendersFolder: String?, _ renderWithUserAddons: Bool) -> Void
+        onConfirm: @escaping Confirm
     ) {
         self.film = film
+        self.renderPC = renderPC
+        self.onCheckRenderPC = onCheckRenderPC
         self.onCancel = onCancel
         self.onConfirm = onConfirm
+        _renderOn = State(initialValue: defaultTarget)
         let existingCustom = film.rendersFolder?.trimmingCharacters(in: .whitespacesAndNewlines)
         _customRendersFolder = State(initialValue: (existingCustom?.isEmpty == false) ? existingCustom : nil)
         _renderWithUserAddons = State(initialValue: film.renderWithUserAddons)
@@ -56,7 +79,7 @@ struct RenderFinalSheetView: View {
                     .font(.headline)
                     .foregroundStyle(Brand.Colors.text)
 
-                Text("Renders run one at a time in the background using the file's full-quality render settings and never touch your open Blender.")
+                Text("Renders run in the background with the file's full-quality render settings and never touch your open Blender.")
                     .font(.callout)
                     .foregroundStyle(Brand.Colors.text2)
             }
@@ -171,6 +194,8 @@ struct RenderFinalSheetView: View {
                     .foregroundStyle(Brand.Colors.text2)
             }
 
+            renderOnPicker
+
             // Per-film add-ons toggle
             VStack(alignment: .leading, spacing: Brand.Space.s4) {
                 Toggle("Render with my add-ons", isOn: $renderWithUserAddons)
@@ -194,7 +219,7 @@ struct RenderFinalSheetView: View {
                 Spacer()
 
                 Button {
-                    onConfirm(renderAllEnabled, customRendersFolder, renderWithUserAddons)
+                    onConfirm(renderAllEnabled, customRendersFolder, renderWithUserAddons, effectiveTarget)
                 } label: {
                     Text(
                         shotsToRender.count == 1
@@ -211,6 +236,62 @@ struct RenderFinalSheetView: View {
         .padding(Brand.Space.s24)
         .frame(width: 520)
         .background(Brand.Colors.surface)
+        .task {
+            onCheckRenderPC()
+        }
+    }
+
+    // MARK: - Render on
+
+    /// The PC can take this final: it's ready or busy (finals wait in line there), or not checked yet
+    /// (the queue checks again when the job starts and falls back to this Mac if it must).
+    private var renderPCUsable: Bool {
+        if let status = renderPC.status { return status.state.acceptsFinals }
+        return !renderPC.hasChecked
+    }
+
+    private var effectiveTarget: RenderTarget {
+        renderPCUsable ? renderOn : .thisMac
+    }
+
+    /// Why the PC can't be picked, or what it's doing now; nil when there's nothing to add.
+    private var renderPCNote: String? {
+        guard let status = renderPC.status else {
+            return renderPC.hasChecked ? RenderPCPresentation.unavailableText : RenderPCPresentation.checkingText
+        }
+        return status.state == .ready ? nil : status.detail
+    }
+
+    private var renderOnPicker: some View {
+        VStack(alignment: .leading, spacing: Brand.Space.s4) {
+            HStack {
+                Text("Render on")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Brand.Colors.text)
+                Spacer()
+                Picker(
+                    "Render on",
+                    selection: Binding(get: { effectiveTarget }, set: { renderOn = $0 })
+                ) {
+                    ForEach(RenderTarget.allCases, id: \.self) { target in
+                        Text(target.displayName).tag(target)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(!renderPCUsable)
+            }
+
+            if let renderPCNote {
+                Text(renderPCNote)
+                    .font(.caption)
+                    .foregroundStyle(Brand.Colors.text)
+            }
+            Text(RenderPCPresentation.finalSheetCaption)
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
+        }
     }
 
     @ViewBuilder

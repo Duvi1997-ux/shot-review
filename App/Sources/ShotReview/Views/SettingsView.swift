@@ -16,6 +16,16 @@ struct SettingsView: View {
     @State private var cleanupTargetReport: FilmStorageReport?
     @State private var cleanupBannerMessage: String?
     @State private var isCleaningUp = false
+    @State private var renderPCAddressDraft = ""
+    @State private var renderPCShareDraft = ""
+    @State private var renderPCAddressError: String?
+    @State private var renderPCShareError: String?
+    @FocusState private var focusedRenderPCField: RenderPCField?
+
+    private enum RenderPCField: Hashable {
+        case address
+        case share
+    }
 
     private enum SetupActionKind: Equatable {
         case mcp
@@ -32,6 +42,7 @@ struct SettingsView: View {
             blenderSection
             previewDefaultsSection
             renderPrioritySection
+            renderOnSection
             storageSection
             hubDiagnosticsSection
         }
@@ -41,6 +52,20 @@ struct SettingsView: View {
         .frame(minWidth: 600, idealWidth: 680, minHeight: 520, idealHeight: 760)
         .task {
             await refreshAll()
+        }
+        .onAppear {
+            syncRenderPCDrafts()
+        }
+        .onChange(of: viewModel.settings.renderPC) { _, _ in
+            syncRenderPCDrafts()
+        }
+        .onChange(of: focusedRenderPCField) { previous, _ in
+            // Leaving a field saves it, like pressing Return.
+            switch previous {
+            case .address: commitRenderPCAddress()
+            case .share: commitRenderPCShare()
+            case nil: break
+            }
         }
         .onChange(of: viewModel.settings.blenderPath) { _, _ in
             Task {
@@ -304,7 +329,83 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 5: Storage & Clean-Up
+    // MARK: - Section 5: Render On
+
+    private var renderOnSection: some View {
+        Section {
+            Picker(
+                "Preview renders",
+                selection: Binding(
+                    get: { viewModel.settings.previewTarget },
+                    set: { viewModel.updateSettings(PatchSettingsRequest(previewTarget: $0)) }
+                )
+            ) {
+                ForEach(RenderTarget.allCases, id: \.self) { target in
+                    Text(target.displayName).tag(target)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker(
+                "Final renders",
+                selection: Binding(
+                    get: { viewModel.settings.finalTarget },
+                    set: { viewModel.updateSettings(PatchSettingsRequest(finalTarget: $0)) }
+                )
+            ) {
+                ForEach(RenderTarget.allCases, id: \.self) { target in
+                    Text(target.displayName).tag(target)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            RenderPCStatusRow(
+                status: viewModel.renderPCStatus,
+                hasChecked: viewModel.hasCheckedRenderPC,
+                isChecking: viewModel.isCheckingRenderPC,
+                setupFileURL: Self.renderPCSetupFileURL,
+                onCheckAgain: { viewModel.refreshRenderPCStatus() },
+                onShowSetupFile: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) },
+                onConnectShare: { connectRenderPCShare() }
+            )
+
+            VStack(alignment: .leading, spacing: Brand.Space.s4) {
+                LabeledContent("Address") {
+                    TextField("Address", text: $renderPCAddressDraft, prompt: Text(verbatim: "http://render-pc:8080"))
+                        .labelsHidden()
+                        .font(Brand.Font.mono(12))
+                        .multilineTextAlignment(.trailing)
+                        .focused($focusedRenderPCField, equals: .address)
+                        .onSubmit { commitRenderPCAddress() }
+                }
+                if let renderPCAddressError {
+                    RenderPCFieldError(message: renderPCAddressError)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: Brand.Space.s4) {
+                LabeledContent("Frames share") {
+                    TextField("Frames share", text: $renderPCShareDraft, prompt: Text(verbatim: "/Volumes/Renders"))
+                        .labelsHidden()
+                        .font(Brand.Font.mono(12))
+                        .multilineTextAlignment(.trailing)
+                        .focused($focusedRenderPCField, equals: .share)
+                        .onSubmit { commitRenderPCShare() }
+                }
+                if let renderPCShareError {
+                    RenderPCFieldError(message: renderPCShareError)
+                }
+            }
+        } header: {
+            Label("Render On", systemImage: "desktopcomputer")
+        } footer: {
+            Text(RenderPCPresentation.fallbackFooter)
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
+        }
+    }
+
+    // MARK: - Section 6: Storage & Clean-Up
 
     private var storageSection: some View {
         Section {
@@ -387,7 +488,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 6: Hub Diagnostics
+    // MARK: - Section 7: Hub Diagnostics
 
     private var hubDiagnosticsSection: some View {
         Section {
@@ -479,6 +580,7 @@ struct SettingsView: View {
     private func refreshAll() async {
         viewModel.refreshBridges()
         viewModel.refreshStorageReports()
+        viewModel.refreshRenderPCStatus()
         await refreshSetupChecks()
     }
 
@@ -564,6 +666,51 @@ struct SettingsView: View {
             }
             viewModel.updateSettings(PatchSettingsRequest(blenderPath: resolvedPath))
         }
+    }
+
+    /// The script that installs Shot Review's job types on the render PC (bundled under Scripts/render-pc/,
+    /// or Tools/render-pc/ in development). Nil hides nothing: the button is just disabled.
+    private static let renderPCSetupFileURL = AppPaths.scriptURL(named: "render-pc/Install Shot Review Jobs.cmd")
+
+    private func syncRenderPCDrafts() {
+        if focusedRenderPCField != .address {
+            renderPCAddressDraft = viewModel.settings.renderPC.address
+        }
+        if focusedRenderPCField != .share {
+            renderPCShareDraft = viewModel.settings.renderPC.sharePath
+        }
+    }
+
+    private func commitRenderPCAddress() {
+        let draft = renderPCAddressDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard draft != viewModel.settings.renderPC.address else {
+            // Nothing new to save; an earlier error stays until a save succeeds.
+            renderPCAddressDraft = viewModel.settings.renderPC.address
+            return
+        }
+        Task {
+            let message = await viewModel.saveRenderPCConnection(PatchSettingsRequest(renderPCAddress: draft))
+            renderPCAddressError = message
+            // Rejected or saved, the field shows what is saved (the hub may tidy the address, e.g. a trailing /).
+            renderPCAddressDraft = viewModel.settings.renderPC.address
+        }
+    }
+
+    private func commitRenderPCShare() {
+        let draft = renderPCShareDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty, draft != viewModel.settings.renderPC.sharePath else {
+            renderPCShareDraft = viewModel.settings.renderPC.sharePath
+            return
+        }
+        Task {
+            renderPCShareError = await viewModel.saveRenderPCConnection(PatchSettingsRequest(renderPCSharePath: draft))
+            renderPCShareDraft = viewModel.settings.renderPC.sharePath
+        }
+    }
+
+    private func connectRenderPCShare() {
+        guard let url = URL(string: viewModel.settings.renderPC.shareURL) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     private func buttonTitle(for status: SetupCheckStatus?, installLabel: String) -> String {
@@ -682,6 +829,93 @@ private struct SetupCheckRow: View {
         case .needsUpdate: Brand.Colors.accent
         default: Brand.Colors.text2
         }
+    }
+}
+
+// MARK: - Render PC Status Row
+
+/// "Render PC  ● Ready. The worker is awake.  [Check Again]", plus Show Setup File or Connect when they help.
+private struct RenderPCStatusRow: View {
+    let status: RenderPCStatus?
+    let hasChecked: Bool
+    let isChecking: Bool
+    let setupFileURL: URL?
+    let onCheckAgain: () -> Void
+    let onShowSetupFile: (URL) -> Void
+    let onConnectShare: () -> Void
+
+    /// A finished check with no status: this build's hub has no render PC lane.
+    private var isUnavailable: Bool { status == nil && hasChecked }
+
+    private var detail: String {
+        if let status { return status.detail }
+        return isUnavailable ? RenderPCPresentation.unavailableText : RenderPCPresentation.checkingText
+    }
+
+    var body: some View {
+        LabeledContent {
+            if !isUnavailable {
+                HStack(spacing: Brand.Space.s8) {
+                    switch status?.state.fixAction {
+                    case .showSetupFile:
+                        Button("Show Setup File") {
+                            if let setupFileURL { onShowSetupFile(setupFileURL) }
+                        }
+                        .controlSize(.small)
+                        .disabled(setupFileURL == nil)
+                        .help(setupFileURL == nil
+                            ? "The setup file isn't in this copy of Shot Review."
+                            : "Show Install Shot Review Jobs.cmd in Finder. Copy it to the render PC and open it there.")
+                    case .connectShare:
+                        Button("Connect", action: onConnectShare)
+                            .controlSize(.small)
+                            .help("Connect to the Renders share on the render PC.")
+                            .accessibilityLabel("Connect the Renders share")
+                    case nil:
+                        EmptyView()
+                    }
+                    Button("Check Again", action: onCheckAgain)
+                        .controlSize(.small)
+                        .disabled(isChecking)
+                        .accessibilityLabel("Check the render PC again")
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Render PC")
+                HStack(spacing: Brand.Space.s8) {
+                    // The dot is decoration: the text says the state.
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(2)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private var dotColor: Color {
+        switch status?.state.tone {
+        case .success: BrandChrome.Status.success
+        case .warning: BrandChrome.Status.warning
+        case .problem: BrandChrome.Status.destructive
+        case .neutral, nil: Brand.Colors.text2
+        }
+    }
+}
+
+private struct RenderPCFieldError: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(BrandChrome.Status.destructive)
     }
 }
 

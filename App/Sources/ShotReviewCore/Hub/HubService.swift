@@ -344,6 +344,8 @@ public actor HubService {
     private let renderPCChecker: RenderPCChecker?
     private var cachedRenderPCStatus: (status: RenderPCStatus, at: Date)?
     private var renderPCRefreshTask: Task<RenderPCStatus, Never>?
+    /// Bumped when the render PC settings change, so a check still running for the old ones isn't cached.
+    private var renderPCStatusGeneration = 0
     /// How long a render PC check is reused.
     static let renderPCStatusTTL: TimeInterval = 30
     private let renderScriptURLOverride: URL?
@@ -1547,12 +1549,23 @@ public actor HubService {
         if !refresh, isRenderPCStatusFresh { return cachedRenderPCStatus?.status }
         if let running = renderPCRefreshTask { return await running.value }
         let checkSettings = settings.renderPC
+        let generation = renderPCStatusGeneration
         let task = Task { await checker.status(settings: checkSettings) }
         renderPCRefreshTask = task
         let result = await task.value
-        cachedRenderPCStatus = (result, Date())
-        renderPCRefreshTask = nil
+        // Settings changed during the check: its answer is about the old address, so it isn't kept.
+        if generation == renderPCStatusGeneration {
+            cachedRenderPCStatus = (result, Date())
+            renderPCRefreshTask = nil
+        }
         return result
+    }
+
+    /// Forgets the cached status and any running check, so the next status reflects the current settings.
+    private func dropRenderPCStatus() {
+        renderPCStatusGeneration += 1
+        cachedRenderPCStatus = nil
+        renderPCRefreshTask = nil
     }
 
     public func getFilmDetail(id: UUID) throws -> FilmDetailResponse {
@@ -2843,6 +2856,7 @@ public actor HubService {
             }
             renderPCAddress = address
         }
+        let renderPCBefore = settings.renderPC
         if let blenderPath = patch.blenderPath, !blenderPath.isEmpty {
             settings.blenderPath = blenderPath
         }
@@ -2869,6 +2883,9 @@ public actor HubService {
         }
         if let rendersRoot = patch.renderPCRendersRoot {
             settings.renderPC.rendersRoot = rendersRoot
+        }
+        if settings.renderPC != renderPCBefore {
+            dropRenderPCStatus()
         }
         try store.saveSettings(settings)
         broadcast(.settingsChanged(settings))

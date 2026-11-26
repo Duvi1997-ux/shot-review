@@ -36,6 +36,12 @@ final class AppViewModel {
     var selection: SidebarDestination? = .library
     var settings: AppSettings = AppSettings()
     var hubDiscovery: HubDiscovery?
+    /// The render PC's last known state; nil until checked, or when this hub has no render PC lane.
+    var renderPCStatus: RenderPCStatus?
+    /// A render PC check is running.
+    var isCheckingRenderPC = false
+    /// At least one check finished, so a nil `renderPCStatus` means "no render PC lane", not "not checked yet".
+    var hasCheckedRenderPC = false
     var isBusy: Bool = false
     var busyMessage: String?
     /// The error banner over the detail area (what failed, what is safe, and the system error).
@@ -905,7 +911,8 @@ final class AppViewModel {
         for filmId: UUID,
         all: Bool,
         customRendersFolder: String?,
-        renderWithUserAddons: Bool
+        renderWithUserAddons: Bool,
+        renderOn: RenderTarget? = nil
     ) {
         perform(.queueFinals) { [self] in
             _ = try await hub.updateFilmSettings(
@@ -914,7 +921,7 @@ final class AppViewModel {
                 clearRendersFolder: customRendersFolder == nil,
                 renderWithUserAddons: renderWithUserAddons
             )
-            _ = try await hub.queueFinals(filmId: filmId, all: all)
+            _ = try await hub.queueFinals(filmId: filmId, all: all, renderOn: renderOn)
         }
     }
 
@@ -946,6 +953,57 @@ final class AppViewModel {
         perform(.cancelRender) { [self] in
             _ = try await hub.cancelJob(id: id)
         }
+    }
+
+    /// Cancels a render PC job there and queues its missing frames on this Mac. Nothing is lost.
+    func moveJobToThisMac(id: UUID) {
+        perform(.moveToThisMac) { [self] in
+            _ = try await hub.moveJobToThisMac(id: id)
+        }
+    }
+
+    // MARK: - Render PC
+
+    /// Checks the render PC now (Settings opening, Check Again, a changed address, the Render Final sheet).
+    /// Never runs on a timer.
+    func refreshRenderPCStatus() {
+        isCheckingRenderPC = true
+        Task {
+            let status = await hub.renderPCStatus(refresh: true)
+            self.renderPCStatus = status
+            self.hasCheckedRenderPC = true
+            self.isCheckingRenderPC = false
+        }
+    }
+
+    /// Saves the render PC's address or frames share. Not applied ahead of the hub: a rejected address
+    /// returns the hub's message for the field to show, and settings keep the saved value.
+    /// A saved change checks the PC again.
+    func saveRenderPCConnection(_ patch: PatchSettingsRequest) async -> String? {
+        let previous = settingsUpdateTask
+        pendingSettingsPatches += 1
+        let save = Task { () -> String? in
+            await previous?.value
+            defer { self.pendingSettingsPatches -= 1 }
+            do {
+                let updated = try await hub.updateSettings(patch)
+                if self.pendingSettingsPatches == 1 {
+                    self.settings = updated
+                }
+                return nil
+            } catch HubServiceError.invalidSettings(let message) {
+                return message
+            } catch {
+                self.errorBanner = AppFailure.saveSettings.banner(error)
+                return AppFailure.saveSettings.message
+            }
+        }
+        settingsUpdateTask = Task { _ = await save.value }
+        let message = await save.value
+        if message == nil {
+            refreshRenderPCStatus()
+        }
+        return message
     }
 
     // MARK: - Finder Reveal Helpers

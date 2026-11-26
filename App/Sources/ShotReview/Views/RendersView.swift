@@ -9,6 +9,7 @@ struct RendersView: View {
     let onPauseJob: (UUID) -> Void
     let onResumeJob: (UUID) -> Void
     let onCancelJob: (UUID) -> Void
+    let onMoveJobToThisMac: (UUID) -> Void
     let onRevealJobOutput: (RenderJob) -> Void
     let onRevealPath: (String) -> Void
     let onAssembleFilm: (UUID) -> Void
@@ -17,6 +18,11 @@ struct RendersView: View {
 
     private var activeJob: RenderJob? {
         jobs.first { $0.status == .running }
+    }
+
+    /// One job can run on this Mac and one on the render PC at the same time.
+    private var activeJobs: [RenderJob] {
+        jobs.filter { $0.status == .running }
     }
 
     private var queuedAndPausedJobs: [RenderJob] {
@@ -93,21 +99,24 @@ struct RendersView: View {
                         .brandPanel(fill: Brand.Colors.raised)
                     }
 
-                    // Active Job Card
-                    if let activeJob {
+                    // Active Job Cards
+                    if !activeJobs.isEmpty {
                         VStack(alignment: .leading, spacing: Brand.Space.s8) {
                             Text("Rendering Now")
                                 .font(.headline)
                                 .foregroundStyle(Brand.Colors.text)
 
-                            ActiveRenderJobCard(
-                                job: activeJob,
-                                filmName: filmName(for: activeJob.filmId),
-                                onPause: { onPauseJob(activeJob.id) },
-                                onStop: { onCancelJob(activeJob.id) },
-                                onViewLog: { inspectedLogJob = activeJob },
-                                onReveal: { onRevealJobOutput(activeJob) }
-                            )
+                            ForEach(activeJobs) { job in
+                                ActiveRenderJobCard(
+                                    job: job,
+                                    filmName: filmName(for: job.filmId),
+                                    onPause: { onPauseJob(job.id) },
+                                    onStop: { onCancelJob(job.id) },
+                                    onMoveToThisMac: { onMoveJobToThisMac(job.id) },
+                                    onViewLog: { inspectedLogJob = job },
+                                    onReveal: { onRevealJobOutput(job) }
+                                )
+                            }
                         }
                     }
 
@@ -125,6 +134,7 @@ struct RendersView: View {
                                         filmName: filmName(for: job.filmId),
                                         onResume: { onResumeJob(job.id) },
                                         onCancel: { onCancelJob(job.id) },
+                                        onMoveToThisMac: { onMoveJobToThisMac(job.id) },
                                         onReveal: { onRevealJobOutput(job) }
                                     )
                                 }
@@ -173,7 +183,8 @@ struct RendersView: View {
                                         filmName: filmName(for: job.filmId),
                                         onViewLog: { inspectedLogJob = job },
                                         onReveal: { onRevealJobOutput(job) },
-                                        onResumeOrRetry: { onResumeJob(job.id) }
+                                        onResumeOrRetry: { onResumeJob(job.id) },
+                                        onMoveToThisMac: { onMoveJobToThisMac(job.id) }
                                     )
                                 }
                             }
@@ -209,6 +220,7 @@ private struct ActiveRenderJobCard: View {
     let filmName: String
     let onPause: () -> Void
     let onStop: () -> Void
+    let onMoveToThisMac: () -> Void
     let onViewLog: () -> Void
     let onReveal: () -> Void
 
@@ -223,16 +235,27 @@ private struct ActiveRenderJobCard: View {
 
                         RenderKindPill(kind: job.kind, revision: job.revision)
 
-                        Text(job.priority.displayName)
-                            .font(.caption)
-                            .foregroundStyle(Brand.Colors.text2)
-                            .padding(BrandChrome.Inset.badge)
-                            .brandBadge()
+                        if job.target == .renderPC {
+                            RenderPCTag()
+                        } else {
+                            // The PC doesn't use this Mac's process priority.
+                            Text(job.priority.displayName)
+                                .font(.caption)
+                                .foregroundStyle(Brand.Colors.text2)
+                                .padding(BrandChrome.Inset.badge)
+                                .brandBadge()
+                        }
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: job.stage))")
 
                     Text(filmName)
                         .font(.callout)
                         .foregroundStyle(Brand.Colors.text2)
+
+                    if let notice = job.notice, !notice.isEmpty {
+                        RenderNoticeCaption(notice: notice)
+                    }
                 }
 
                 Spacer()
@@ -249,6 +272,10 @@ private struct ActiveRenderJobCard: View {
                     }
                     .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                     .controlSize(.small)
+
+                    if job.target == .renderPC {
+                        RenderOnThisMacButton(action: onMoveToThisMac)
+                    }
 
                     if job.kind == .final {
                         Button("Pause Final", action: onPause)
@@ -283,8 +310,11 @@ private struct ActiveRenderJobCard: View {
 
                 Spacer()
 
-                if let eta = job.etaSeconds {
-                    Text("ETA \(BlenderProgressParser.formatETACompact(eta))")
+                if let trailing = RenderPCPresentation.progressTrailingText(
+                    stage: job.stage,
+                    etaText: job.etaSeconds.map { "ETA \(BlenderProgressParser.formatETACompact($0))" }
+                ) {
+                    Text(trailing)
                         .font(Brand.Font.mono(12))
                         .foregroundStyle(Brand.Colors.text2)
                 } else {
@@ -306,6 +336,7 @@ private struct QueuedRenderJobRow: View {
     let filmName: String
     let onResume: () -> Void
     let onCancel: () -> Void
+    let onMoveToThisMac: () -> Void
     let onReveal: () -> Void
 
     var body: some View {
@@ -320,13 +351,25 @@ private struct QueuedRenderJobRow: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Brand.Colors.text)
                     RenderKindPill(kind: job.kind, revision: job.revision)
+                    if job.target == .renderPC {
+                        RenderPCTag()
+                    }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: job.stage))")
                 Text("\(filmName) · \(job.completedFrames)/\(job.totalFrames) frames")
                     .font(.caption)
                     .foregroundStyle(Brand.Colors.text2)
+                if let notice = job.notice, !notice.isEmpty {
+                    RenderNoticeCaption(notice: notice)
+                }
             }
 
             Spacer()
+
+            if job.target == .renderPC {
+                RenderOnThisMacButton(action: onMoveToThisMac)
+            }
 
             if job.status == .paused {
                 Button(action: onResume) {
@@ -428,6 +471,7 @@ private struct HistoryRenderJobRow: View {
     let onViewLog: () -> Void
     let onReveal: () -> Void
     let onResumeOrRetry: () -> Void
+    let onMoveToThisMac: () -> Void
 
     private var deliveredPath: String? {
         guard job.kind == .final, job.status == .completed,
@@ -448,10 +492,15 @@ private struct HistoryRenderJobRow: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Brand.Colors.text)
                     RenderKindPill(kind: job.kind, revision: job.revision)
+                    if job.target == .renderPC {
+                        RenderPCTag()
+                    }
                     Text(statusLabel)
                         .font(.caption)
                         .foregroundStyle(statusColor)
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(job.shotName), \(RenderPCPresentation.jobSpeech(kind: job.kind, target: job.target, stage: nil)), \(statusLabel)")
                 if let error = job.errorMessage, !error.isEmpty {
                     Text(error)
                         .font(.caption)
@@ -476,9 +525,16 @@ private struct HistoryRenderJobRow: View {
                         .font(.caption)
                         .foregroundStyle(Brand.Colors.text2)
                 }
+                if let notice = job.notice, !notice.isEmpty {
+                    RenderNoticeCaption(notice: notice)
+                }
             }
 
             Spacer()
+
+            if job.target == .renderPC && job.status == .failed {
+                RenderOnThisMacButton(action: onMoveToThisMac)
+            }
 
             if job.status == .cancelled && job.kind == .final {
                 Button(action: onResumeOrRetry) {
@@ -577,6 +633,42 @@ private struct RenderKindPill: View {
             .foregroundStyle(kind == .final ? Brand.Colors.accent : Brand.Colors.text2)
             .padding(BrandChrome.Inset.badge)
             .brandBadge(fill: kind == .final ? Brand.Colors.accentSoft : Brand.Colors.raised)
+    }
+}
+
+/// Marks a job that renders on the render PC. Same badge shape as the kind pill beside it.
+private struct RenderPCTag: View {
+    var body: some View {
+        Label(RenderTarget.renderPC.displayName, systemImage: "desktopcomputer")
+            .labelStyle(.titleAndIcon)
+            .font(Brand.Font.mono(11, weight: .medium))
+            .foregroundStyle(Brand.Colors.text2)
+            .padding(BrandChrome.Inset.badge)
+            .brandBadge()
+    }
+}
+
+/// A job's notice (why it moved machines, what to check), under its caption.
+private struct RenderNoticeCaption: View {
+    let notice: String
+
+    var body: some View {
+        Label(notice, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(Brand.Colors.text2)
+            .lineLimit(2)
+    }
+}
+
+/// Cancels the job on the render PC and queues its missing frames here. Nothing is lost, so no confirmation.
+private struct RenderOnThisMacButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button("Render on This Mac Instead", action: action)
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+            .help("Stop this job on the render PC and render the missing frames on this Mac.")
     }
 }
 

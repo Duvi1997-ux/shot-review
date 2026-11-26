@@ -206,6 +206,7 @@ private struct DetailRouterView: View {
                 onPauseJob: { viewModel.pauseJob(id: $0) },
                 onResumeJob: { viewModel.resumeJob(id: $0) },
                 onCancelJob: { viewModel.cancelJob(id: $0) },
+                onMoveJobToThisMac: { viewModel.moveJobToThisMac(id: $0) },
                 onRevealJobOutput: { viewModel.revealJobOutput($0) },
                 onRevealPath: { viewModel.revealPathInFinder($0) },
                 onAssembleFilm: { viewModel.assembleFinalFilm(for: $0) }
@@ -579,14 +580,21 @@ private struct FilmDetailView: View {
         .sheet(isPresented: $viewModel.showingRenderFinalSheet) {
             RenderFinalSheetView(
                 film: film,
+                defaultTarget: viewModel.settings.finalTarget,
+                renderPC: RenderFinalSheetView.RenderPCAvailability(
+                    status: viewModel.renderPCStatus,
+                    hasChecked: viewModel.hasCheckedRenderPC
+                ),
+                onCheckRenderPC: { viewModel.refreshRenderPCStatus() },
                 onCancel: { viewModel.showingRenderFinalSheet = false },
-                onConfirm: { renderAll, customRendersFolder, renderWithUserAddons in
+                onConfirm: { renderAll, customRendersFolder, renderWithUserAddons, renderOn in
                     viewModel.showingRenderFinalSheet = false
                     viewModel.confirmFinalRender(
                         for: film.id,
                         all: renderAll,
                         customRendersFolder: customRendersFolder,
-                        renderWithUserAddons: renderWithUserAddons
+                        renderWithUserAddons: renderWithUserAddons,
+                        renderOn: renderOn
                     )
                 }
             )
