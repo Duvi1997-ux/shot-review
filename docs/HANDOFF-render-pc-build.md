@@ -86,6 +86,20 @@ Implementers: `opus` for judgment-heavy tasks (1, 6, 7; 9 for UI), `sonnet` for 
 
 ## Gotchas
 
+- **Settled rules, proven on the real PC; do not change them:** a frame file is opened only if its name is in the
+  job-folder listing taken in the same pass, and the folder only after its parent lists it (macOS's SMB client
+  remembers "no such file" for a path probed too early, and every retry renews it); zero-byte placeholders are
+  ignored; `.part` copy + PNG check + rename; progress counts only frames on this Mac. A quit (`detach` / Task
+  cancellation) touches nothing on the PC; only `terminate()` cancels the Flamenco job; network or share trouble
+  never fails a job; after `completed`, missing frames fail it only after the grace of usable passes. A job with a
+  `remoteJobId` is never failed or cancelled for a local reason. Without a remote executor (MCP in-process hub) a
+  saved PC job is never changed on disk. `script_version` stays 1: the app must work with the job script already on
+  the PC.
+- Flamenco's `steps_completed` stays 0 for our task type; never build on step counts.
+- Sandboxed test runs of the app: `SHOTREVIEW_DATA_DIR=<scratch> "build/Shot Review.app/Contents/MacOS/ShotReview"`;
+  settings patch keys are flat (`renderPCAddress`, `renderPCSharePath`, `previewTarget`, `finalTarget`). The reports
+  `task-10d-report.md` and `task-10f-report.md` in the workspace document the working live-test setup.
+
 - **Thin implementer reports happen.** Task 2's first report claimed done without ever running the script under
   Blender. Check each report for real evidence (commands + output) before review; resume the implementer with
   `SendMessage` to its agent id when evidence is missing.
