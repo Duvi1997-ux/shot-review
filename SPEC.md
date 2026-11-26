@@ -293,7 +293,10 @@ as all enabled shots back to back. Copy to `renders/` with the next free `_vNNN`
 **Two lanes (render PC)**: each job has a target, `this-mac` or `render-pc` (Settings → Render On: previews default to
 This Mac, finals to Render PC). The queue runs one job per lane, so a final on the PC never blocks a preview on the
 Mac. Inside a lane the order below is unchanged. A job whose PC lane isn't usable (Manager unreachable, no awake
-worker, job script missing or outdated, Shaman off, share not mounted) moves to the Mac lane with a `notice`. Design:
+worker, job script missing or outdated, Shaman off, share not mounted) moves to the Mac lane with a `notice`. When the
+PC is busy with someone else's render, a final is sent anyway and waits in line on the PC ("Render on This Mac
+Instead" is offered on its row), while a preview renders on this Mac. Frames come back to the job's frames folder and
+this Mac encodes the movie, as for a local render. Design:
 `docs/superpowers/specs/2026-11-25-render-pc-flamenco-design.md`.
 
 **Remote executor flow** (PC lane): take the snapshot; `pack_for_render_pc.py` (Blender + the vendored BAT wheel)
@@ -301,15 +304,20 @@ traces the scene and uploads missing files to Flamenco's Shaman; submit a `shotr
 metadata `submitter: shot-review`); poll the Manager every 2 s for task status and the log tail for `Fra:` progress;
 copy frames from the share into the job's normal frames folder; delete the Flamenco job and the PC's working folder.
 Pause and Stop cancel the Flamenco job (frames already copied stay; resume asks only for the missing frames). A PC job
-survives Shot Review quitting or the Mac sleeping: on launch it is re-attached from its saved remote job id.
+survives Shot Review quitting or the Mac sleeping: on launch it is re-attached from its saved remote job id. A job
+already on the PC is never failed or cancelled for a local reason: when its film's drive is out of reach it waits
+("Waiting for the project drive") and re-attaches once the drive is back. Stops and tidies that couldn't reach the PC
+are saved and sent at launch and after every render PC check that finds the PC.
 
 **Job fields**: `renderedOn` (`this-mac` / `render-pc`; jobs saved before this decode as `this-mac`), `stage` (short
-text for the Renders list, e.g. "Sending scene 45%", "Waiting for the render PC", "Copying frames", "Reconnecting…")
+text for the Renders list, e.g. "Sending scene 45%", "Waiting in line on the render PC", "Copying frames",
+"Reconnecting…", "Waiting for the project drive")
 and `notice` (why a job ran on this Mac, or another heads-up). `shot_status` carries `renderPC: {state, detail}`; jobs
 in `shot_preview`, `shot_render` and `shot_job` results carry `renderedOn`, `stage`, `notice`.
 
-**Queue**: one render process at a time per lane (this Mac, render PC) (previews included). Previews jump ahead of queued finals but
-never interrupt a running one; the UI then says "Preview waits for the final render of sh030 (about 6 min)" with a
+**Queue**: one render process at a time in each lane (this Mac, render PC), previews included. Previews jump ahead of
+queued finals but never interrupt a running one; when a preview waits for a final in its own lane, the UI says
+"Preview waits for the final render of sh030 (about 6 min)" with a
 **Pause final** button (stops it; resume later skips finished frames). Jobs persist in `jobs.json`; on relaunch,
 queued jobs stay queued and a job that was running is re-queued (resume). Per job: progress from Blender's stdout
 (`Fra:N`, `Saved: '…'`; count saved frames), ETA from average seconds per saved frame, Stop, Reveal in Finder, log.
@@ -597,7 +605,8 @@ Reviewing an exported video (frame map, split screens, versions) was built after
   undo step.
 - Renders use a **snapshot copy** of your live scene, so you never have to save before a preview.
 - Previews: **EEVEE at 50%, 16 samples**; finals: **your file's own settings**, 16-bit PNG → **ProRes 422 HQ**.
-- **One render at a time**, previews jump the queue but don't interrupt a running final (Pause final button instead).
+- **One render at a time per machine** (this Mac, the render PC), previews jump the queue but don't interrupt a running
+  final (Pause final button instead).
 - The builder may commit to a local git repo in this folder overnight (never pushes) and install the app to
   `/Applications`. It does **not** touch your Claude setup or your real Blender: you click Connect in Settings →
   Claude in the morning (MCP server, skill, Blender add-on). Its only change in `~/.claude` is the brand registry

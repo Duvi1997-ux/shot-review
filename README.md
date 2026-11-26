@@ -32,7 +32,7 @@ Shot Review can send renders to the office render PC (a Windows machine running 
 
 **A render on the PC keeps going** when this Mac sleeps or you quit Shot Review. Open Shot Review again and the job picks up where it is. If the network drops, the job shows "Reconnecting…" and carries on when it's back.
 
-There is one render at a time per machine, so a final on the PC never holds up a preview on this Mac. The design is in `docs/superpowers/specs/2026-11-25-render-pc-flamenco-design.md`.
+There is one render at a time per machine, so a final on the PC never holds up a preview on this Mac. When someone else's render is using the PC, a final waits in line there (press **Render on This Mac Instead** if you'd rather not wait), and a preview renders on this Mac. The frames come back to this Mac, and this Mac makes the movie from them. The design is in `docs/superpowers/specs/2026-11-25-render-pc-flamenco-design.md`.
 
 ## Architecture
 

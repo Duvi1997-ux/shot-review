@@ -105,7 +105,7 @@ Each note payload carries `videoContext[noteId]` = `{videoPath, videoFrame, time
 
 Jobs from `shot_preview` and `shot_render` may run on the office render PC (Flamenco) instead of this Mac, depending on Duvan's Settings → Render On.
 
-- Each job carries `renderedOn` (`this-mac` or `render-pc`), a short `stage` ("Sending scene 45%", "Waiting for the render PC", "Copying frames", "Reconnecting…") and a `notice` (why it fell back to this Mac, or a heads-up). Read them before telling Duvan where a render ran.
+- Each job carries `renderedOn` (`this-mac` or `render-pc`), a short `stage` ("Sending scene 45%", "Waiting in line on the render PC", "Copying frames", "Reconnecting…", "Waiting for the project drive") and a `notice` (why it fell back to this Mac, or a heads-up). Read them before telling Duvan where a render ran.
 - `shot_status` returns `renderPC: {state, detail}`. When a job ran locally although the PC was meant, this says why (not reachable, worker asleep, needs one-time setup, frames share not connected).
 - A PC render keeps going if Shot Review quits or the Mac sleeps; `shot_job` still reports it after a relaunch.
 - Guardrail: never more than one final per machine, and only when Duvan asks.
@@ -118,6 +118,7 @@ For Sabrent and other consumer-tech product films, follow the `product-3d-animat
 
 - Never open another `.blend` file (`open_mainfile`), revert (`revert_mainfile`), read homefile or factory settings (`read_homefile`, `read_factory_settings`), or quit Duvan's Blender (`quit_blender`).
 - Never run renders inside Duvan's open Blender (`bpy.ops.render.render`). Use `blender_look` for quick checks and `shot_preview` / `shot_render` for background renders (both are refused on a video; export a new version instead).
+- Final renders: never more than one final per machine, and only when Duvan asks.
 
 ## Final renders
 
