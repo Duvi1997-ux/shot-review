@@ -1,6 +1,32 @@
 import Foundation
 import os
 
+// MARK: - Recent log lines
+
+/// The last `capacity` distinct lines, to drop repeats of the log tail (which overlaps from poll to poll)
+/// without remembering every line of a long render.
+struct RecentLineWindow {
+    let capacity: Int
+    private var order: [String] = []
+    private var members: Set<String> = []
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+    }
+
+    var count: Int { order.count }
+
+    /// False when `line` is among the recent lines; otherwise remembers it (forgetting the oldest).
+    mutating func insert(_ line: String) -> Bool {
+        guard members.insert(line).inserted else { return false }
+        order.append(line)
+        if order.count > capacity {
+            members.remove(order.removeFirst())
+        }
+        return true
+    }
+}
+
 // MARK: - Following a remote job
 
 final class RemoteFollow {
@@ -22,8 +48,12 @@ final class RemoteFollow {
     private let work = ShareWork()
 
     private var announced: Set<String>
+    /// The file names of the frames this job renders; nothing else in the folder is copied.
+    private let expectedNames: Set<String>
+    private var removedStaleCopies = false
     private var lastSizes: [String: Int64] = [:]
-    private var seenLogLines: Set<String> = []
+    static let maxSeenLogLines = 400
+    private var seenLogLines = RecentLineWindow(capacity: RemoteFollow.maxSeenLogLines)
     private var recentLogLines: [String] = []
     private var scriptError: String?
     private var stage: String??
@@ -50,6 +80,7 @@ final class RemoteFollow {
             .appendingPathComponent("shotreview", isDirectory: true)
             .appendingPathComponent(FlamencoRenderExecutor.folderName(request: request, attempt: attempt), isDirectory: true)
         self.announced = announced
+        self.expectedNames = Set(FlamencoRenderExecutor.shotFrames(request.config).map(FlamencoRenderExecutor.frameFileName))
         self.log = log
         self.onOutputLine = onOutputLine
     }
@@ -72,6 +103,10 @@ final class RemoteFollow {
                 continue
             }
             if stage == .some(RenderQueue.waitingForDriveStage) { setStage(nil) }
+            if !removedStaleCopies {
+                removedStaleCopies = true
+                removeStaleCopies()
+            }
             switch try await pollOnce() {
             case .finished:
                 return
@@ -155,6 +190,15 @@ final class RemoteFollow {
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
             // A missing folder while the job isn't marked completed yet: wait for the job's verdict.
             return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
+        }
+    }
+
+    /// Half-copied frames (`*.part`) left in this job's frames folder by a quit in the middle of a copy.
+    private func removeStaleCopies() {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: localDir.path) else { return }
+        for name in names where name.hasSuffix(".part") {
+            try? fm.removeItem(at: localDir.appendingPathComponent(name))
         }
     }
 
@@ -270,7 +314,7 @@ final class RemoteFollow {
         if text.utf8.count >= 2048, !lines.isEmpty { lines.removeFirst() }
         for raw in lines {
             let line = Self.stripPID(raw).trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("Saved:"), seenLogLines.insert(line).inserted else { continue }
+            guard !line.isEmpty, !line.hasPrefix("Saved:"), seenLogLines.insert(line) else { continue }
             recentLogLines.append(line)
             if recentLogLines.count > 25 { recentLogLines.removeFirst() }
             if let range = line.range(of: "[shotreview] error:") {
@@ -326,7 +370,7 @@ final class RemoteFollow {
         lastSizes = files
         let ready = files
             .filter { name, size in
-                size > 0 && !announced.contains(name) && FlamencoRenderExecutor.frameNumber(name) != nil
+                size > 0 && !announced.contains(name) && expectedNames.contains(name)
                     && (taskDone || previous[name] == size)
             }
             .keys.sorted()

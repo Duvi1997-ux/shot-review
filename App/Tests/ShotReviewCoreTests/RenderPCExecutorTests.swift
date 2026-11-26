@@ -246,7 +246,8 @@ private struct PCFixture {
     func executor(
         listTimeout: Duration = .seconds(3),
         share access: any RenderPCShareAccess = FileShareAccess(requireMountPoint: false),
-        mounter: any ShareMounting = AlwaysMounted()
+        mounter: any ShareMounting = AlwaysMounted(),
+        blenderVersion: @escaping @Sendable (String) -> String? = { _ in "5.3.0" }
     ) -> FlamencoRenderExecutor {
         let fake = self.fake
         return FlamencoRenderExecutor(
@@ -258,7 +259,7 @@ private struct PCFixture {
             reconnectDelay: .milliseconds(5),
             maxReconnectDelay: .milliseconds(20),
             share: access,
-            blenderVersion: { _ in "5.3.0" },
+            blenderVersion: blenderVersion,
             paths: paths
         )
     }
@@ -1558,5 +1559,70 @@ struct RenderPCExecutorTests {
         try await f.run(request)
         #expect(f.fake.deleted.contains("job-1"))
         #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
+    }
+
+    // Smaller items
+
+    @Test func onlyFilesNamedLikeARequestedFrameAreCopied() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 {
+                f.writeRemote(1)
+                f.writeRemote(2)
+                let folder = f.remoteFolder(attempt: 1)
+                for odd in ["+002.png", "-002.png", "2.png", "00002.png", "0003.png"] {
+                    try? minimalPNG.write(to: folder.appendingPathComponent(odd))
+                }
+            }
+            return "completed"
+        }
+        try await f.run(f.request(.final))
+        let local = try FileManager.default.contentsOfDirectory(atPath: f.localDir.path).sorted()
+        #expect(local == ["0001.png", "0002.png"])
+        #expect(f.recorder.savedLines.count == 2)
+        #expect(FlamencoRenderExecutor.frameNumber("+002.png") == nil)
+        #expect(FlamencoRenderExecutor.frameNumber("00002.png") == nil)
+        #expect(FlamencoRenderExecutor.frameNumber("0002.png") == 2)
+    }
+
+    @Test func staleCopiesFromAnEarlierRunAreRemovedWhenAFollowStarts() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        try FileManager.default.createDirectory(at: f.localDir, withIntermediateDirectories: true)
+        let stale = f.localDir.appendingPathComponent("0001.png.0F8FAD5B-D9CB-469F-A165-70867728950E.part")
+        try Data(repeating: 1, count: 10).write(to: stale)
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1, attempt: 3) }
+            return "completed"
+        }
+        try await f.run(f.request(.final, remoteJobId: "job-3", remoteAttempt: 3))
+        let local = try FileManager.default.contentsOfDirectory(atPath: f.localDir.path).sorted()
+        #expect(local == ["0001.png"])
+    }
+
+    @Test func logDedupeKeepsOnlyRecentLines() {
+        var window = RecentLineWindow(capacity: 3)
+        #expect(["a", "b", "c"].map { window.insert($0) } == [true, true, true])
+        #expect(window.insert("a") == false)
+        #expect(window.insert("d") == true)  // "a" is now the oldest and goes
+        #expect(window.insert("a") == true)
+        #expect(window.count == 3)
+        #expect(RemoteFollow.maxSeenLogLines >= 200)
+    }
+
+    @Test func unreadableBlenderVersionIsSaidInTheJobLog() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            return "completed"
+        }
+        try await f.run(f.request(.final), f.executor(blenderVersion: { _ in nil }))
+        let log = try String(contentsOf: f.root.appendingPathComponent("job.log"), encoding: .utf8)
+        let line = "Couldn't read this Mac's Blender version; the render PC won't be checked against it."
+        #expect(log.components(separatedBy: "\n").filter { $0.hasSuffix(line) }.count == 1)
+        let sent = try JSONDecoder().decode(RenderExecutionConfig.self, from: Data(try #require(f.packer.sentConfig).utf8))
+        #expect(sent.expectBlender == nil)
     }
 }

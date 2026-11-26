@@ -297,6 +297,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
 
         var config = request.config
         config.expectBlender = blenderVersion(request.blenderPath)
+        if config.expectBlender == nil {
+            log.append("[shotreview] Couldn't read this Mac's Blender version; the render PC won't be checked against it.")
+        }
         let configURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("shotreview-pc-config-\(request.job.id.uuidString).json")
         try AtomicStore.encodeAndWriteAtomic(config, to: configURL)
@@ -552,9 +555,12 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         String(format: "%04d.png", frame)
     }
 
+    /// The frame a file is named for, only when the name is exactly `frameFileName` of it
+    /// (`+002.png`, `2.png` or `00002.png` are not frames).
     static func frameNumber(_ fileName: String) -> Int? {
-        guard fileName.lowercased().hasSuffix(".png") else { return nil }
-        return Int(fileName.dropLast(4))
+        guard fileName.lowercased().hasSuffix(".png"), let frame = Int(fileName.dropLast(4)),
+              frameFileName(frame) == fileName else { return nil }
+        return frame
     }
 
     /// Frames that have a non-empty PNG in `directory`.
