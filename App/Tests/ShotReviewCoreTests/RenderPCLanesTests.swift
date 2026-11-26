@@ -1130,4 +1130,71 @@ struct RenderPCLanesTests {
         pc.release(waiting.id)
         #expect(await waitUntil { await fx.status(waiting.id) == .completed })
     }
+
+    // MARK: Finish review fixes
+
+    @Test("A2: without a remote executor, pause, cancel, resume and move of a render PC job change nothing and say why")
+    func renderPCJobControlsNeedTheApp() async throws {
+        let fx = try LaneFixture.make("needs-app", remote: false)
+        defer { Task { await fx.cleanup() } }
+        var running = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-40")
+        running.status = .running
+        let queued = fx.job("sh020", .final, on: .renderPC, remoteJobId: "flamenco-41")
+        var paused = fx.job("sh030", .final, on: .renderPC)
+        paused.status = .paused
+        var failed = fx.job("sh040", .final, on: .renderPC)
+        failed.status = .failed
+        try FilmStore(paths: fx.paths).saveJobs([running, queued, paused, failed])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: false)
+        let before = try Data(contentsOf: fx.paths.jobsJSONURL)
+        let jobsBefore = await fx.queue.getJobs()
+
+        func refusal(_ body: () async throws -> RenderJob) async -> String? {
+            do {
+                _ = try await body()
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        let text = "Open Shot Review to stop a render PC job."
+        for job in [running, queued, paused, failed] {
+            #expect(await refusal { try await fx.queue.pauseJob(id: job.id) } == text)
+            #expect(await refusal { try await fx.queue.cancelJob(id: job.id) } == text)
+            #expect(await refusal { try await fx.queue.resumeJob(id: job.id) } == text)
+            #expect(await refusal { try await fx.queue.moveToThisMac(id: job.id) } == text)
+        }
+        #expect(await fx.queue.getJobs() == jobsBefore)
+        #expect(try Data(contentsOf: fx.paths.jobsJSONURL) == before)
+        #expect(fx.mac.started.isEmpty)
+    }
+
+    @Test("A4: Pause Final pauses the final the waiting preview is behind")
+    func pauseRunningFinalPausesTheLaneWithAWaitingPreview() async throws {
+        let fx = try LaneFixture.make("pause-final-lane")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let finals = await fx.enqueue(fx.job("sh010", .final, on: .thisMac), fx.job("sh020", .final, on: .renderPC))
+        let macFinal = finals[0], pcFinal = finals[1]
+        #expect(await waitUntil { fx.mac.isActive(macFinal.id) && pc.isActive(pcFinal.id) })
+        let preview = await fx.enqueue(fx.job("sh030", .preview, on: .renderPC))[0]
+        #expect(await fx.queue.waitingOnFinalDescription?.contains("sh020") == true)
+
+        let paused = try await fx.queue.pauseRunningFinal()
+        #expect(paused.id == pcFinal.id)
+        #expect(await waitUntil { pc.isActive(preview.id) })
+        #expect(await fx.status(macFinal.id) == .running)
+        #expect(fx.mac.terminated.isEmpty)
+
+        // No preview waits: the old order (this Mac first).
+        pc.release(preview.id)
+        #expect(await waitUntil { await fx.status(preview.id) == .completed })
+        _ = try await fx.queue.resumeJob(id: pcFinal.id)
+        #expect(await waitUntil { pc.isActive(pcFinal.id) })
+        let second = try await fx.queue.pauseRunningFinal()
+        #expect(second.id == macFinal.id)
+        pc.release(pcFinal.id)
+        #expect(await waitUntil { await fx.status(pcFinal.id) == .completed })
+    }
 }

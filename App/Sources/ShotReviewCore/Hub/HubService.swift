@@ -4115,7 +4115,7 @@ public actor HubService {
             switch error {
             case .jobNotFound:
                 return .error(status: 404, message: error.localizedDescription)
-            case .noRunningFinalToPause, .jobCannotResume:
+            case .noRunningFinalToPause, .jobCannotResume, .renderPCNeedsApp:
                 return .error(status: 409, message: error.localizedDescription)
             default:
                 return .error(status: 500, message: error.localizedDescription)

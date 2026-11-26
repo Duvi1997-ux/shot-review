@@ -179,6 +179,9 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
     case remoteCancelled
     case remoteFramesMissing(Int)
     case uploadInterrupted
+    /// A queue without a render PC lane (the MCP's in-process hub while the app is closed) can't stop,
+    /// start or move a render PC job: only the app can reach the PC.
+    case renderPCNeedsApp
 
     public var errorDescription: String? {
         switch self {
@@ -206,6 +209,8 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
             "The render PC finished, but \(count == 1 ? "1 frame" : "\(count) frames") didn't reach this Mac. Frames that arrived are kept. Press Retry to try again."
         case .uploadInterrupted:
             "Lost the render PC while sending the scene. Resume to continue."
+        case .renderPCNeedsApp:
+            "Open Shot Review to stop a render PC job."
         }
     }
 }
@@ -749,11 +754,15 @@ public actor RenderQueue {
         return result
     }
 
-    /// Terminates a running final render cleanly (This Mac first, then Render PC), sets it to `.paused`
-    /// (keeping completed PNGs for resume), and immediately lets queued previews in its lane run.
+    /// Terminates a running final render cleanly, sets it to `.paused` (keeping completed PNGs for resume),
+    /// and immediately lets queued previews in its lane run. The final paused is the one a preview waits
+    /// behind (the lane `waitingOnFinalDescription` names); with no preview waiting, This Mac first.
     @discardableResult
     public func pauseRunningFinal() throws -> RenderJob {
-        for lane in activeLanes {
+        let waitingLanes = activeLanes.filter { lane in
+            jobs.contains { $0.status == .queued && $0.kind == .preview && $0.target == lane }
+        }
+        for lane in waitingLanes + activeLanes {
             guard let runId = lanes[lane]?.runningJobId,
                   let idx = jobs.firstIndex(where: { $0.id == runId }),
                   jobs[idx].kind == .final,
@@ -766,12 +775,22 @@ public actor RenderQueue {
         throw RenderQueueError.noRunningFinalToPause
     }
 
-    /// Pauses a specific job (if it is running, pauses it cleanly in its lane; if queued, marks it paused).
-    @discardableResult
-    public func pauseJob(id: UUID) throws -> RenderJob {
+    /// The job's index, unless it can't be controlled here: a render PC job in a queue without a render
+    /// PC lane is left exactly as it is (the app takes it over on its next launch).
+    private func controllableIndex(id: UUID) throws -> Int {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
             throw RenderQueueError.jobNotFound(id)
         }
+        if remoteExecutor == nil, jobs[idx].target == .renderPC {
+            throw RenderQueueError.renderPCNeedsApp
+        }
+        return idx
+    }
+
+    /// Pauses a specific job (if it is running, pauses it cleanly in its lane; if queued, marks it paused).
+    @discardableResult
+    public func pauseJob(id: UUID) throws -> RenderJob {
+        let idx = try controllableIndex(id: id)
 
         if jobs[idx].status == .running {
             guard let lane = lane(runningJobId: id) else {
@@ -810,9 +829,7 @@ public actor RenderQueue {
 
     @discardableResult
     public func resumeJob(id: UUID) throws -> RenderJob {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
-            throw RenderQueueError.jobNotFound(id)
-        }
+        let idx = try controllableIndex(id: id)
         let status = jobs[idx].status
         guard status == .paused || status == .failed || status == .cancelled else {
             throw RenderQueueError.jobCannotResume(id, status)
@@ -835,9 +852,7 @@ public actor RenderQueue {
 
     @discardableResult
     public func cancelJob(id: UUID) throws -> RenderJob {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
-            throw RenderQueueError.jobNotFound(id)
-        }
+        let idx = try controllableIndex(id: id)
 
         switch jobs[idx].status {
         case .running:
@@ -881,9 +896,7 @@ public actor RenderQueue {
     /// already on disk stay, so a final resumes from them.
     @discardableResult
     public func moveToThisMac(id: UUID) throws -> RenderJob {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
-            throw RenderQueueError.jobNotFound(id)
-        }
+        let idx = try controllableIndex(id: id)
         guard jobs[idx].target == .renderPC else {
             return jobs[idx]
         }
