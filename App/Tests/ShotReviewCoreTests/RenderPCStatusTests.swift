@@ -56,6 +56,17 @@ struct RenderPCShareLocationTests {
         let notSMB = [NetFSShareMounter.Mount(source: "//render-pc/Renders", mountPoint: "/Volumes/X", type: "nfs")]
         #expect(NetFSShareMounter.mountPoint(sharePath: "/Volumes/Renders", shareURL: "smb://render-pc/Renders", in: notSMB) == nil)
     }
+
+    @Test func anAliasMountAtTheConfiguredPathIsFoundInTheTableWithoutTouchingIt() {
+        // Mounted under another name for the server (an IP): no source matches, but something is mounted there.
+        let alias = [NetFSShareMounter.Mount(source: "//me@10.0.0.5/Renders", mountPoint: "/Volumes/Renders", type: "smbfs")]
+        let mounter = NetFSShareMounter(mounts: { alias })
+        #expect(mounter.mountPoint(sharePath: "/Volumes/Renders", shareURL: "smb://render-pc/Renders") == "/Volumes/Renders")
+        // The answer comes from the table only, never from statfs: "/" is a real mount point, but not in this table.
+        let empty = NetFSShareMounter(mounts: { [] })
+        #expect(empty.mountPoint(sharePath: "/", shareURL: "smb://render-pc/Renders") == nil)
+        #expect(NetFSShareMounter(mounts: { alias }).mountPoint(sharePath: "/Volumes/Other", shareURL: "smb://render-pc/Renders") == nil)
+    }
 }
 
 @Suite("Render PC status")

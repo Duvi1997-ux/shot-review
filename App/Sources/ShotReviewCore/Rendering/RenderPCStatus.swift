@@ -37,9 +37,14 @@ extension ShareMounting {
 
 /// Mounts the frames share with NetFS, without any UI: only a login saved in the keychain is used.
 public struct NetFSShareMounter: ShareMounting {
-    public init() {}
+    private let mounts: @Sendable () -> [Mount]
 
-    struct Mount: Equatable {
+    public init() { self.init(mounts: { NetFSShareMounter.currentMounts() }) }
+
+    /// `mounts`: the mounted volumes (a test passes its own table).
+    init(mounts: @escaping @Sendable () -> [Mount]) { self.mounts = mounts }
+
+    struct Mount: Equatable, Sendable {
         /// `f_mntfromname`, for SMB `//user@host/Share`.
         let source: String
         let mountPoint: String
@@ -69,12 +74,15 @@ public struct NetFSShareMounter: ShareMounting {
         return plainHost(sourceHost) == plainHost(host) && decodedShare == share.lowercased()
     }
 
-    /// The configured path when the share is mounted there, else any other SMB mount of the same share.
+    /// The configured path when the share is mounted there, else any other SMB mount of the same share, else
+    /// the configured path when anything is mounted there (the share under another name for the server).
+    /// Answered from the mount table only: `statfs` on a hung SMB mount would block.
     static func mountPoint(sharePath: String, shareURL: String, in mounts: [Mount]) -> String? {
         let wanted = (sharePath as NSString).standardizingPath
         let ours = mounts.filter { $0.type == "smbfs" && sourceMatches($0.source, shareURL: shareURL) }
         if ours.contains(where: { $0.mountPoint == wanted }) { return wanted }
-        return ours.first?.mountPoint
+        if let other = ours.first { return other.mountPoint }
+        return mounts.contains { $0.mountPoint == wanted } ? wanted : nil
     }
 
     /// The mounted volumes, from the kernel's table (no network call).
@@ -92,8 +100,7 @@ public struct NetFSShareMounter: ShareMounting {
     }
 
     public func mountPoint(sharePath: String, shareURL: String) -> String? {
-        if let found = Self.mountPoint(sharePath: sharePath, shareURL: shareURL, in: Self.currentMounts()) { return found }
-        return Self.isMountPoint(sharePath) ? sharePath : nil
+        Self.mountPoint(sharePath: sharePath, shareURL: shareURL, in: mounts())
     }
 
     public func ensureMounted(sharePath: String, shareURL: String) async -> Bool {
