@@ -29,6 +29,9 @@ function compileJob(job) {
     if (root.indexOf("..") >= 0) {
         throw "The setting 'renders_root' must not contain '..'.";
     }
+    if (/[&%^|<>"]/.test(root)) {
+        throw "The setting 'renders_root' must not contain any of these characters: & % ^ | < > \"";
+    }
     if (!DRIVE_PATH.test(root)) {
         throw "The setting 'renders_root' must be a full path that starts with a drive, like D:/Flamenco/renders.";
     }
@@ -46,7 +49,8 @@ function compileJob(job) {
     const task = author.Task("cleanup", "misc");
     task.addCommand(author.Command("exec", {
         exe: "cmd.exe",
-        args: ["/c", "rmdir", "/s", "/q", target],
+        // "if exist" makes a retry harmless when the folder is already gone.
+        args: ["/c", "if", "exist", target, "rmdir", "/s", "/q", target],
     }));
     job.addTask(task);
 }

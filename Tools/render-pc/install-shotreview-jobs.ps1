@@ -64,6 +64,9 @@ try {
             Write-Host "A render is running right now, so I did not restart Flamenco." -ForegroundColor Yellow
             Write-Host "The files are already copied. Double-click this installer again when the render has finished."
         } else {
+            if (-not (Get-ScheduledTask -TaskName 'Flamenco Manager' -ErrorAction SilentlyContinue)) {
+                throw "Can't find the 'Flamenco Manager' start-up task. The files are copied; restart Flamenco Manager by hand, then double-click this file again."
+            }
             Write-Host "Restarting the Flamenco Manager..."
             Stop-ScheduledTask -TaskName 'Flamenco Manager' -ErrorAction SilentlyContinue
             Start-Sleep 2
