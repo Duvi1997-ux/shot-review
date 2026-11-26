@@ -94,13 +94,12 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         switch status.state {
         case .ready:
             return .available
-        case .busy:
+        case .busy where kind == .final:
             // A final waits in line at priority 80; a preview renders here rather than wait.
-            return kind == .final
-                ? .available
-                : .unavailable(notice: "Render PC is busy with another render. Rendering on this Mac.")
+            return .available
         default:
-            return .unavailable(notice: "\(status.detail) Rendering on this Mac.")
+            // The reason only: what to do about it is in Settings → Render On.
+            return .unavailable(notice: "\(status.state.reason) Rendering on this Mac.")
         }
     }
 
@@ -202,7 +201,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         } else if let existing = request.job.remoteJobId {
             client = try await clientWhenReachable(request: request, remoteId: existing, control: control, log: log)
         } else {
-            throw FlamencoError.unreachable("Render PC not reachable.")
+            throw FlamencoError.unreachable(RenderPCState.unreachable.reason)
         }
         // Stops saved earlier go out first (bounded; they never hold up the render). This Shot Review
         // job's own entries are left to `startFresh` (it may want an accepted job back), so it is claimed
@@ -234,6 +233,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             // encode never re-attaches to a job that is gone.
             request.onRemoteJob?(nil, remote.attempt)
         } catch {
+            // The job log keeps the whole story (a refusal's own text never goes into the job's error message).
+            if !(error is CancellationError) { log.append("[shotreview] Ended with: \(String(describing: error))") }
             // Contract with the queue: a failure that isn't a stop leaves no live job on the PC (it is
             // ended, or its stop is saved), and the queue is told so with a nil id.
             if !(error is CancellationError) {
@@ -289,7 +290,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         log: JobLogFile
     ) async throws -> (id: String, attempt: Int) {
         guard let address = RenderPCSettings.normalizedAddress(request.settings.renderPC.address) else {
-            throw FlamencoError.unreachable("Render PC not reachable.")
+            throw FlamencoError.unreachable(RenderPCState.unreachable.reason)
         }
         var notices: [String] = []
         func notice(_ text: String) {
@@ -297,7 +298,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             request.onNotice?(notices.joined(separator: " "))
         }
         if request.film.renderWithUserAddons {
-            notice("Uses your add-ons: the render PC needs the same ones.")
+            notice("This film uses your Blender add-ons. The render PC needs the same add-ons installed.")
         }
 
         var config = request.config
@@ -344,10 +345,10 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         if !packed.missingFiles.isEmpty {
             let names = packed.missingFiles.prefix(2).map { URL(fileURLWithPath: $0).lastPathComponent }
             let count = packed.missingFiles.count
-            let more = count > 2 ? "…" : ""
+            let listed = names.joined(separator: ", ") + (count > 2 ? ", and \(count - 2) more (the log lists them all)" : "")
             notice(count == 1
-                ? "1 file is missing on this Mac: \(names[0])."
-                : "\(count) files are missing on this Mac: \(names.joined(separator: ", "))\(more)")
+                ? "1 file the scene uses wasn't found on this Mac: \(listed). It will be missing in the render."
+                : "\(count) files the scene uses weren't found on this Mac: \(listed). They will be missing in the render.")
         }
 
         // What does the PC already have for this Shot Review job? Only jobs this Mac sent are touched: anyone

@@ -306,12 +306,12 @@ copy frames from the share into the job's normal frames folder; delete the Flame
 Pause and Stop cancel the Flamenco job (frames already copied stay; resume asks only for the missing frames). A PC job
 survives Shot Review quitting or the Mac sleeping: on launch it is re-attached from its saved remote job id. A job
 already on the PC is never failed or cancelled for a local reason: when its film's drive is out of reach it waits
-("Waiting for the project drive") and re-attaches once the drive is back. Stops and tidies that couldn't reach the PC
+("Waiting for the project drive to reconnect") and re-attaches once the drive is back. Stops and tidies that couldn't reach the PC
 are saved and sent at launch and after every render PC check that finds the PC.
 
 **Job fields**: `renderedOn` (`this-mac` / `render-pc`; jobs saved before this decode as `this-mac`), `stage` (short
 text for the Renders list, e.g. "Sending scene 45%", "Waiting in line on the render PC", "Copying frames",
-"Reconnecting…", "Waiting for the project drive")
+"Reconnecting…", "Waiting for the project drive to reconnect")
 and `notice` (why a job ran on this Mac, or another heads-up). `shot_status` carries `renderPC: {state, detail}`; jobs
 in `shot_preview`, `shot_render` and `shot_job` results carry `renderedOn`, `stage`, `notice`.
 

@@ -207,11 +207,11 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
                 ? "Blender render exited with status \(code)."
                 : "Blender render exited with status \(code): \(detail)"
         case .remoteCancelled:
-            "This render was cancelled on the render PC."
+            "This render was stopped on the render PC. Press Retry to start it again."
         case .remoteFramesMissing(let count):
-            "The render PC finished, but \(count == 1 ? "1 frame" : "\(count) frames") didn't reach this Mac. Frames that arrived are kept. Press Retry to try again."
+            "The render PC finished, but \(count == 1 ? "1 frame" : "\(count) frames") didn't reach this Mac. Frames that arrived are kept. Press Retry to render the missing ones again."
         case .uploadInterrupted:
-            "Lost the render PC while sending the scene. Resume to continue."
+            "Lost the connection to the render PC while sending the scene. Press Retry to send it again."
         case .renderPCNeedsApp:
             "Open Shot Review to stop a render PC job."
         case .renderPCFailed:

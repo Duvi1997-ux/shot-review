@@ -922,7 +922,7 @@ struct RenderPCLanesTests {
         #expect(await waitUntil { await fx.status(local.id) == .failed })
         #expect(await fx.queue.getJob(id: local.id)?.errorMessage == "Film not found for job.")
 
-        #expect(await waitUntil { await fx.queue.getJob(id: waiting.id)?.stage == "Waiting for the project drive" })
+        #expect(await waitUntil { await fx.queue.getJob(id: waiting.id)?.stage == "Waiting for the project drive to reconnect" })
         try await Task.sleep(for: .seconds(1))
         let held = try #require(await fx.queue.getJob(id: waiting.id))
         #expect(held.status == .queued)
@@ -958,7 +958,7 @@ struct RenderPCLanesTests {
         #expect(await waitUntil {
             let a = await fx.queue.getJob(id: waiting.id)?.stage
             let b = await fx.queue.getJob(id: moving.id)?.stage
-            return a == "Waiting for the project drive" && b == "Waiting for the project drive"
+            return a == "Waiting for the project drive to reconnect" && b == "Waiting for the project drive to reconnect"
         })
 
         _ = try await fx.queue.cancelJob(id: waiting.id)
@@ -1211,7 +1211,7 @@ struct RenderPCLanesTests {
 
         let job = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
         #expect(await waitUntil { pc.isActive(job.id) })
-        pc.request(job.id)?.onNotice?("Uses your add-ons: the render PC needs the same ones.")
+        pc.request(job.id)?.onNotice?("This film uses your Blender add-ons. The render PC needs the same add-ons installed.")
         pc.request(job.id)?.onStage?("Copying frames")
         #expect(await waitUntil { await fx.queue.getJob(id: job.id)?.stage == "Copying frames" })
         #expect(await fx.queue.getJob(id: job.id)?.notice != nil)

@@ -21,14 +21,14 @@ Open a finished video (`.mp4`, `.mov`, `.m4v`) the same way, or let Claude open 
 
 Shot Review can send renders to the office render PC (a Windows machine running Flamenco) instead of this Mac. You watch them in the Renders list like any other render: progress bar, frames, time left, Pause and Stop. Use it for finals, or for previews too.
 
-**One-time setup:** copy `Install Shot Review Jobs.cmd` to the render PC and double-click it. You can find the file in Shot Review under **Settings → Render On → Show Setup File**. Then press **Check Again**. The Render PC line should say Ready.
+**One-time setup:** in Shot Review, open **Settings → Render On** and press **Show Setup Folder**. Copy the four selected files together to the render PC and double-click `Install Shot Review Jobs.cmd` there. Then press **Check Again**. The Render PC line should say Ready to render.
 
 **Settings → Render On:**
 - **Preview renders** and **Final renders**: choose This Mac or Render PC for each. Previews start on This Mac, finals on the Render PC.
 - **Address**: where Flamenco runs, `http://render-pc:8080` by default.
-- **Frames share**: the render PC's Renders folder as it shows up on this Mac, `/Volumes/Renders` by default. Press **Connect** if it isn't mounted.
+- **Frames share**: the render PC's Renders folder as it shows up on this Mac, a folder under `/Volumes` (`/Volumes/Renders` by default). Press **Connect** if it isn't mounted. Connect and the automatic mount look for the share on the computer the Address names (`smb://<that host>/Renders`).
 
-**If the render PC can't be reached** (off, asleep, no network, not set up, share not mounted), the render runs on this Mac instead and the job says why. Once a render has started on the PC it stays there, and if you'd rather not wait for it, press **Render on This Mac Instead**.
+**If the render PC can't be used** (off, asleep, no network, not set up, share not mounted), the render runs on this Mac instead and the job says why. A final waits in line when the PC is busy with another render. Once a render has started on the PC it stays there, and if you'd rather not wait for it, press **Render on This Mac Instead**.
 
 **A render on the PC keeps going** when this Mac sleeps or you quit Shot Review. Open Shot Review again and the job picks up where it is. If the network drops, the job shows "Reconnecting…" and carries on when it's back.
 

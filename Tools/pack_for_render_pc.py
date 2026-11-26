@@ -410,7 +410,8 @@ class Manager:
     def post_json(self, path: str, payload: Any) -> Any:
         status, data = self.request("POST", path, json_body=payload)
         if not 200 <= status < 300:
-            raise PackError(f"Render PC answered {status} to {path}: {_short(data)}")
+            print(f"Render PC answered {status} to {path}: {_short(data)}", flush=True)
+            raise PackError(f"The render PC sent an error ({status}). Details are in the job log.")
         return json.loads(data) if data.strip() else {}
 
 
@@ -494,7 +495,8 @@ def _upload_one(manager: Manager, spec: dict[str, Any], local: Path, progress: P
         return False
     if status == 417:
         raise PackError(f"{local} changed while uploading; try again")
-    raise PackError(f"Render PC answered {status} to the upload of {spec['path']}: {_short(data)}")
+    print(f"Render PC answered {status} to the upload of {spec['path']}: {_short(data)}", flush=True)
+    raise PackError(f"The render PC sent an error ({status}). Details are in the job log.")
 
 
 # --- Command line -------------------------------------------------------------
@@ -526,7 +528,8 @@ def run(args: argparse.Namespace) -> None:
     if not project.is_dir():
         raise PackError(f"Can't find the film folder {project}")
     if not args.bat_wheel.is_file():
-        raise PackError(f"Can't find the BAT wheel {args.bat_wheel}")
+        print(f"Can't find the BAT wheel {args.bat_wheel}", flush=True)
+        raise PackError("Shot Review's file-sending tool is missing. Reinstall Shot Review.")
 
     # BAT's rewritten .blend copies (about the size of the scene) are deleted however this run ends.
     record = RewriteRecord()

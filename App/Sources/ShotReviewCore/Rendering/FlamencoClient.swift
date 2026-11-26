@@ -13,9 +13,10 @@ public enum FlamencoError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .unreachable(let message): return message
-        case .notFound: return "The Render PC does not know that job."
-        case .server(let status, let message):
-            return message.isEmpty ? "Render PC error (\(status))." : "Render PC error (\(status)): \(message)"
+        case .notFound: return "The render PC no longer has this job. Press Retry to send it again."
+        case .server(let status, _):
+            // The PC's own text stays out of what the app and Claude show; it is in the job log.
+            return "The render PC sent an error (\(status)). Details are in the job log."
         }
     }
 }
@@ -297,7 +298,7 @@ public struct FlamencoClient: FlamencoAPI {
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
-            throw FlamencoError.server(status: 200, message: "Unexpected answer from the Render PC.")
+            throw FlamencoError.server(status: 200, message: "The render PC sent an answer Shot Review can't read.")
         }
     }
 
@@ -317,10 +318,10 @@ public struct FlamencoClient: FlamencoAPI {
         do {
             (data, response) = try await session.data(for: request, delegate: SameHostRedirects())
         } catch let error as URLError where error.code != .cancelled {
-            throw FlamencoError.unreachable("Render PC not reachable.")
+            throw FlamencoError.unreachable(RenderPCState.unreachable.reason)
         }
         guard let http = response as? HTTPURLResponse else {
-            throw FlamencoError.unreachable("Render PC not reachable.")
+            throw FlamencoError.unreachable(RenderPCState.unreachable.reason)
         }
         switch http.statusCode {
         case 200..<300: return (data, http.statusCode)

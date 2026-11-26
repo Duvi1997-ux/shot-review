@@ -41,9 +41,10 @@ public extension RenderPCState {
 
 public enum RenderPCPresentation {
     /// Shown when this build's hub has no render PC lane.
-    public static let unavailableText = "Not available in this build."
+    public static let unavailableText = "Render PC isn't available in this version of Shot Review."
     public static let checkingText = "Checking the render PC…"
-    public static let fallbackFooter = "If the render PC can't be reached, the job renders on this Mac and tells you."
+    public static let fallbackFooter =
+        "If the render PC can't be used, the job renders on this Mac and tells you. A final waits in line when the PC is busy."
     public static let finalSheetCaption =
         "Fast EEVEE finals are usually quicker on this Mac. Cycles finals are quicker on the render PC."
 

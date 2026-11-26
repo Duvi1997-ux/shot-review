@@ -18,7 +18,40 @@ public struct RenderPCStatus: Codable, Equatable, Sendable {
         self.detail = detail
     }
 
-    static let unreachable = RenderPCStatus(state: .unreachable, detail: "Render PC not reachable.")
+    /// The status for `state` with its own text: what is wrong, then what to do (or just "Ready to render.").
+    public init(_ state: RenderPCState) {
+        self.init(state: state, detail: state.nextStep.map { "\(state.reason) \($0)" } ?? state.reason)
+    }
+
+    static let unreachable = RenderPCStatus(.unreachable)
+}
+
+public extension RenderPCState {
+    /// One short sentence: what is wrong (the first half of `RenderPCStatus.detail`, and of a fallback notice).
+    var reason: String {
+        switch self {
+        case .ready: "Ready to render."
+        case .busy: "The render PC is busy with another render."
+        case .unreachable: "Can't reach the render PC."
+        case .workerAsleep: "The render PC can't take renders yet."
+        case .needsSetup: "The render PC needs a one-time setup."
+        case .shamanOff: "File sharing is off in Flamenco on the render PC."
+        case .shareNotConnected: "This Mac isn't connected to the render PC's Renders folder."
+        }
+    }
+
+    /// What to do about it; nil when there is nothing to do.
+    var nextStep: String? {
+        switch self {
+        case .ready: nil
+        case .busy: "Finals wait in line there; previews render on this Mac."
+        case .unreachable: "Check that it's on and that Tailscale is running on both computers."
+        case .workerAsleep: "Start Flamenco on it, then press Check Again."
+        case .needsSetup: "Copy the setup folder to it and double-click Install Shot Review Jobs."
+        case .shamanOff: "Turn on file sharing in Flamenco's settings there, then press Check Again."
+        case .shareNotConnected: "Press Connect."
+        }
+    }
 }
 
 // MARK: - Share mounting
@@ -195,18 +228,18 @@ public struct RenderPCChecker: Sendable {
         }
         let workers = try await client.workers()
         guard workers.contains(where: { $0.status == "awake" }) else {
-            return (RenderPCStatus(state: .workerAsleep, detail: "The render PC's worker isn't running."), [])
+            return (RenderPCStatus(.workerAsleep), [])
         }
         let types = try await client.jobTypes()
         guard let render = types.first(where: { $0.name == FlamencoRenderExecutor.renderJobType }),
               render.scriptVersion == FlamencoRenderExecutor.jobScriptVersion else {
-            return (RenderPCStatus(state: .needsSetup, detail: "The render PC needs its one-time setup."), [])
+            return (RenderPCStatus(.needsSetup), [])
         }
         guard try await client.shamanEnabled() else {
-            return (RenderPCStatus(state: .shamanOff, detail: "Shaman storage is off on the render PC. Turn it on in the Flamenco Manager's settings."), [])
+            return (RenderPCStatus(.shamanOff), [])
         }
         guard await mounter.ensureMounted(sharePath: settings.sharePath, shareURL: settings.effectiveShareURL) else {
-            return (RenderPCStatus(state: .shareNotConnected, detail: "The Renders share isn't connected."), [])
+            return (RenderPCStatus(.shareNotConnected), [])
         }
         let jobs = try await client.jobs()
         let finishedCleanups = jobs.filter(FlamencoRenderExecutor.isFinishedCleanupOfOurs).map(\.id)
@@ -215,12 +248,8 @@ public struct RenderPCChecker: Sendable {
                 && job.metadata?["submitter"] != FlamencoRenderExecutor.submitter
         }
         if foreignWork {
-            return (RenderPCStatus(state: .busy, detail: "Render PC is busy with another render."), finishedCleanups)
+            return (RenderPCStatus(.busy), finishedCleanups)
         }
-        let ready = RenderPCStatus(
-            state: .ready,
-            detail: "Ready. The worker is awake and the job script is up to date."
-        )
-        return (ready, finishedCleanups)
+        return (RenderPCStatus(.ready), finishedCleanups)
     }
 }

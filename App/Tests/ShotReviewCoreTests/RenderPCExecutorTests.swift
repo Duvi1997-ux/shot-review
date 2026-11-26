@@ -943,9 +943,9 @@ struct RenderPCExecutorTests {
 
         try await f.run(f.request(.final))
 
-        #expect(f.recorder.notices.first == "Uses your add-ons: the render PC needs the same ones.")
+        #expect(f.recorder.notices.first == "This film uses your Blender add-ons. The render PC needs the same add-ons installed.")
         #expect(f.recorder.notices.last ==
-            "Uses your add-ons: the render PC needs the same ones. 3 files are missing on this Mac: wood.png, metal.png…")
+            "This film uses your Blender add-ons. The render PC needs the same add-ons installed. 3 files the scene uses weren't found on this Mac: wood.png, metal.png, and 1 more (the log lists them all). They will be missing in the render.")
         #expect(f.fake.submissions.first?.settings["factory_startup"] == .bool(false))
     }
 
@@ -1528,7 +1528,7 @@ struct RenderPCExecutorTests {
         let request = f.request(.final, remoteJobId: "job-7", remoteAttempt: 2)
         let runner = Task { try await f.run(request) }
 
-        #expect(await eventually { f.recorder.stages.contains("Waiting for the project drive") })
+        #expect(await eventually { f.recorder.stages.contains("Waiting for the project drive to reconnect") })
         #expect(f.fake.deleted.isEmpty)
         #expect(f.fake.statusChanges.isEmpty)
 
@@ -2306,7 +2306,7 @@ struct RenderPCExecutorTests {
         try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: .seconds(1)))
 
         #expect(f.hasLocal(1) && f.hasLocal(2))
-        #expect(f.recorder.stages.contains("Waiting for the project drive"))
+        #expect(f.recorder.stages.contains("Waiting for the project drive to reconnect"))
     }
 
     @Test func alternatingUsableAndUnreachablePassesStillEndAJobWithMissingFrames() async throws {

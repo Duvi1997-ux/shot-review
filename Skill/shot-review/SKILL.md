@@ -105,8 +105,8 @@ Each note payload carries `videoContext[noteId]` = `{videoPath, videoFrame, time
 
 Jobs from `shot_preview` and `shot_render` may run on the office render PC (Flamenco) instead of this Mac, depending on Duvan's Settings → Render On.
 
-- Each job carries `renderedOn` (`this-mac` or `render-pc`), a short `stage` ("Sending scene 45%", "Waiting in line on the render PC", "Copying frames", "Reconnecting…", "Waiting for the project drive") and a `notice` (why it fell back to this Mac, or a heads-up). Read them before telling Duvan where a render ran.
-- `shot_status` returns `renderPC: {state, detail}`. When a job ran locally although the PC was meant, this says why (not reachable, worker asleep, needs one-time setup, frames share not connected).
+- Each job carries `renderedOn` (`this-mac` or `render-pc`), a short `stage` ("Sending scene 45%", "Waiting in line on the render PC", "Copying frames", "Reconnecting…", "Waiting for the project drive to reconnect") and a `notice` (why it fell back to this Mac, or a heads-up). Read them before telling Duvan where a render ran.
+- `shot_status` returns `renderPC: {state, detail}`. When a job ran locally although the PC was meant, this says why (can't reach the PC, Flamenco not ready, needs its one-time setup, Renders folder not connected). A failed PC job's `errorMessage` is fixed text; the PC's own words are in `renderPCLogExcerpt`.
 - A PC render keeps going if Shot Review quits or the Mac sleeps; `shot_job` still reports it after a relaunch.
 - Guardrail: never more than one final per machine, and only when Duvan asks.
 

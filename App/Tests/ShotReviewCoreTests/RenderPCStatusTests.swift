@@ -80,7 +80,7 @@ struct RenderPCStatusTests {
         let fake = healthyPC()
         fake.versionError = FlamencoError.unreachable("Render PC not reachable.")
         let status = await checker(fake).status(settings: RenderPCSettings())
-        #expect(status == RenderPCStatus(state: .unreachable, detail: "Render PC not reachable."))
+        #expect(status == RenderPCStatus(state: .unreachable, detail: "Can't reach the render PC. Check that it's on and that Tailscale is running on both computers."))
         #expect(!fake.calls.contains("workers"))
     }
 
@@ -88,7 +88,7 @@ struct RenderPCStatusTests {
         let fake = healthyPC()
         fake.workerList = [FlamencoWorker(id: "w1", name: "render-pc", status: "asleep")]
         let status = await checker(fake).status(settings: RenderPCSettings())
-        #expect(status == RenderPCStatus(state: .workerAsleep, detail: "The render PC's worker isn't running."))
+        #expect(status == RenderPCStatus(state: .workerAsleep, detail: "The render PC can't take renders yet. Start Flamenco on it, then press Check Again."))
     }
 
     @Test func needsSetupWhenTheJobTypeIsMissingOrOld() async {
@@ -98,7 +98,7 @@ struct RenderPCStatusTests {
         old.types = [FlamencoJobType(name: "shotreview-render", scriptVersion: FlamencoRenderExecutor.jobScriptVersion + 1)]
         for fake in [missing, old] {
             let status = await checker(fake).status(settings: RenderPCSettings())
-            #expect(status == RenderPCStatus(state: .needsSetup, detail: "The render PC needs its one-time setup."))
+            #expect(status == RenderPCStatus(state: .needsSetup, detail: "The render PC needs a one-time setup. Copy the setup folder to it and double-click Install Shot Review Jobs."))
         }
     }
 
@@ -113,7 +113,7 @@ struct RenderPCStatusTests {
     @Test func shareNotConnectedWhenTheMountFails() async {
         let fake = healthyPC()
         let status = await checker(fake, mounted: false).status(settings: RenderPCSettings())
-        #expect(status == RenderPCStatus(state: .shareNotConnected, detail: "The Renders share isn't connected."))
+        #expect(status == RenderPCStatus(state: .shareNotConnected, detail: "This Mac isn't connected to the render PC's Renders folder. Press Connect."))
     }
 
     @Test func busyWhenSomeoneElsesJobIsActiveOrQueued() async {
@@ -123,7 +123,7 @@ struct RenderPCStatusTests {
             FlamencoJob(id: "theirs", name: "y", status: "queued", type: "simple-blender-render", metadata: nil),
         ]
         let status = await checker(fake).status(settings: RenderPCSettings())
-        #expect(status == RenderPCStatus(state: .busy, detail: "Render PC is busy with another render."))
+        #expect(status == RenderPCStatus(state: .busy, detail: "The render PC is busy with another render. Finals wait in line there; previews render on this Mac."))
     }
 
     @Test func readyWhenEverythingPasses() async {
@@ -142,13 +142,13 @@ struct RenderPCStatusTests {
         let executor = FlamencoRenderExecutor(packer: FakePacker(), checker: checker(fake))
         #expect(await executor.availability(kind: .final, settings: AppSettings()) == .available)
         #expect(await executor.availability(kind: .preview, settings: AppSettings())
-            == .unavailable(notice: "Render PC is busy with another render. Rendering on this Mac."))
+            == .unavailable(notice: "The render PC is busy with another render. Rendering on this Mac."))
 
         let asleep = healthyPC()
         asleep.workerList = []
         let sleepy = FlamencoRenderExecutor(packer: FakePacker(), checker: checker(asleep))
         #expect(await sleepy.availability(kind: .final, settings: AppSettings())
-            == .unavailable(notice: "The render PC's worker isn't running. Rendering on this Mac."))
+            == .unavailable(notice: "The render PC can't take renders yet. Rendering on this Mac."))
     }
 
     @Test func aCheckThatHangsGivesUpAtTheLimit() async {

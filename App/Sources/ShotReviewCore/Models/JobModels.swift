@@ -45,7 +45,7 @@ public enum RenderStage {
     public static let waitingInLine = "Waiting in line on the render PC"
     public static let starting = "Starting on the render PC"
     public static let copyingFrames = "Copying frames"
-    public static let waitingForDrive = "Waiting for the project drive"
+    public static let waitingForDrive = "Waiting for the project drive to reconnect"
 
     public static func sendingScene(percent: Int) -> String {
         "Sending scene \(percent)%"
