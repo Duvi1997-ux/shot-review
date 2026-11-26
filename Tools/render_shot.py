@@ -99,11 +99,22 @@ def blender_version_problem(
     return None, None
 
 
+def devices_to_use(platform: str, backend: str, devices: list[tuple[str, str]]) -> list[str]:
+    """Names of the (name, type) devices to turn on for `backend`.
+
+    On the Mac every device Blender lists for Metal is used, as Shot Review always did (the CPU
+    included). Elsewhere (the render PC) only devices of the backend type: the GPU alone.
+    """
+    if platform == "darwin":
+        return [name for name, _ in devices]
+    return [name for name, kind in devices if kind == backend]
+
+
 def configure_cycles_gpu(scene: Any) -> bool:
     """Enable GPU rendering for Cycles (required under --factory-startup).
 
-    Tries each backend for this platform and enables only the devices of the backend
-    that works (CPU off). Returns True on GPU, False after falling back to CPU.
+    Tries each backend for this platform and turns on the devices `devices_to_use` picks.
+    Returns True on GPU, False after falling back to CPU.
     """
     try:
         prefs = bpy.context.preferences.addons["cycles"].preferences
@@ -113,9 +124,11 @@ def configure_cycles_gpu(scene: Any) -> bool:
                 prefs.get_devices()
             except Exception:
                 continue
+            listed = list(prefs.devices)
+            wanted = set(devices_to_use(sys.platform, backend, [(d.name, d.type) for d in listed]))
             chosen = []
-            for device in prefs.devices:
-                device.use = device.type == backend
+            for device in listed:
+                device.use = device.name in wanted
                 if device.use:
                     chosen.append(device.name)
             if chosen:
@@ -303,7 +316,27 @@ def run_from_config(config: dict[str, Any], frames: list[tuple[int, int]] | None
         render_animation(scene)
 
 
+def error_line(exc: BaseException) -> str:
+    """One line for `[shotreview] error:` (the app shows it as the reason the render failed)."""
+    text = " ".join(str(exc).split())
+    if isinstance(exc, ValueError) and text:
+        return text
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def main(argv: list[str] | None = None) -> None:
+    """Any failure ends Blender with exit code 1 and one `[shotreview] error:` line, so a render that
+    never wrote a frame can't count as finished. `sys.exit` calls (3: Blender version) pass through."""
+    try:
+        run_main(argv)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 (every failure becomes one readable line)
+        print(f"[shotreview] error: {error_line(exc)}", flush=True)
+        sys.exit(1)
+
+
+def run_main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     config_path = Path(args.config)
     config = json.loads(config_path.read_text(encoding="utf-8"))

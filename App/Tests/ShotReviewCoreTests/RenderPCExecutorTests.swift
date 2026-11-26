@@ -1518,4 +1518,19 @@ struct RenderPCExecutorTests {
         #expect(saved.first?.folder == "\(offline.uuid)-2")
         #expect(offline.fake.deleted.isEmpty)
     }
+
+    // I1
+
+    @Test func completedJobOnMountedShareWithNoFolderFails() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        // The script stopped before writing anything, yet the job completed; the share is there.
+        f.fake.jobPoll = { _ in "completed" }
+
+        #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.remoteFramesMissing(3).localizedDescription)
+        #expect(f.fake.deleted.contains("job-1"))
+        #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
+        #expect(!f.recorder.stages.contains("Reconnecting…"))
+        #expect(f.fake.jobPolls > 10)  // it looked again before deciding
+    }
 }

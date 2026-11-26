@@ -154,6 +154,14 @@ class RenderShotTests(unittest.TestCase):
         self.assertEqual(self.rs.pick_gpu_backends("darwin"), ["METAL"])
         self.assertEqual(self.rs.pick_gpu_backends("win32"), ["OPTIX", "CUDA"])
 
+    def test_mac_uses_every_metal_listed_device_as_before(self) -> None:
+        devices = [("Apple M3 Max (GPU)", "METAL"), ("Apple M3 Max (CPU)", "CPU")]
+        self.assertEqual(self.rs.devices_to_use("darwin", "METAL", devices), ["Apple M3 Max (GPU)", "Apple M3 Max (CPU)"])
+
+    def test_render_pc_uses_only_the_backend_devices(self) -> None:
+        devices = [("RTX 3090", "OPTIX"), ("Ryzen 9", "CPU")]
+        self.assertEqual(self.rs.devices_to_use("win32", "OPTIX", devices), ["RTX 3090"])
+
     def test_version_error_on_minor_mismatch(self) -> None:
         error, warning = self.rs.blender_version_problem("5.3.0", (5, 2, 0))
         self.assertEqual(error, "Render PC has Blender 5.2, this Mac has 5.3.")
@@ -163,6 +171,66 @@ class RenderShotTests(unittest.TestCase):
         error, warning = self.rs.blender_version_problem("5.3.0", (5, 3, 1))
         self.assertIsNone(error)
         self.assertIsNotNone(warning)
+
+    def _run_main_with(self, config: dict, run_error: BaseException | None = None) -> tuple[int | None, str]:
+        """Runs render_shot.main with a stub bpy; returns (exit code or None, printed text)."""
+        import contextlib
+        import io
+        import json as _json
+
+        bpy = sys.modules["bpy"]
+        bpy.app = types.SimpleNamespace(version=(5, 3, 0))
+        bpy.context = types.SimpleNamespace(preferences=types.SimpleNamespace(addons={}))
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(_json.dumps(config), encoding="utf-8")
+            out = io.StringIO()
+            code: int | None = None
+
+            def fake_run(cfg, frames=None):
+                if run_error is not None:
+                    raise run_error
+
+            with mock.patch.object(self.rs, "run_from_config", side_effect=fake_run), contextlib.redirect_stdout(out):
+                try:
+                    self.rs.main(["blender", "--", "--config", str(config_path)])
+                except SystemExit as exc:
+                    code = exc.code
+        return code, out.getvalue()
+
+    def test_any_failure_prints_one_error_line_and_exits_1(self) -> None:
+        code, text = self._run_main_with(
+            {"mode": "final"}, run_error=ValueError("Scene not found in .blend file: 'Nope'\nmore detail")
+        )
+        self.assertEqual(code, 1)
+        errors = [line for line in text.splitlines() if line.startswith("[shotreview] error:")]
+        self.assertEqual(errors, ["[shotreview] error: Scene not found in .blend file: 'Nope' more detail"])
+
+    def test_non_value_errors_name_their_type(self) -> None:
+        code, text = self._run_main_with({"mode": "final"}, run_error=KeyError("frameStart"))
+        self.assertEqual(code, 1)
+        self.assertIn("[shotreview] error: KeyError: 'frameStart'", text)
+
+    def test_unreadable_config_is_an_error_line(self) -> None:
+        import contextlib
+        import io
+
+        sys.modules["bpy"].app = types.SimpleNamespace(version=(5, 3, 0))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            self.rs.main(["blender", "--", "--config", "/nonexistent/shotreview-config.json"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertTrue(out.getvalue().startswith("[shotreview] error: "))
+
+    def test_version_mismatch_keeps_exit_code_3(self) -> None:
+        code, text = self._run_main_with({"mode": "final", "expectBlender": "5.2.0"})
+        self.assertEqual(code, 3)
+        self.assertEqual(text.count("[shotreview] error:"), 1)
+
+    def test_success_exits_normally(self) -> None:
+        code, text = self._run_main_with({"mode": "final"})
+        self.assertIsNone(code)
+        self.assertNotIn("error:", text)
 
     def test_no_expectation_no_check(self) -> None:
         self.assertEqual(self.rs.blender_version_problem(None, (5, 2, 0)), (None, None))

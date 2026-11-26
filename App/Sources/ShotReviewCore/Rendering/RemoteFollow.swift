@@ -5,7 +5,8 @@ import os
 
 final class RemoteFollow {
     private enum Step { case finished, wait, reconnect }
-    private enum Pass { case done, pending, unreachable }
+    /// `folderMissing`: the share is there but the job's frames folder isn't (after the work is done).
+    private enum Pass { case done, pending, unreachable, folderMissing }
 
     private let executor: FlamencoRenderExecutor
     private let client: any FlamencoAPI
@@ -110,14 +111,28 @@ final class RemoteFollow {
             try await endRemotely()
             throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
         case "completed":
+            let present: Set<Int>
             switch await copyPass(taskDone: true) {
             case .unreachable: return .reconnect
             case .pending:
                 setStage("Copying frames")
                 return .wait
-            case .done: break
+            case .folderMissing:
+                // The share is mounted but the job never made its folder (the script stopped before
+                // rendering). Look again a few times (listings lag), then it's a failure, not "Reconnecting…".
+                if missingRechecks < Self.maxMissingRechecks {
+                    missingRechecks += 1
+                    setStage("Copying frames")
+                    return .wait
+                }
+                present = FlamencoRenderExecutor.localFrames(in: localDir)
+                let missing = FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
+                log.append("[shotreview] The render PC finished without writing any frames.")
+                await tidy(removeFrames: false)
+                throw RenderQueueError.remoteFramesMissing(missing)
+            case .done:
+                present = FlamencoRenderExecutor.localFrames(in: localDir)
             }
-            let present = FlamencoRenderExecutor.localFrames(in: localDir)
             let missing = FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
             if missing == 0 {
                 await tidy()
@@ -138,6 +153,7 @@ final class RemoteFollow {
             setStage(tasks.contains { $0.status == "active" } ? nil : "Waiting in line on the render PC")
             await readLogs(of: tasks)
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
+            // A missing folder while the job isn't marked completed yet: wait for the job's verdict.
             return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
         }
     }
@@ -294,7 +310,8 @@ final class RemoteFollow {
         case .value(let value?): files = value
         case .value(nil):
             // No folder yet: nothing rendered so far. Once the work is done it must be there.
-            if taskDone { return .unreachable }
+            // (`listPNGs` throws `ShareMissing` when the share itself isn't mounted.)
+            if taskDone { return .folderMissing }
             files = [:]
         case .failure(let error):
             if error is FileShareAccess.ShareMissing { await remount() }
