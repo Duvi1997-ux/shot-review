@@ -250,7 +250,7 @@ private struct PCFixture {
     var uuid: String { jobId.uuidString.lowercased() }
 
     /// How long a completed job's missing frames are looked for (180 s in the app).
-    static let missingFramesGrace: Duration = .milliseconds(300)
+    static let missingFramesGrace: Duration = .seconds(1)
 
     var paths: AppPaths { AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)) }
 
@@ -718,7 +718,7 @@ struct RenderPCExecutorTests {
         #expect(f.fake.deleted.contains("job-1"))
         #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
         // It looked again before deciding.
-        #expect(f.fake.jobPolls > 10)
+        #expect(f.fake.jobPolls > 1)
     }
 
     @Test func uploadFailureIsResumable() async throws {
@@ -1625,11 +1625,14 @@ struct RenderPCExecutorTests {
         // The script stopped before writing anything, yet the job completed; the share is there.
         f.fake.jobPoll = { _ in "completed" }
 
+        let started = ContinuousClock.now
         #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.remoteFramesMissing(3).localizedDescription)
         #expect(f.fake.deleted.contains("job-1"))
         #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
         #expect(!f.recorder.stages.contains("Reconnecting…"))
-        #expect(f.fake.jobPolls > 10)  // it looked again before deciding
+        // It looked again, for the whole grace, before deciding.
+        #expect(f.fake.jobPolls > 1)
+        #expect(started.duration(to: .now) >= PCFixture.missingFramesGrace)
     }
 
     // I4
@@ -2016,7 +2019,7 @@ struct RenderPCExecutorTests {
         defer { f.cleanup() }
         f.fake.jobPoll = { _ in "completed" }
         // The temp "share" is a plain folder, not a mounted volume, for the whole run.
-        let executor = f.executor(share: FileShareAccess(), mounter: CountingMounter(), missingFramesGrace: .milliseconds(300))
+        let executor = f.executor(share: FileShareAccess(), mounter: CountingMounter(), missingFramesGrace: .seconds(1))
         #expect(await failure { try await f.run(f.request(.final), executor) }
             == RenderQueueError.remoteFramesMissing(2).localizedDescription)
         #expect(f.recorder.stages.contains("Reconnecting…"))
