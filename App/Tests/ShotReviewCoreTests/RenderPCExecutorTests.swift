@@ -1896,4 +1896,50 @@ struct RenderPCExecutorTests {
         #expect((1...4).allSatisfy(f.hasLocal))
         #expect(share.openedTooEarly.isEmpty)
     }
+
+    @Test func queuedOnAnIdlePCSaysStartingNotWaitingInLine() async throws {
+        // Nothing else on the Manager: the worker just hasn't picked the job up yet.
+        let idle = try PCFixture(frames: 1...1)
+        defer { idle.cleanup() }
+        idle.fake.listSubmitted = true
+        idle.fake.submittedStatus = "queued"
+        idle.fake.jobList = [FlamencoJob(id: "old", name: "o", status: "completed", type: "simple-blender-render")]
+        idle.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 3 ? "queued" : "active")] }
+        idle.fake.jobPoll = { n in
+            if n == 3 { idle.writeRemote(1) }
+            return n < 5 ? (n < 3 ? "queued" : "active") : "completed"
+        }
+        try await idle.run(idle.request(.final))
+        #expect(idle.recorder.stages.contains("Starting on the render PC"))
+        #expect(!idle.recorder.stages.contains("Waiting in line on the render PC"))
+
+        // Someone else's job is rendering: ours really waits in line.
+        let busy = try PCFixture(frames: 1...1)
+        defer { busy.cleanup() }
+        busy.fake.listSubmitted = true
+        busy.fake.submittedStatus = "queued"
+        busy.fake.jobList = [FlamencoJob(id: "theirs", name: "t", status: "active", type: "simple-blender-render")]
+        busy.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 3 ? "queued" : "active")] }
+        busy.fake.jobPoll = { n in
+            if n == 3 { busy.writeRemote(1) }
+            return n < 5 ? (n < 3 ? "queued" : "active") : "completed"
+        }
+        try await busy.run(busy.request(.final))
+        #expect(busy.recorder.stages.contains("Waiting in line on the render PC"))
+        #expect(!busy.recorder.stages.contains("Starting on the render PC"))
+
+        // The job list can't be read: "Starting".
+        let unknown = try PCFixture(frames: 1...1)
+        defer { unknown.cleanup() }
+        unknown.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 3 ? "queued" : "active")] }
+        unknown.fake.jobPoll = { n in
+            if n == 2 { unknown.fake.jobsError = FlamencoError.server(status: 500, message: "x") }
+            if n == 3 { unknown.writeRemote(1) }
+            if n == 4 { unknown.fake.jobsError = nil }
+            return n < 5 ? (n < 3 ? "queued" : "active") : "completed"
+        }
+        try await unknown.run(unknown.request(.final))
+        #expect(unknown.recorder.stages.contains("Starting on the render PC"))
+        #expect(!unknown.recorder.stages.contains("Waiting in line on the render PC"))
+    }
 }

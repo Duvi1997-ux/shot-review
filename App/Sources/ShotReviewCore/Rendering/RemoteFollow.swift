@@ -186,13 +186,30 @@ final class RemoteFollow {
             throw RenderQueueError.remoteFramesMissing(missing)
         default:
             guard case .value(let tasks) = await fetchTasks() else { return .reconnect }
-            setStage(tasks.contains { $0.status == "active" } ? nil : "Waiting in line on the render PC")
+            if tasks.contains(where: { $0.status == "active" }) {
+                setStage(nil)
+            } else {
+                setStage(await anotherJobIsAhead() ? Self.waitingInLineStage : Self.startingStage)
+            }
             noteFinishedSteps(of: tasks)
             await readLogs(of: tasks)
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
             // A missing folder while the job isn't marked completed yet: wait for the job's verdict.
             return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
         }
+    }
+
+    static let waitingInLineStage = "Waiting in line on the render PC"
+    static let startingStage = "Starting on the render PC"
+
+    /// While our task waits: is the PC busy with another job (rendering or queued)? The worker takes a
+    /// few seconds to pick up a job on an idle PC, which is "Starting", not "Waiting in line". Unknown is "Starting".
+    private func anotherJobIsAhead() async -> Bool {
+        let client = self.client
+        let remoteId = self.remoteId
+        guard case .value(let jobs) = await RenderPCAsync.race(timeout: executor.listTimeout, { try await client.jobs() })
+        else { return false }
+        return jobs.contains { $0.id != remoteId && ($0.status == "active" || $0.status == "queued") }
     }
 
     /// Half-copied frames (`*.part`) left in this job's frames folder by a quit in the middle of a copy.
