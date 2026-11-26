@@ -122,12 +122,18 @@ public protocol RenderExecutor: Sendable {
 
     /// Asked right before a render PC job starts (never for a job that already has a remote job id).
     func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability
+
+    /// Cancels a remote job no lane is running (e.g. a job waiting to re-attach after a relaunch that the
+    /// user pauses, cancels or moves to this Mac). Errors are the executor's to swallow.
+    func cancelRemoteJob(id: String, settings: AppSettings) async
 }
 
 extension RenderExecutor {
     public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
         .available
     }
+
+    public func cancelRemoteJob(id: String, settings: AppSettings) async {}
 }
 
 /// Optional hook for obtaining a live snapshot copy from the Blender Bridge (M5/M6).
@@ -545,6 +551,7 @@ public actor RenderQueue {
                loaded[i].status != .completed,
                loaded[i].status != .cancelled {
                 loaded[i].target = .thisMac
+                loaded[i].remoteJobId = nil
                 mutated = true
             }
         }
@@ -716,6 +723,7 @@ public actor RenderQueue {
 
         if jobs[idx].status == .queued {
             jobs[idx].status = .paused
+            dropRemoteJob(at: idx)
             let paused = jobs[idx]
             persistJobs()
             notifyJobsUpdated()
@@ -729,6 +737,7 @@ public actor RenderQueue {
         lanes[lane, default: Lane()].stopIntent = .pause
         jobs[idx].status = .paused
         jobs[idx].etaSeconds = nil
+        dropRemoteJob(at: idx)
         let pausedJob = jobs[idx]
         persistJobs()
         notifyJobsUpdated()
@@ -779,6 +788,7 @@ public actor RenderQueue {
             jobs[idx].etaSeconds = nil
             jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
+            dropRemoteJob(at: idx)
             let cancelled = jobs[idx]
             persistJobs()
             notifyJobsUpdated()
@@ -792,6 +802,7 @@ public actor RenderQueue {
             jobs[idx].status = .cancelled
             jobs[idx].etaSeconds = nil
             jobs[idx].finishedAt = Date()
+            dropRemoteJob(at: idx)
             let cancelled = jobs[idx]
             persistJobs()
             notifyJobsUpdated()
@@ -825,7 +836,7 @@ public actor RenderQueue {
         }
         jobs[idx].status = .queued
         jobs[idx].target = .thisMac
-        jobs[idx].remoteJobId = nil
+        dropRemoteJob(at: idx)
         jobs[idx].stage = nil
         jobs[idx].notice = "Moved to this Mac."
         jobs[idx].errorMessage = nil
@@ -845,6 +856,21 @@ public actor RenderQueue {
             ensureProcessingLoop(.thisMac)
         }
         return moved
+    }
+
+    /// A PC job that ends by pause, cancel, failure or a move to this Mac forgets its Flamenco job, so
+    /// Resume submits a new one for the missing frames (`remoteAttempt` is kept for the next attempt
+    /// number). A lane running the job stops it through `terminate()`; for a job no lane runs, the remote
+    /// executor is asked to cancel it. Only an app quit (`.detach`) keeps the id.
+    private func dropRemoteJob(at idx: Int) {
+        guard let remoteJobId = jobs[idx].remoteJobId else { return }
+        jobs[idx].remoteJobId = nil
+        guard lane(runningJobId: jobs[idx].id) == nil, let remoteExecutor else { return }
+        let callbacks = self.callbacks
+        Task {
+            let settings = await callbacks?.resolveSettings() ?? AppSettings()
+            await remoteExecutor.cancelRemoteJob(id: remoteJobId, settings: settings)
+        }
     }
 
     // MARK: - Processing Loops (One Running Job per Lane)
@@ -924,7 +950,7 @@ public actor RenderQueue {
             return
         }
 
-        let job = jobs[idx]
+        var job = jobs[idx]
         guard let film = await callbacks.resolveFilm(job.filmId) else {
             markFailed(id: id, message: "Film not found for job.")
             return
@@ -951,6 +977,11 @@ public actor RenderQueue {
             }
         }
 
+        // Re-read: during the awaits `enqueue` may have merged a newer request (revision, snapshot)
+        // into this queued job. Everything below is computed from this copy.
+        guard let latest = jobs.first(where: { $0.id == id }), latest.status == .queued else { return }
+        job = latest
+
         let outputDir = AppPaths.shotFramesDir(
             forMainBlendPath: film.mainBlendPath,
             shotId: shot.id,
@@ -964,6 +995,7 @@ public actor RenderQueue {
         let diskBlendPath = FilmStore.absoluteBlendPath(shot.blendFile, inFolder: film.folder)
         let snapshotCacheKey = "\(film.id.uuidString)|\(diskBlendPath)|\(job.revision)"
         var effectiveBlendPath = diskBlendPath
+        var sourceSnapshotPath = job.snapshotPath
 
         if let precomputed = job.snapshotPath,
            !precomputed.isEmpty,
@@ -982,8 +1014,11 @@ public actor RenderQueue {
                 ) {
                     effectiveBlendPath = snapshotPath
                     snapshotCache[snapshotCacheKey] = snapshotPath
-                    if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
+                    if let currentIdx = jobs.firstIndex(where: { $0.id == id }),
+                       jobs[currentIdx].revision == job.revision,
+                       jobs[currentIdx].snapshotPath == job.snapshotPath {
                         jobs[currentIdx].snapshotPath = snapshotPath
+                        sourceSnapshotPath = snapshotPath
                     }
                 }
             } catch {
@@ -992,10 +1027,13 @@ public actor RenderQueue {
         }
 
         // The awaits above let the user pause, cancel or move the job, or quit: only start it if it
-        // is still queued for this lane and no other lane holds it.
+        // is still queued for this lane and no other lane holds it. A newer request merged in during
+        // the snapshot await leaves it queued; the loop picks it again with the new revision.
         guard let currentIdx = jobs.firstIndex(where: { $0.id == id }),
               jobs[currentIdx].status == .queued,
               jobs[currentIdx].target == lane,
+              jobs[currentIdx].revision == job.revision,
+              jobs[currentIdx].snapshotPath == sourceSnapshotPath,
               self.lane(runningJobId: id) == nil,
               !isStopped
         else {
@@ -1177,8 +1215,10 @@ public actor RenderQueue {
                 finishStoppedJob(id: id, lane: lane, intent: intent)
                 return
             }
-            clearRunningState(lane: lane)
+            // Marked failed while the lane still holds the job: its remote id is dropped without a
+            // separate cancel (the executor ended the remote job itself).
             markFailed(id: id, message: error.localizedDescription)
+            clearRunningState(lane: lane)
         }
     }
 
@@ -1249,6 +1289,10 @@ public actor RenderQueue {
         else {
             return
         }
+        // A job being paused or cancelled has dropped its remote job; a late report must not bring it back.
+        if remoteJobId != nil, let intent = lanes[lane]?.stopIntent, intent != .detach {
+            return
+        }
         jobs[idx].remoteJobId = remoteJobId
         jobs[idx].remoteAttempt = attempt
         persistJobs()
@@ -1274,6 +1318,7 @@ public actor RenderQueue {
                 }
                 jobs[idx].etaSeconds = nil
                 jobs[idx].stage = nil
+                dropRemoteJob(at: idx)
             case .cancel:
                 if jobs[idx].status == .running || jobs[idx].status == .cancelled {
                     jobs[idx].status = .cancelled
@@ -1281,6 +1326,7 @@ public actor RenderQueue {
                 }
                 jobs[idx].etaSeconds = nil
                 jobs[idx].stage = nil
+                dropRemoteJob(at: idx)
             case .detach:
                 // Stays `.running` with its `remoteJobId`; `loadPersistedJobs` re-queues it to re-attach.
                 break
@@ -1298,6 +1344,7 @@ public actor RenderQueue {
             jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
             jobs[idx].errorMessage = message
+            dropRemoteJob(at: idx)
             logger.log("Render job \(jobs[idx].shotName) failed: \(message)", category: "render")
         }
         persistJobs()

@@ -17,6 +17,8 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
         case release
         case terminate
         case detach
+        /// The render fails the way a job cancelled on the PC does.
+        case fail
     }
 
     private struct State: Sendable {
@@ -30,6 +32,7 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
         var availabilityCalls = 0
         var holdAvailabilityCalls: Int
         var heldAvailability: [CheckedContinuation<Void, Never>] = []
+        var cancelledRemoteIds: [String] = []
     }
 
     private let lock: OSAllocatedUnfairLock<State>
@@ -46,12 +49,21 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
     var detached: [UUID] { lock.withLock { $0.detached } }
     var availabilityCalls: Int { lock.withLock { $0.availabilityCalls } }
     var heldAvailabilityCount: Int { lock.withLock { $0.heldAvailability.count } }
+    var cancelledRemoteIds: [String] { lock.withLock { $0.cancelledRemoteIds } }
 
     func isActive(_ id: UUID) -> Bool { lock.withLock { $0.active.contains(id) } }
     func request(_ id: UUID) -> RenderExecutionRequest? { lock.withLock { $0.requests[id] } }
 
     func release(_ id: UUID) {
         _ = lock.withLock { $0.gates[id] }?.yield(.release)
+    }
+
+    func fail(_ id: UUID) {
+        _ = lock.withLock { $0.gates[id] }?.yield(.fail)
+    }
+
+    func cancelRemoteJob(id: String, settings: AppSettings) async {
+        lock.withLock { $0.cancelledRemoteIds.append(id) }
     }
 
     func releaseAvailability() {
@@ -68,7 +80,7 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
             switch signal {
             case .terminate: state.terminated.append(id)
             case .detach: state.detached.append(id)
-            case .release: break
+            case .release, .fail: break
             }
         }
     }
@@ -124,6 +136,8 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
                 throw RenderQueueError.blenderExited(code: 15, detail: "Terminated by the test")
             case .detach:
                 return
+            case .fail:
+                throw RenderQueueError.remoteCancelled
             }
         }
         throw CancellationError()
@@ -448,10 +462,12 @@ struct RenderPCLanesTests {
         #expect(await fx.queue.hasRemoteExecutor == false)
 
         // A job saved for the render PC is loaded onto this Mac.
-        let saved = fx.job("sh030", .final, on: .renderPC)
+        let saved = fx.job("sh030", .final, on: .renderPC, remoteJobId: "flamenco-old")
         try FilmStore(paths: fx.paths).saveJobs([saved])
         let loaded = await fx.queue.loadPersistedJobs(startProcessing: false)
         #expect(loaded.first?.target == .thisMac)
+        #expect(loaded.first?.remoteJobId == nil)
+        #expect(FilmStore(paths: fx.paths).loadJobs().first?.remoteJobId == nil)
 
         let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .preview, on: .thisMac))
         let final = jobs[0], preview = jobs[1]
@@ -692,5 +708,130 @@ struct RenderPCLanesTests {
         pc.release(pcJob.id)
         #expect(await waitUntil { await fx.status(pcJob.id) == .completed })
         #expect(fx.mac.started == [macJob.id])
+    }
+
+    @Test("A queued job merged with a newer request during the PC check renders the newer revision and snapshot")
+    func mergedRequestDuringCheckRendersNewRevision() async throws {
+        let fx = try LaneFixture.make("merge", holdAvailabilityCalls: 1)
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let original = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.heldAvailabilityCount == 1 })
+
+        // The user queues the same shot again while the PC is being checked.
+        let snapshot = fx.root.appendingPathComponent("snapshot-rev2.blend")
+        try Data("SNAPSHOT".utf8).write(to: snapshot)
+        var newer = fx.job("sh010", .final, on: .renderPC)
+        newer.revision = 2
+        newer.snapshotPath = snapshot.path
+        let merged = await fx.enqueue(newer)[0]
+        #expect(merged.id == original.id)
+        #expect(merged.revision == 2)
+        pc.releaseAvailability()
+
+        #expect(await waitUntil { pc.isActive(original.id) })
+        let request = try #require(pc.request(original.id))
+        #expect(request.job.revision == 2)
+        #expect(request.blendPath == snapshot.path)
+        #expect(request.config.outputDir == fx.framesDir(for: merged).path)
+        #expect(pc.started == [original.id])
+
+        pc.release(original.id)
+        #expect(await waitUntil { await fx.status(original.id) == .completed })
+        #expect(await fx.queue.getJob(id: original.id)?.revision == 2)
+    }
+
+    @Test("Pause or failure drops the remote job id; resume submits anew after a fresh PC check")
+    func pauseAndFailureDropRemoteIdForResume() async throws {
+        let fx = try LaneFixture.make("drop-remote-id")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        // Paused, then resumed.
+        let paused = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(paused.id) })
+        #expect(pc.availabilityCalls == 1)
+        pc.request(paused.id)?.onRemoteJob?("flamenco-1", 1)
+        #expect(await waitUntil { await fx.queue.getJob(id: paused.id)?.remoteJobId == "flamenco-1" })
+        _ = try await fx.queue.pauseJob(id: paused.id)
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+        let afterPause = try #require(await fx.queue.getJob(id: paused.id))
+        #expect(afterPause.status == .paused)
+        #expect(afterPause.remoteJobId == nil)
+        #expect(afterPause.remoteAttempt == 1)
+        #expect(FilmStore(paths: fx.paths).loadJobs().first { $0.id == paused.id }?.remoteJobId == nil)
+
+        _ = try await fx.queue.resumeJob(id: paused.id)
+        #expect(await waitUntil { pc.started.filter { $0 == paused.id }.count == 2 && pc.isActive(paused.id) })
+        let resumedRequest = try #require(pc.request(paused.id))
+        #expect(resumedRequest.job.remoteJobId == nil)
+        #expect(resumedRequest.job.remoteAttempt == 1)
+        #expect(pc.availabilityCalls == 2)
+        pc.release(paused.id)
+        #expect(await waitUntil { await fx.status(paused.id) == .completed })
+
+        // Failed, then resumed.
+        let failed = await fx.enqueue(fx.job("sh020", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(failed.id) })
+        pc.request(failed.id)?.onRemoteJob?("flamenco-2", 1)
+        #expect(await waitUntil { await fx.queue.getJob(id: failed.id)?.remoteJobId == "flamenco-2" })
+        pc.fail(failed.id)
+        #expect(await waitUntil { await fx.status(failed.id) == .failed })
+        let afterFailure = try #require(await fx.queue.getJob(id: failed.id))
+        #expect(afterFailure.remoteJobId == nil)
+        #expect(afterFailure.remoteAttempt == 1)
+        #expect(afterFailure.errorMessage == RenderQueueError.remoteCancelled.localizedDescription)
+
+        _ = try await fx.queue.resumeJob(id: failed.id)
+        #expect(await waitUntil { pc.started.filter { $0 == failed.id }.count == 2 && pc.isActive(failed.id) })
+        let retriedRequest = try #require(pc.request(failed.id))
+        #expect(retriedRequest.job.remoteJobId == nil)
+        #expect(retriedRequest.job.remoteAttempt == 1)
+        #expect(pc.availabilityCalls == 4)
+        pc.release(failed.id)
+        #expect(await waitUntil { await fx.status(failed.id) == .completed })
+
+        // Running jobs were stopped through their process, never through cancelRemoteJob.
+        #expect(pc.cancelledRemoteIds.isEmpty)
+    }
+
+    @Test("Cancelling a PC job no lane is running cancels its remote job; a running one is only terminated")
+    func cancelRemoteJobOnlyWhenNoLaneRunsIt() async throws {
+        let fx = try LaneFixture.make("cancel-remote")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        // As after a relaunch, before the PC lane re-attaches.
+        let waiting = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-9")
+        let pausedWaiting = fx.job("sh020", .final, on: .renderPC, remoteJobId: "flamenco-10")
+        let movedWaiting = fx.job("sh030", .final, on: .renderPC, remoteJobId: "flamenco-11")
+        try FilmStore(paths: fx.paths).saveJobs([waiting, pausedWaiting, movedWaiting])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: false)
+
+        let cancelled = try await fx.queue.cancelJob(id: waiting.id)
+        #expect(cancelled.remoteJobId == nil)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-9"] })
+
+        let paused = try await fx.queue.pauseJob(id: pausedWaiting.id)
+        #expect(paused.remoteJobId == nil)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-9", "flamenco-10"] })
+
+        let moved = try await fx.queue.moveToThisMac(id: movedWaiting.id)
+        #expect(moved.remoteJobId == nil)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-9", "flamenco-10", "flamenco-11"] })
+        #expect(pc.started.isEmpty)
+
+        // A running PC job: its process is terminated once, the remote executor is not asked separately.
+        let running = await fx.enqueue(fx.job("sh040", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(running.id) })
+        pc.request(running.id)?.onRemoteJob?("flamenco-12", 1)
+        #expect(await waitUntil { await fx.queue.getJob(id: running.id)?.remoteJobId == "flamenco-12" })
+        let cancelledRunning = try await fx.queue.cancelJob(id: running.id)
+        #expect(cancelledRunning.remoteJobId == nil)
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+        #expect(pc.terminated == [running.id])
+        #expect(pc.cancelledRemoteIds == ["flamenco-9", "flamenco-10", "flamenco-11"])
+        #expect(await fx.queue.getJob(id: running.id)?.remoteJobId == nil)
     }
 }
