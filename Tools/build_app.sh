@@ -69,6 +69,18 @@ if [[ -f "${ROOT_DIR}/Tools/render_shot.py" ]]; then
     cp "${ROOT_DIR}/Tools/render_shot.py" "${RESOURCES_DIR}/Scripts/render_shot.py"
 fi
 
+# Render PC: the packer, the vendored Blender Asset Tracer wheel, and the files to install on the render PC.
+# The render-pc files are listed by name on purpose: the rest of Tools/render-pc/ is not part of the app.
+if [[ -f "${ROOT_DIR}/Tools/pack_for_render_pc.py" ]]; then
+    cp "${ROOT_DIR}/Tools/pack_for_render_pc.py" "${RESOURCES_DIR}/Scripts/pack_for_render_pc.py"
+fi
+mkdir -p "${RESOURCES_DIR}/Scripts/vendor" "${RESOURCES_DIR}/Scripts/render-pc"
+cp "${ROOT_DIR}/Tools/vendor/blender_asset_tracer-2.1.0-py3-none-any.whl" "${RESOURCES_DIR}/Scripts/vendor/"
+cp "${ROOT_DIR}/Tools/vendor/README.md" "${RESOURCES_DIR}/Scripts/vendor/"
+for render_pc_file in "Install Shot Review Jobs.cmd" "install-shotreview-jobs.ps1" "shotreview_render.js" "shotreview_cleanup.js"; do
+    cp "${ROOT_DIR}/Tools/render-pc/${render_pc_file}" "${RESOURCES_DIR}/Scripts/render-pc/${render_pc_file}"
+done
+
 # Bundle Claude skill
 if [[ -f "${ROOT_DIR}/Skill/shot-review/SKILL.md" ]]; then
     mkdir -p "${RESOURCES_DIR}/Skill/shot-review"

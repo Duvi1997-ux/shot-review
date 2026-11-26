@@ -54,12 +54,38 @@ def verify_app_bundle() -> None:
         APP_BUNDLE / "Contents" / "Resources" / "AppIcon.icns",
         APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "detect_shots.py",
         APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render_shot.py",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "pack_for_render_pc.py",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "vendor" / "blender_asset_tracer-2.1.0-py3-none-any.whl",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "vendor" / "README.md",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render-pc" / "Install Shot Review Jobs.cmd",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render-pc" / "install-shotreview-jobs.ps1",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render-pc" / "shotreview_render.js",
+        APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render-pc" / "shotreview_cleanup.js",
         APP_BUNDLE / "Contents" / "Resources" / "Skill" / "shot-review" / "SKILL.md",
         APP_BUNDLE / "Contents" / "Resources" / "shot_review_bridge.zip",
     ]
     missing = [str(p.relative_to(ROOT_DIR)) for p in required_files if not p.is_file()]
     if missing:
         raise SystemExit(f"FAILED: Missing bundled files: {', '.join(missing)}")
+
+    # Only the four render PC install files belong in the app; nothing else from Tools/render-pc/
+    # (one file there holds a private invite link).
+    allowed_render_pc = {
+        "Install Shot Review Jobs.cmd",
+        "install-shotreview-jobs.ps1",
+        "shotreview_render.js",
+        "shotreview_cleanup.js",
+    }
+    bundled_render_pc = {p.name for p in (APP_BUNDLE / "Contents" / "Resources" / "Scripts" / "render-pc").iterdir()}
+    extra = sorted(bundled_render_pc - allowed_render_pc)
+    if extra:
+        raise SystemExit(f"FAILED: Unexpected files bundled from Tools/render-pc: {', '.join(extra)}")
+    for stray in (ROOT_DIR / "Tools" / "render-pc").iterdir():
+        if stray.name in allowed_render_pc:
+            continue
+        found = [str(p) for p in APP_BUNDLE.rglob(stray.name)]
+        if found:
+            raise SystemExit(f"FAILED: {stray.name} must not be inside the app: {found}")
 
     run_step(
         "codesign --verify --deep --strict",

@@ -290,7 +290,25 @@ as all enabled shots back to back. Copy to `renders/` with the next free `_vNNN`
 **Frame rate**: build every movie with the exact rational rate: `fps / fps_base` → for 23.976 use frame duration
 1001/24000. Never round to 24. Never conform.
 
-**Queue**: one render process at a time on the whole Mac (previews included). Previews jump ahead of queued finals but
+**Two lanes (render PC)**: each job has a target, `this-mac` or `render-pc` (Settings → Render On: previews default to
+This Mac, finals to Render PC). The queue runs one job per lane, so a final on the PC never blocks a preview on the
+Mac. Inside a lane the order below is unchanged. A job whose PC lane isn't usable (Manager unreachable, no awake
+worker, job script missing or outdated, Shaman off, share not mounted) moves to the Mac lane with a `notice`. Design:
+`docs/superpowers/specs/2026-11-25-render-pc-flamenco-design.md`.
+
+**Remote executor flow** (PC lane): take the snapshot; `pack_for_render_pc.py` (Blender + the vendored BAT wheel)
+traces the scene and uploads missing files to Flamenco's Shaman; submit a `shotreview-render` job (priority 80,
+metadata `submitter: shot-review`); poll the Manager every 2 s for task status and the log tail for `Fra:` progress;
+copy frames from the share into the job's normal frames folder; delete the Flamenco job and the PC's working folder.
+Pause and Stop cancel the Flamenco job (frames already copied stay; resume asks only for the missing frames). A PC job
+survives Shot Review quitting or the Mac sleeping: on launch it is re-attached from its saved remote job id.
+
+**Job fields**: `renderedOn` (`this-mac` / `render-pc`; jobs saved before this decode as `this-mac`), `stage` (short
+text for the Renders list, e.g. "Sending scene 45%", "Waiting for the render PC", "Copying frames", "Reconnecting…")
+and `notice` (why a job ran on this Mac, or another heads-up). `shot_status` carries `renderPC: {state, detail}`; jobs
+in `shot_preview`, `shot_render` and `shot_job` results carry `renderedOn`, `stage`, `notice`.
+
+**Queue**: one render process at a time per lane (this Mac, render PC) (previews included). Previews jump ahead of queued finals but
 never interrupt a running one; the UI then says "Preview waits for the final render of sh030 (about 6 min)" with a
 **Pause final** button (stops it; resume later skips finished frames). Jobs persist in `jobs.json`; on relaunch,
 queued jobs stay queued and a job that was running is re-queued (resume). Per job: progress from Blender's stdout
@@ -568,7 +586,8 @@ Reviewing an exported video (frame map, split screens, versions) was built after
 - Automatic dependency tracking (which shots a datablock change affects).
 - Export shot list / markers to Final Cut (FCPXML); import Final Cut's cut back.
 - A client review link (export a review page with notes).
-- Render on the second Mac.
+- Render on the second Mac. (Rendering on the office render PC through Flamenco now exists: see
+  `docs/superpowers/specs/2026-11-25-render-pc-flamenco-design.md` and §9. A second Mac is still not supported.)
 
 ## 20. Calls made while writing this (Duvan, check these)
 

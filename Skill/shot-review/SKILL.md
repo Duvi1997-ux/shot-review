@@ -101,6 +101,15 @@ Each note payload carries `videoContext[noteId]` = `{videoPath, videoFrame, time
 - **Scene, edits, save:** pass the source's `.blend` path as `film` to `blender_scene`, `blender_exec` and `blender_save`. `blender_exec` with the note id also finds the file.
 - Mark the note with `shot_note_update` as usual. Then export a new version (`_v2`) with an updated map and `shot_open` it; `shot_preview` and `shot_render` are refused on a video.
 
+## Rendering on the render PC
+
+Jobs from `shot_preview` and `shot_render` may run on the office render PC (Flamenco) instead of this Mac, depending on Duvan's Settings → Render On.
+
+- Each job carries `renderedOn` (`this-mac` or `render-pc`), a short `stage` ("Sending scene 45%", "Waiting for the render PC", "Copying frames", "Reconnecting…") and a `notice` (why it fell back to this Mac, or a heads-up). Read them before telling Duvan where a render ran.
+- `shot_status` returns `renderPC: {state, detail}`. When a job ran locally although the PC was meant, this says why (not reachable, worker asleep, needs one-time setup, frames share not connected).
+- A PC render keeps going if Shot Review quits or the Mac sleeps; `shot_job` still reports it after a relaunch.
+- Guardrail: never more than one final per machine, and only when Duvan asks.
+
 ## Product film standards
 
 For Sabrent and other consumer-tech product films, follow the `product-3d-animation` skill (house style, 23.976 fps, clean plates with no baked titles or music, camera always moves) and Duvan's `blender-*` skills.
