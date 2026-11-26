@@ -188,6 +188,8 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
     public var renderPCAddress: String?
     public var renderPCSharePath: String?
     public var renderPCRendersRoot: String?
+    /// Voice notes: seconds a note is pinned before the first word (kept between 0 and 2).
+    public var voiceReactionDelay: Double?
 
     public init(
         blenderPath: String? = nil,
@@ -198,7 +200,8 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
         finalTarget: RenderTarget? = nil,
         renderPCAddress: String? = nil,
         renderPCSharePath: String? = nil,
-        renderPCRendersRoot: String? = nil
+        renderPCRendersRoot: String? = nil,
+        voiceReactionDelay: Double? = nil
     ) {
         self.blenderPath = blenderPath
         self.defaultPreviewSettings = defaultPreviewSettings
@@ -209,6 +212,7 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
         self.renderPCAddress = renderPCAddress
         self.renderPCSharePath = renderPCSharePath
         self.renderPCRendersRoot = renderPCRendersRoot
+        self.voiceReactionDelay = voiceReactionDelay
     }
 }
 
@@ -739,7 +743,8 @@ public actor HubService {
         rangeEnd: Int? = nil,
         text: String,
         drawing: [DrawingShape] = [],
-        madeOnRev: Int? = nil
+        madeOnRev: Int? = nil,
+        madeByVoice: Bool = false
     ) throws -> Note {
         guard let film = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
@@ -770,7 +775,8 @@ public actor HubService {
             drawing: drawing,
             status: .draft,
             madeOnRev: resolvedRev,
-            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, rangeEnd: validRangeEnd, drawing: drawing) : nil
+            videoSources: film.isVideo ? Self.resolveVideoSources(film: film, videoFrame: blendFrame, rangeEnd: validRangeEnd, drawing: drawing) : nil,
+            madeByVoice: madeByVoice ? true : nil
         )
 
         var notes = notesByFilm[filmId] ?? []
@@ -2961,6 +2967,9 @@ public actor HubService {
         if settings.renderPC != renderPCBefore {
             dropRenderPCStatus()
         }
+        if let voiceReactionDelay = patch.voiceReactionDelay {
+            settings.voiceReactionDelay = VoiceNoteTiming.clampedReactionDelay(voiceReactionDelay)
+        }
         try store.saveSettings(settings)
         broadcast(.settingsChanged(settings))
         return settings
@@ -3925,7 +3934,8 @@ public actor HubService {
                     rangeEnd: body.rangeEnd,
                     text: body.text,
                     drawing: body.drawing,
-                    madeOnRev: body.madeOnRev
+                    madeOnRev: body.madeOnRev,
+                    madeByVoice: body.madeByVoice == true
                 )
                 return .json(status: 201, value: note)
             }

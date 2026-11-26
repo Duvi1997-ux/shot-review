@@ -19,12 +19,29 @@ final class PlayerController {
 
     var playbackMode: PlaybackMode = .preview
     private(set) var currentFilmFrame: Int = 0 {
-        didSet { updateCurrentShotId() }
+        didSet {
+            updateCurrentShotId()
+            // While playing, the periodic observer reports the frame on screen (see there).
+            if !isPlaying {
+                onFrameShown?(currentFilmFrame)
+            }
+        }
     }
     /// The shot under the playhead. Stored (not derived from `currentFilmFrame`) and only written
     /// when it changes, so views that only care about the shot don't redraw on every frame (P1).
     private(set) var currentShotId: UUID?
-    private(set) var isPlaying: Bool = false
+    private(set) var isPlaying: Bool = false {
+        didSet {
+            if isPlaying != oldValue {
+                onPlayingChanged?(isPlaying)
+            }
+        }
+    }
+    /// Voice notes follow playback: called when playback starts or stops.
+    @ObservationIgnored var onPlayingChanged: ((Bool) -> Void)?
+    /// Called with each film frame that comes on screen: every frame while playing, and the frame
+    /// the playhead lands on after a pause, step, scrub or jump. Voice notes log it.
+    @ObservationIgnored var onFrameShown: ((Int) -> Void)?
     /// Exact displayed video rect inside the `PlayerLayerHostView` bounds (ready for M3 drawing overlay).
     var displayedVideoRect: CGRect = .zero
 
@@ -54,6 +71,7 @@ final class PlayerController {
                     if frame != self.currentFilmFrame {
                         self.currentFilmFrame = frame
                     }
+                    self.onFrameShown?(self.timeline.displayedFilmFrame(forTime: time))
                 } else if self.isPlaying {
                     self.isPlaying = false
                 }
@@ -103,6 +121,13 @@ final class PlayerController {
         }
     }
 
+    /// The film frame that is on screen right now: read from the player's own clock while playing
+    /// (the periodic observer can be a frame behind), else the frame the playhead is parked on.
+    var displayedFilmFrameNow: Int {
+        guard player.rate > 0, player.currentItem != nil, totalFrames > 0 else { return currentFilmFrame }
+        return timeline.displayedFilmFrame(forTime: player.currentTime())
+    }
+
     var timecodeText: String {
         timeline.frameRate.smpteTimecode(forFrameIndex: currentFilmFrame)
     }
@@ -117,6 +142,14 @@ final class PlayerController {
             return "—"
         }
         return "\(loc.shotName) · f \(loc.blendFrame)"
+    }
+
+    /// The badge read out loud: "Shot ONER, frame 412".
+    var shotFrameBadgeAccessibilityText: String {
+        guard let loc = currentLocation else {
+            return "No shot under the playhead"
+        }
+        return "Shot \(loc.shotName), frame \(loc.blendFrame)"
     }
 
     // MARK: - Loading & Reloading

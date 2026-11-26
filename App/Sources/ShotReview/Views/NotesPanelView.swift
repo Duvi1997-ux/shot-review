@@ -45,8 +45,14 @@ struct NotesPanelView: View {
     let pendingSendCount: Int
     let channel: ChannelState
     let selectedNoteId: UUID?
+    /// The draft whose text, drawing and range are in the composer to be changed.
+    var editingNoteId: UUID? = nil
+    /// Whether a note is one of this film's own drafts, which can still be changed.
+    var canEditNote: (Note) -> Bool = { _ in false }
     let copiedFeedback: Bool
     let onSelectNote: (Note) -> Void
+    /// Puts a draft into the composer to be changed.
+    var onEditNote: (Note) -> Void = { _ in }
     let onDeleteNote: (Note) -> Void
     let onApproveNote: (Note) -> Void
     let onReopenNote: (Note, String) -> Void
@@ -194,6 +200,9 @@ struct NotesPanelView: View {
                                     Text(group.shotName)
                                         .font(Brand.Font.mono(11, weight: .semibold))
                                         .foregroundStyle(Brand.Colors.text2)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(group.shotName)
                                     Text("\(group.notes.count)")
                                         .font(Brand.Font.mono(10))
                                         .foregroundStyle(Brand.Colors.text2)
@@ -209,9 +218,12 @@ struct NotesPanelView: View {
                                         note: note,
                                         carried: carried[note.id],
                                         isSelected: note.id == selectedNoteId,
+                                        isEditing: note.id == editingNoteId,
+                                        canEdit: canEditNote(note),
                                         isReopening: reopeningNoteId == note.id,
                                         reopenReplyText: $reopenReplyText,
                                         onSelect: { onSelectNote(note) },
+                                        onEdit: { onEditNote(note) },
                                         onDelete: { onDeleteNote(note) },
                                         onApprove: { onApproveNote(note) },
                                         onConfirmImported: { onConfirmImported(note) },
@@ -241,76 +253,21 @@ struct NotesPanelView: View {
             Divider()
                 .overlay(Brand.Colors.line)
 
-            // Footer Bar: Check fixes + Send to Claude (ONE primary button in Film view) + Chevron Copy menu
-            HStack(spacing: Brand.Space.s8) {
-                Button {
-                    onCheckFixes()
-                } label: {
-                    HStack(spacing: Brand.Space.s4) {
-                        Text("Check Fixes")
-                        if fixedCount > 0 {
-                            Text("\(fixedCount)")
-                                .font(Brand.Font.mono(10, weight: .semibold))
-                                .foregroundStyle(Brand.Colors.accent)
-                                .padding(BrandChrome.Inset.countBadge)
-                                .brandBadge(fill: Brand.Colors.accentSoft)
-                        }
-                    }
-                }
-                .buttonStyle(BrandGlassCapsuleButtonStyle())
-                .disabled(fixedCount == 0)
-                .help("Review fixed notes (⌘⌥F)")
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: Brand.Space.s4) {
-                    Button {
-                        onSendToClaude()
-                    } label: {
-                        Text(sendButtonTitle)
-                    }
-                    .buttonStyle(BrandGlassPrimaryButtonStyle())
-                    .disabled(pendingSendCount == 0)
-                    .help(
-                        importedCount > 0
-                            ? "Send all draft and reopened notes to Claude (⌘↩). Imported notes stay here until you confirm them."
-                            : "Send all draft and reopened notes to Claude (⌘↩)"
-                    )
-
-                    Menu {
-                        Button {
-                            onCopyAsMessage()
-                        } label: {
-                            Label(
-                                copiedFeedback ? "Copied" : "Copy as Message",
-                                systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
-                            )
-                        }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .menuStyle(.borderlessButton)
-                    // The label is the chevron; the system's own menu arrow beside it made two.
-                    .menuIndicator(.hidden)
-                    .frame(width: 30, height: 30)
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .help("More send options")
-                    .accessibilityLabel("More send options")
-                }
-            }
+            // Footer Bar: Check fixes + Send to Claude (ONE primary button in Film view) + Chevron Copy menu.
+            // The panel is 320 pt wide: with the count beside "Check Fixes" the full "Send to Claude"
+            // doesn't fit and used to wrap onto two lines, so the row falls back to a shorter title.
+            NotesFooterBar(
+                fixedCount: fixedCount,
+                pendingSendCount: pendingSendCount,
+                importedCount: importedCount,
+                copiedFeedback: copiedFeedback,
+                onCheckFixes: onCheckFixes,
+                onSendToClaude: onSendToClaude,
+                onCopyAsMessage: onCopyAsMessage
+            )
             .padding(Brand.Space.s12)
         }
         .brandPanel(fill: Brand.Colors.surface)
-    }
-
-    private var sendButtonTitle: String {
-        switch pendingSendCount {
-        case 0: "Send to Claude"
-        case 1: "Send 1 Note"
-        default: "Send \(pendingSendCount) Notes"
-        }
     }
 
     private func tabLabel(for tab: NoteFilterTab) -> String {
@@ -342,6 +299,106 @@ struct NotesPanelView: View {
             "Notes Claude has fixed show up here. Use Check Fixes to compare them before and after."
         case .all:
             "No notes on this film yet. Pause on a frame, draw, and press Return to add one."
+        }
+    }
+}
+
+// MARK: - Footer Bar
+
+/// The buttons under the notes: Check Fixes, Send to Claude and the menu beside it.
+struct NotesFooterBar: View {
+    let fixedCount: Int
+    let pendingSendCount: Int
+    let importedCount: Int
+    let copiedFeedback: Bool
+    let onCheckFixes: () -> Void
+    let onSendToClaude: () -> Void
+    let onCopyAsMessage: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(sendTitle: sendButtonTitle)
+            row(sendTitle: shortSendButtonTitle)
+        }
+    }
+
+    /// The buttons under the notes. Every label is one line and keeps its width, so `ViewThatFits`
+    /// can tell whether the row fits the panel.
+    private func row(sendTitle: String) -> some View {
+        HStack(spacing: Brand.Space.s8) {
+            Button {
+                onCheckFixes()
+            } label: {
+                HStack(spacing: Brand.Space.s4) {
+                    Text("Check Fixes")
+                        .lineLimit(1)
+                    if fixedCount > 0 {
+                        Text("\(fixedCount)")
+                            .font(Brand.Font.mono(10, weight: .semibold))
+                            .foregroundStyle(Brand.Colors.accent)
+                            .padding(BrandChrome.Inset.countBadge)
+                            .brandBadge(fill: Brand.Colors.accentSoft)
+                    }
+                }
+            }
+            .buttonStyle(BrandGlassCapsuleButtonStyle())
+            .disabled(fixedCount == 0)
+            .help("Review fixed notes (⌘⌥F)")
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: Brand.Space.s4) {
+                Button {
+                    onSendToClaude()
+                } label: {
+                    Text(sendTitle)
+                        .lineLimit(1)
+                }
+                .buttonStyle(BrandGlassPrimaryButtonStyle())
+                .disabled(pendingSendCount == 0)
+                .accessibilityLabel(sendButtonTitle)
+                .help(
+                    importedCount > 0
+                        ? "Send all draft and reopened notes to Claude (⌘↩). Imported notes stay here until you confirm them."
+                        : "Send all draft and reopened notes to Claude (⌘↩)"
+                )
+
+                Menu {
+                    Button {
+                        onCopyAsMessage()
+                    } label: {
+                        Label(
+                            copiedFeedback ? "Copied" : "Copy as Message",
+                            systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .menuStyle(.borderlessButton)
+                // The label is the chevron; the system's own menu arrow beside it made two.
+                .menuIndicator(.hidden)
+                .frame(width: 30, height: 30)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .help("More send options")
+                .accessibilityLabel("More send options")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// For when the full title doesn't fit beside "Check Fixes" and its count.
+    private var shortSendButtonTitle: String {
+        pendingSendCount == 0 ? "Send" : "Send \(pendingSendCount)"
+    }
+
+    private var sendButtonTitle: String {
+        switch pendingSendCount {
+        case 0: "Send to Claude"
+        case 1: "Send 1 Note"
+        default: "Send \(pendingSendCount) Notes"
         }
     }
 }
@@ -452,9 +509,13 @@ private struct NoteCardView: View {
     let note: Note
     let carried: CarriedNoteBadge?
     let isSelected: Bool
+    /// This draft is in the composer being changed.
+    let isEditing: Bool
+    let canEdit: Bool
     let isReopening: Bool
     @Binding var reopenReplyText: String
     let onSelect: () -> Void
+    let onEdit: () -> Void
     let onDelete: () -> Void
     let onApprove: () -> Void
     let onConfirmImported: () -> Void
@@ -526,10 +587,31 @@ private struct NoteCardView: View {
                         .foregroundStyle(Brand.Colors.text2)
                         .lineLimit(1)
                         // Room for the delete button that sits over the card's top-right corner.
-                        .padding(.trailing, showsDeleteButton ? 20 : 0)
+                        .padding(.trailing, (showsDeleteButton ? 20 : 0) + (canEdit ? 22 : 0))
 
                     HStack(spacing: Brand.Space.s4) {
                         NoteStatusBadge(status: note.status)
+
+                        if isEditing {
+                            Text("Editing")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Brand.Colors.accent)
+                                .padding(BrandChrome.Inset.badge)
+                                .brandBadge(fill: Brand.Colors.accentSoft)
+                        }
+
+                        if note.isVoiceNote {
+                            HStack(spacing: 2) {
+                                Image(systemName: "mic.fill")
+                                    .font(.system(size: 9))
+                                Text("Voice")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(Brand.Colors.text2)
+                            .padding(BrandChrome.Inset.badge)
+                            .brandBadge()
+                            .help("Written down from what you said while the film played. Check the words before sending.")
+                        }
 
                         if let carried {
                             Text("from \(carried.fromLabel)")
@@ -629,7 +711,7 @@ private struct NoteCardView: View {
 
     /// What VoiceOver reads for the card's select button (A1).
     private var accessibilitySummary: String {
-        var parts = ["\(NoteStatusBadge.title(for: note.status)) note", metadataLine]
+        var parts = ["\(NoteStatusBadge.title(for: note.status)) \(note.isVoiceNote ? "voice note" : "note")", metadataLine]
         if let carried {
             parts.append("from \(carried.fromLabel)")
         }
@@ -736,20 +818,34 @@ private struct NoteCardView: View {
                 .strokeBorder(isSelected ? Brand.Colors.accent : Brand.Colors.line, lineWidth: isSelected ? 1.5 : 1)
         )
         .overlay(alignment: .topTrailing) {
-            if showsDeleteButton {
-                Button(action: onDelete) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundStyle(BrandChrome.Status.destructive)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
+            HStack(spacing: 2) {
+                if canEdit {
+                    Button(action: onEdit) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isEditing ? Brand.Colors.accent : Brand.Colors.text2)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Edit this draft: change its words, draw on its frame or set a range, then press Return")
+                    .accessibilityLabel("Edit draft note")
                 }
-                .buttonStyle(.plain)
-                .help("Delete draft note (undo with ⌘Z)")
-                .accessibilityLabel("Delete draft note")
-                .padding(.top, Brand.Space.s8)
-                .padding(.trailing, Brand.Space.s8)
+                if showsDeleteButton {
+                    Button(action: onDelete) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BrandChrome.Status.destructive)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete draft note (undo with ⌘Z)")
+                    .accessibilityLabel("Delete draft note")
+                }
             }
+            .padding(.top, Brand.Space.s8)
+            .padding(.trailing, Brand.Space.s8)
         }
         .contentShape(BrandChrome.rowShape())
         .onTapGesture(perform: onSelect)

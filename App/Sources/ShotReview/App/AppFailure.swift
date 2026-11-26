@@ -21,6 +21,8 @@ enum AppFailure {
     case relinkVideo
     case reloadVideo
     case saveNote
+    case updateNote
+    case saveVoiceNote
     case deleteNote
     case restoreDeletedNote
     case confirmImportedNotes
@@ -66,6 +68,10 @@ enum AppFailure {
             "The video is back but couldn't be loaded again. Its notes are kept on disk. Drop the video on Shot Review to try again."
         case .saveNote:
             "The note wasn't saved. It's still in the note field, so press Return to try again."
+        case .updateNote:
+            "The note's changes weren't saved. They're still in the note field, so press Return to try again."
+        case .saveVoiceNote:
+            "A voice note wasn't saved. Your other notes are unchanged; say it again or type it."
         case .deleteNote:
             "The note wasn't deleted. It's still in the list."
         case .restoreDeletedNote:

@@ -114,6 +114,13 @@ Jobs from `shot_preview` and `shot_render` may run on the office render PC (Flam
 
 For Sabrent and other consumer-tech product films, follow the `product-3d-animation` skill (house style, 23.976 fps, clean plates with no baked titles or music, camera always moves) and Duvan's `blender-*` skills.
 
+## Voice notes
+
+A note with `madeByVoice: true` was written down by Shot Review from what Duvan said while the film played. Treat it like any other note, with two differences:
+
+- Its text is a speech transcription he may not have corrected: a word can be misheard ("bloom" for "blue"). If the text makes no sense for the frame, ask him (`shot_ask` or a `question` reply) instead of guessing.
+- Its frames are where he was watching while he talked: `blendFrame` is about half a second before his first word and `rangeEnd` is where he stopped. Look at the whole range, not only the first frame.
+
 ## Guardrails
 
 - Never open another `.blend` file (`open_mainfile`), revert (`revert_mainfile`), read homefile or factory settings (`read_homefile`, `read_factory_settings`), or quit Duvan's Blender (`quit_blender`).

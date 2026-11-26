@@ -125,6 +125,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Shot Review listens while your film plays, when you turn voice notes on, and writes what you say as draft notes on the frames you were watching.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppTransportSecurity</key>
@@ -198,10 +200,19 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
     SIGN_IDENTITY="-"
 fi
 
+# The helper is signed on its own, without entitlements. The app is signed after it (not with
+# --deep, which would hand the helper the app's entitlements) and gets the microphone
+# entitlement that voice notes need under the Hardened Runtime.
+ENTITLEMENTS="${ROOT_DIR}/Tools/ShotReview.entitlements"
+if [[ ! -f "${ENTITLEMENTS}" ]]; then
+    echo "error: missing ${ENTITLEMENTS}" >&2
+    exit 1
+fi
+
 sign_app() {
     local identity="$1"
     codesign --force --options runtime --sign "${identity}" "${MACOS_DIR}/shotreview-mcp" \
-        && codesign --force --deep --options runtime --sign "${identity}" "${APP_BUNDLE}"
+        && codesign --force --options runtime --entitlements "${ENTITLEMENTS}" --sign "${identity}" "${APP_BUNDLE}"
 }
 
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then

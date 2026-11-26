@@ -5,7 +5,7 @@ import SwiftUI
 /// The app's menu commands. Settings… (⌘,) comes from the `Settings` scene and Undo/Redo from
 /// the standard Edit menu; Show/Hide Sidebar (⌃⌘S) from `SidebarCommands` (M5).
 ///
-/// Plain-key shortcuts (no ⌘): Space, arrows, n, Return, 1-5, I, O and Esc. Their items are disabled
+/// Plain-key shortcuts (no ⌘): Space, arrows, n, v, Return, 1-5, I, O and Esc. Their items are disabled
 /// whenever `plainKeyShortcutsEnabled` is false (a sheet is up, another window is key, or a text
 /// field is being edited), so the key goes to that text field or sheet instead (M7).
 struct ShotReviewCommands: Commands {
@@ -125,6 +125,15 @@ struct ShotReviewCommands: Commands {
             .keyboardShortcut(.return, modifiers: [])
             .disabled(plainKeysOff || !viewModel.canAddDraftNote)
 
+            // Talk while the film plays: Play also starts listening, and each phrase becomes a draft
+            // note on the frames being watched. The same switch as the mic button beside Play.
+            Button(viewModel.voiceNotes.isOn ? "Turn Off Voice Notes" : "Turn On Voice Notes") {
+                guard !isEditingTextField() else { return }
+                viewModel.toggleVoiceNotes()
+            }
+            .keyboardShortcut("v", modifiers: [])
+            .disabled(plainKeysOff)
+
             Divider()
 
             Button("Pin Tool") { selectTool(.pin) }
@@ -170,7 +179,8 @@ struct ShotReviewCommands: Commands {
             .keyboardShortcut(.escape, modifiers: [])
             .disabled(
                 plainKeysOff
-                    || (viewModel.draftShapes.isEmpty && viewModel.draftRangeEnd == nil && viewModel.draftRangeStartMark == nil)
+                    || (viewModel.draftShapes.isEmpty && viewModel.draftRangeEnd == nil
+                        && viewModel.draftRangeStartMark == nil && viewModel.editingNoteId == nil)
             )
 
             Divider()

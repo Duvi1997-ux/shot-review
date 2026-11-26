@@ -96,6 +96,31 @@ final class PlayerHostNSView: NSView {
     }
 }
 
+// MARK: - Player Column Width
+
+/// The player column (player, transport, composer, shot strip) sits between the sidebar and the
+/// Notes panel. Its narrowest width is this fixed number, never something worked out from its
+/// content: a long shot name, file name or label then can't make the column ask for more room
+/// than the window has, which used to push the Notes panel off the right edge.
+enum PlayerColumnLayout {
+    /// Wide enough for the widest fixed row (the drawing tools and note field).
+    static let minWidth: CGFloat = 420
+}
+
+extension View {
+    /// Fills the room between the sidebar and the Notes panel. Content that is ever wider than
+    /// that room is cut off at the column's edge instead of reflowing the window.
+    func playerColumnFrame() -> some View {
+        frame(
+            minWidth: PlayerColumnLayout.minWidth,
+            maxWidth: .infinity,
+            maxHeight: .infinity,
+            alignment: .topLeading
+        )
+        .clipped()
+    }
+}
+
 // MARK: - Player & Canvas Container
 
 struct PlayerAndCanvasView: View {
@@ -108,6 +133,10 @@ struct PlayerAndCanvasView: View {
     let draftShapes: [DrawingShape]
     @Binding var draftNoteText: String
     @Binding var draftRangeEnd: Int?
+    /// The draft whose text, drawing and range are in the composer to be changed (nil: a new note).
+    var editingNote: Note? = nil
+    /// Voice notes while playing; nil hides the mic button (layout tests).
+    var voiceNotes: VoiceNoteController? = nil
     let noteFieldFocusTrigger: Int
     let activeJobForFilm: RenderJob?
     let waitingOnFinalDescription: String?
@@ -118,13 +147,19 @@ struct PlayerAndCanvasView: View {
     let onCommitShape: (DrawingShape) -> Void
     let onUndoShape: () -> Void
     let onClearShapes: () -> Void
+    var onCancelEditing: () -> Void = {}
+    var onToggleVoiceNotes: () -> Void = {}
+    /// The playhead moved to another shot. The default drops the composer's range, which belongs
+    /// to one shot.
+    var onShotChanged: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isNoteFieldFocused: Bool
 
     private var notesAtCurrentFrame: [Note] {
         guard let loc = playerController.currentLocation else { return [] }
-        return notes.filter { note in
+        // The note being changed is drawn from the composer's shapes, not twice.
+        return notes.filter { $0.id != editingNote?.id }.filter { note in
             if note.shotId == loc.shotId {
                 if let rangeEnd = note.rangeEnd, rangeEnd >= note.blendFrame {
                     return loc.blendFrame >= note.blendFrame && loc.blendFrame <= rangeEnd
@@ -199,7 +234,17 @@ struct PlayerAndCanvasView: View {
                         .padding(Brand.Space.s12)
                         .background(BrandChrome.badgeShape().fill(Brand.Colors.surface.opacity(0.85)))
                 }
+
+                // What is being heard right now, so Duvan can see voice notes are picking him up.
+                if let caption = voiceNotes?.liveCaption, !caption.isEmpty {
+                    VoiceLiveCaption(text: caption)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(Brand.Space.s12)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
             }
+            .animation(BrandMotion.press(reduceMotion: reduceMotion), value: voiceNotes?.liveCaption == nil)
             .frame(maxWidth: .infinity, minHeight: 280, maxHeight: .infinity)
             .clipShape(BrandChrome.panelShape())
             .overlay(
@@ -211,7 +256,9 @@ struct PlayerAndCanvasView: View {
             VStack(spacing: Brand.Space.s8) {
                 TransportBarView(
                     film: film,
-                    playerController: playerController
+                    playerController: playerController,
+                    voiceNotes: voiceNotes,
+                    onToggleVoiceNotes: onToggleVoiceNotes
                 )
 
                 Divider()
@@ -224,6 +271,8 @@ struct PlayerAndCanvasView: View {
                     draftRangeEnd: $draftRangeEnd,
                     currentLocation: playerController.currentLocation,
                     currentShotLastBlendFrame: currentShotLastBlendFrame,
+                    editingNote: editingNote,
+                    onCancelEditing: onCancelEditing,
                     hasDraftShapes: !draftShapes.isEmpty,
                     canSubmitNote: canSubmitNote,
                     isNoteFieldFocused: $isNoteFieldFocused,
@@ -247,6 +296,7 @@ struct PlayerAndCanvasView: View {
                     notes: notes,
                     selectedNoteId: selectedNoteId,
                     draftRangeEnd: draftRangeEnd,
+                    liveVoiceFilmFrames: voiceNotes?.liveMarkerFilmFrames ?? [],
                     onSeek: { frame in
                         playerController.pause()
                         playerController.seek(toFilmFrame: frame)
@@ -277,7 +327,11 @@ struct PlayerAndCanvasView: View {
         }
         .onChange(of: playerController.currentShotId) { _, _ in
             // Range end belongs to the current shot; clear if user scrubs to another shot.
-            draftRangeEnd = nil
+            if let onShotChanged {
+                onShotChanged()
+            } else {
+                draftRangeEnd = nil
+            }
         }
     }
 }
@@ -291,6 +345,9 @@ private struct DrawingAndComposerBarView: View {
     @Binding var draftRangeEnd: Int?
     let currentLocation: FilmFrameLocation?
     let currentShotLastBlendFrame: Int?
+    /// The draft being changed; the composer then saves to it instead of making a new note.
+    let editingNote: Note?
+    let onCancelEditing: () -> Void
     let hasDraftShapes: Bool
     let canSubmitNote: Bool
     var isNoteFieldFocused: FocusState<Bool>.Binding
@@ -307,144 +364,187 @@ private struct DrawingAndComposerBarView: View {
     ]
 
     var body: some View {
-        HStack(spacing: Brand.Space.s8) {
-            // 5 Drawing Tool Buttons (1–5)
-            HStack(spacing: Brand.Space.s4) {
-                ForEach(Self.toolSpecs, id: \.kind) { spec in
-                    let isSelected = activeTool == spec.kind
-                    Button {
-                        activeTool = spec.kind
-                    } label: {
-                        Image(systemName: spec.symbol)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(isSelected ? Brand.Colors.accent : Brand.Colors.text2)
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(isSelected ? Brand.Colors.accentSoft : Brand.Colors.raised))
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(isSelected ? Brand.Colors.accent : Brand.Colors.line, lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("\(spec.title) (\(spec.key))")
-                    .accessibilityLabel("\(spec.title) tool")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            Divider()
-                .frame(height: 18)
-                .overlay(Brand.Colors.line)
-
-            // 3 Drawing Color Dots (Accent Orange, White, System Red)
-            HStack(spacing: 6) {
-                ForEach(DrawingColor.allCases, id: \.self) { color in
-                    let isSelected = activeColor == color
-                    Button {
-                        activeColor = color
-                    } label: {
-                        Circle()
-                            .fill(DrawingCanvasView.swiftUIColor(for: color))
-                            .frame(width: 14, height: 14)
-                            .padding(3)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(isSelected ? Brand.Colors.text : Brand.Colors.line, lineWidth: isSelected ? 1.5 : 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(colorLabel(for: color))
-                    .accessibilityLabel("\(colorLabel(for: color)) drawing color")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            // Undo & Clear Shapes
-            HStack(spacing: Brand.Space.s4) {
-                Button(action: onUndoShape) {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(BrandCircleIconButtonStyle(size: 26))
-                .disabled(!hasDraftShapes)
-                .help("Undo last shape (⌘Z)")
-                .accessibilityLabel("Undo last shape")
-
-                Button(action: onClearShapes) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .buttonStyle(BrandCircleIconButtonStyle(size: 26))
-                .disabled(!hasDraftShapes && draftRangeEnd == nil)
-                .help("Clear shapes and range (Esc, undo with ⌘Z)")
-                .accessibilityLabel("Clear drawing")
-            }
-
-            // Optional Frame Range Chip (Shift-click on timeline)
-            if let loc = currentLocation, let rangeEnd = draftRangeEnd, rangeEnd > loc.blendFrame {
+        // Two rows: the drawing tools, then the note field with the whole width to itself. On one
+        // row, a note with a frame range (every voice note has one) left the field a few letters wide.
+        VStack(alignment: .leading, spacing: Brand.Space.s8) {
+            HStack(spacing: Brand.Space.s8) {
+                // 5 Drawing Tool Buttons (1–5)
                 HStack(spacing: Brand.Space.s4) {
-                    Text("f \(loc.blendFrame)–\(rangeEnd)")
-                        .font(Brand.Font.mono(11, weight: .medium))
-                        .foregroundStyle(Brand.Colors.accent)
-                        // VoiceOver: adjust the range end one frame at a time (A2).
-                        .accessibilityLabel("Frame range end")
-                        .accessibilityValue("Frames \(loc.blendFrame) to \(rangeEnd)")
-                        .accessibilityAdjustableAction { direction in
-                            let upper = currentShotLastBlendFrame ?? Int.max
-                            switch direction {
-                            case .increment:
-                                draftRangeEnd = min(upper, rangeEnd + 1)
-                            case .decrement:
-                                // Stepping below the note's own frame clears the range.
-                                draftRangeEnd = rangeEnd - 1 > loc.blendFrame ? rangeEnd - 1 : nil
-                            @unknown default:
-                                break
-                            }
+                    ForEach(Self.toolSpecs, id: \.kind) { spec in
+                        let isSelected = activeTool == spec.kind
+                        Button {
+                            activeTool = spec.kind
+                        } label: {
+                            Image(systemName: spec.symbol)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(isSelected ? Brand.Colors.accent : Brand.Colors.text2)
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(isSelected ? Brand.Colors.accentSoft : Brand.Colors.raised))
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(isSelected ? Brand.Colors.accent : Brand.Colors.line, lineWidth: 1)
+                                )
                         }
-                    Button {
-                        draftRangeEnd = nil
-                    } label: {
+                        .buttonStyle(.plain)
+                        .help("\(spec.title) (\(spec.key))")
+                        .accessibilityLabel("\(spec.title) tool")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+
+                Divider()
+                    .frame(height: 18)
+                    .overlay(Brand.Colors.line)
+
+                // 3 Drawing Color Dots (Accent Orange, White, System Red)
+                HStack(spacing: 6) {
+                    ForEach(DrawingColor.allCases, id: \.self) { color in
+                        let isSelected = activeColor == color
+                        Button {
+                            activeColor = color
+                        } label: {
+                            Circle()
+                                .fill(DrawingCanvasView.swiftUIColor(for: color))
+                                .frame(width: 14, height: 14)
+                                .padding(3)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(isSelected ? Brand.Colors.text : Brand.Colors.line, lineWidth: isSelected ? 1.5 : 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(colorLabel(for: color))
+                        .accessibilityLabel("\(colorLabel(for: color)) drawing color")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+
+                // Undo & Clear Shapes
+                HStack(spacing: Brand.Space.s4) {
+                    Button(action: onUndoShape) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(BrandCircleIconButtonStyle(size: 26))
+                    .disabled(!hasDraftShapes)
+                    .help("Undo last shape (⌘Z)")
+                    .accessibilityLabel("Undo last shape")
+
+                    Button(action: onClearShapes) {
                         Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(BrandCircleIconButtonStyle(size: 26))
+                    .disabled(!hasDraftShapes && draftRangeEnd == nil)
+                    .help("Clear shapes and range (Esc, undo with ⌘Z)")
+                    .accessibilityLabel("Clear drawing")
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: Brand.Space.s8) {
+                // While a draft is being changed: which one, and a way out that leaves it as it was.
+                if let editingNote {
+                    HStack(spacing: Brand.Space.s4) {
+                        Image(systemName: editingNote.isVoiceNote ? "mic.fill" : "pencil")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(Brand.Colors.accent)
+                            .accessibilityHidden(true)
+                        Text("Editing f \(editingNote.blendFrame)")
+                            .font(Brand.Font.mono(11, weight: .medium))
+                            .foregroundStyle(Brand.Colors.accent)
+                            .lineLimit(1)
+                        Button(action: onCancelEditing) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Brand.Colors.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop editing; the note stays as it was (Esc)")
+                        .accessibilityLabel("Stop editing the note")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear frame range")
+                    .padding(.horizontal, Brand.Space.s8)
+                    .padding(.vertical, Brand.Space.s4)
+                    .brandBadge(fill: Brand.Colors.accentSoft)
+                    .fixedSize()
                 }
-                .padding(.horizontal, Brand.Space.s8)
-                .padding(.vertical, Brand.Space.s4)
-                .brandBadge(fill: Brand.Colors.accentSoft)
-            }
 
-            // Inline Note Text Field (Return saves draft immediately)
-            TextField("Note on this frame…", text: $draftNoteText)
-                .textFieldStyle(.plain)
-                .font(.callout)
-                .foregroundStyle(Brand.Colors.text)
-                .focused(isNoteFieldFocused)
-                .padding(.horizontal, Brand.Space.s12)
-                .padding(.vertical, BrandChrome.Inset.controlVertical)
-                .brandField()
-                .onSubmit {
-                    if canSubmitNote {
-                        onSubmitNote()
+                // Optional Frame Range Chip (Shift-click on timeline). A note being changed keeps its own
+                // first frame, wherever the playhead is.
+                if let loc = currentLocation, let rangeEnd = draftRangeEnd,
+                   rangeEnd > (editingNote?.blendFrame ?? loc.blendFrame) {
+                    let loc = (blendFrame: editingNote?.blendFrame ?? loc.blendFrame, shotId: loc.shotId)
+                    HStack(spacing: Brand.Space.s4) {
+                        Text("f \(loc.blendFrame)–\(rangeEnd)")
+                            .font(Brand.Font.mono(11, weight: .medium))
+                            .foregroundStyle(Brand.Colors.accent)
+                            .lineLimit(1)
+                            // VoiceOver: adjust the range end one frame at a time (A2).
+                            .accessibilityLabel("Frame range end")
+                            .accessibilityValue("Frames \(loc.blendFrame) to \(rangeEnd)")
+                            .accessibilityAdjustableAction { direction in
+                                let upper = currentShotLastBlendFrame ?? Int.max
+                                switch direction {
+                                case .increment:
+                                    draftRangeEnd = min(upper, rangeEnd + 1)
+                                case .decrement:
+                                    // Stepping below the note's own frame clears the range.
+                                    draftRangeEnd = rangeEnd - 1 > loc.blendFrame ? rangeEnd - 1 : nil
+                                @unknown default:
+                                    break
+                                }
+                            }
+                        Button {
+                            draftRangeEnd = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Brand.Colors.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear frame range")
                     }
+                    .padding(.horizontal, Brand.Space.s8)
+                    .padding(.vertical, Brand.Space.s4)
+                    .brandBadge(fill: Brand.Colors.accentSoft)
+                    .fixedSize()
                 }
-                // Esc stops typing (the text stays), so the playback keys work again.
-                .onExitCommand {
-                    isNoteFieldFocused.wrappedValue = false
-                    NSApp.keyWindow?.makeFirstResponder(nil)
-                }
-                .help("Press Return to save draft note, Esc to stop typing (Shift-click the timeline, or I and O, for a frame range)")
 
-            Button(action: onSubmitNote) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .semibold))
+                // Inline Note Text Field (Return saves draft immediately)
+                TextField(editingNote == nil ? "Note on this frame…" : "Change the note…", text: $draftNoteText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(Brand.Colors.text)
+                    .focused(isNoteFieldFocused)
+                    .padding(.horizontal, Brand.Space.s12)
+                    .padding(.vertical, BrandChrome.Inset.controlVertical)
+                    .brandField()
+                    .onSubmit {
+                        if canSubmitNote {
+                            onSubmitNote()
+                        }
+                    }
+                    // Esc stops typing (the text stays), so the playback keys work again.
+                    .onExitCommand {
+                        isNoteFieldFocused.wrappedValue = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                    }
+                    .help(
+                        editingNote == nil
+                            ? "Press Return to save draft note, Esc to stop typing (Shift-click the timeline, or I and O, for a frame range)"
+                            : "Press Return to save your changes to the note, Esc to stop typing"
+                    )
+
+                Button(action: onSubmitNote) {
+                    Image(systemName: editingNote == nil ? "plus" : "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(BrandCircleIconButtonStyle(size: 28))
+                .disabled(!canSubmitNote)
+                .help(editingNote == nil ? "Add draft note (Return)" : "Save changes to the note (Return)")
+                .accessibilityLabel(editingNote == nil ? "Add draft note" : "Save changes to the note")
             }
-            .buttonStyle(BrandCircleIconButtonStyle(size: 28))
-            .disabled(!canSubmitNote)
-            .help("Add draft note (Return)")
-            .accessibilityLabel("Add draft note")
         }
     }
 
@@ -555,6 +655,8 @@ private struct PlayerEmptyViewport: View {
 private struct TransportBarView: View {
     let film: Film
     let playerController: PlayerController
+    let voiceNotes: VoiceNoteController?
+    let onToggleVoiceNotes: () -> Void
 
     var body: some View {
         HStack(spacing: Brand.Space.s12) {
@@ -614,6 +716,15 @@ private struct TransportBarView: View {
                 .disabled(playerController.totalFrames == 0)
                 .help("Next shot (↓)")
                 .accessibilityLabel("Next shot")
+
+                if let voiceNotes {
+                    VoiceNotesButton(
+                        phase: voiceNotes.phase,
+                        isEnabled: playerController.hasPlayableVideo || voiceNotes.isOn,
+                        action: onToggleVoiceNotes
+                    )
+                    .padding(.leading, Brand.Space.s4)
+                }
             }
 
             Divider()
@@ -625,19 +736,30 @@ private struct TransportBarView: View {
                 VideoFrameReadoutView(film: film, videoFrame: playerController.currentVideoFrame)
                     .layoutPriority(1)
             } else {
-                // Timecode + Shot/Blender Frame Badge
+                // Timecode + Shot/Blender Frame Badge. Like the video readout, it wins over the rate and
+                // size on the right when space is short.
                 HStack(spacing: Brand.Space.s8) {
                     Text(playerController.timecodeText)
                         .font(Brand.Font.mono(13, weight: .medium))
                         .foregroundStyle(Brand.Colors.text)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                         .accessibilityLabel("Timecode \(playerController.timecodeText)")
 
+                    // One line, shortened in the middle, and the first thing to give way: a long shot
+                    // name must never widen the bar (it used to push the Notes panel off the window).
                     Text(playerController.shotFrameBadgeText)
                         .font(Brand.Font.mono(12, weight: .medium))
                         .foregroundStyle(Brand.Colors.accent)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(BrandChrome.Inset.chip)
                         .brandBadge(fill: Brand.Colors.accentSoft)
+                        .layoutPriority(-1)
+                        .help(playerController.shotFrameBadgeText)
+                        .accessibilityLabel(playerController.shotFrameBadgeAccessibilityText)
                 }
+                .layoutPriority(1)
             }
 
             // Rational FPS & Resolution readout: shown whole, or only the rate, or not at all when the
@@ -661,6 +783,138 @@ private struct TransportBarView: View {
     }
 }
 
+// MARK: - Voice Notes Button & Live Caption
+
+/// The mic button beside the transport controls. Off: a plain icon button. On: orange, like a
+/// selected drawing tool. Listening: a ring around it that slowly fades in and out.
+private struct VoiceNotesButton: View {
+    let phase: VoiceNoteController.Phase
+    let isEnabled: Bool
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isOn: Bool { phase != .off }
+    private var isHearing: Bool { phase == .listening || phase == .finishing }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if phase == .preparing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                } else {
+                    Image(systemName: isOn ? "mic.fill" : "mic")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isOn ? Brand.Colors.accent : Brand.Colors.text)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .background(Circle().fill(isOn ? Brand.Colors.accentSoft : Brand.Colors.raised))
+            .overlay(Circle().strokeBorder(isOn ? Brand.Colors.accent : Brand.Colors.line, lineWidth: 1))
+            .overlay {
+                if isHearing {
+                    VoiceListeningRing(reduceMotion: reduceMotion)
+                        .transition(.opacity)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(VoiceNotesButtonStyle())
+        .disabled(!isEnabled)
+        .animation(BrandMotion.press(reduceMotion: reduceMotion), value: phase)
+        .help(helpText)
+        .accessibilityLabel("Voice notes")
+        .accessibilityValue(accessibilityValue)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private var helpText: String {
+        switch phase {
+        case .off:
+            "Voice notes: talk while the film plays and each thing you say becomes a draft note on those frames (V)"
+        case .preparing:
+            "Getting voice notes ready…"
+        case .ready:
+            "Voice notes are on. Press Play and talk; press V to turn them off"
+        case .listening:
+            "Listening. What you say becomes draft notes on the frames you're watching (V turns voice notes off)"
+        case .finishing:
+            "Paused. Still listening until you stop talking"
+        }
+    }
+
+    private var accessibilityValue: String {
+        switch phase {
+        case .off: "Off"
+        case .preparing: "Getting ready"
+        case .ready: "On, waiting for Play"
+        case .listening, .finishing: "Listening"
+        }
+    }
+}
+
+/// Same press feedback as the other transport buttons; the button draws its own circle.
+private struct VoiceNotesButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? BrandMotion.pressScale : 1.0)
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.85 : 1.0))
+            .animation(BrandMotion.press(reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+/// The "microphone is open" ring. It only changes opacity (no size change beside the picture
+/// Duvan is watching); with Reduce Motion on it is a steady ring.
+private struct VoiceListeningRing: View {
+    let reduceMotion: Bool
+    @State private var isDim = false
+
+    var body: some View {
+        Circle()
+            .strokeBorder(Brand.Colors.accent, lineWidth: 2)
+            .padding(-3)
+            .opacity(isDim ? BrandMotion.listeningPulseLowOpacity : 1.0)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(BrandMotion.listeningPulse) {
+                    isDim = true
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// The phrase being said, over the bottom of the picture. Fixed colors: it sits on video.
+private struct VoiceLiveCaption: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Brand.Space.s8) {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(BrandChrome.Drawing.accent)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .truncationMode(.head)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, Brand.Space.s12)
+        .padding(.vertical, Brand.Space.s8)
+        .background(BrandChrome.fieldShape().fill(BrandChrome.Drawing.labelBacking))
+        .frame(maxWidth: 520)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Hearing: \(text)")
+    }
+}
+
 // MARK: - Video Frame Readout
 
 /// `f 412 · 00:00:17:03 · ONER_final.blend f 412`: the video frame and timecode, then where the frame
@@ -673,39 +927,46 @@ private struct VideoFrameReadoutView: View {
         let map = film.video?.map
         let parts = VideoFrameReadout.sourceParts(map: map, videoFrame: videoFrame)
         let full = VideoFrameReadout.text(map: map, videoFrame: videoFrame, fps: film.fps)
-        HStack(spacing: Brand.Space.s8) {
-            Text("f \(videoFrame) · \(VideoTimecode.string(videoFrame: videoFrame, fps: film.fps)) ·")
-                .font(Brand.Font.mono(13, weight: .medium))
-                .foregroundStyle(Brand.Colors.text)
-                .fixedSize()
-
-            if !parts.isEmpty {
-                // Whole when it fits; then without the ".blend" extension; only then are the file names
-                // shortened. The Blender frame and camera labels (`f 605 (S4L / S4R)`) are what Duvan acts
-                // on, so they always stay whole.
-                ViewThatFits(in: .horizontal) {
-                    sourceBadge(Text(parts.map(\.text).joined(separator: " / ")).fixedSize())
-                    sourceBadge(Text(parts.map { "\(Self.stem($0.file)) \($0.detail)" }.joined(separator: " / ")).fixedSize())
-                    sourceBadge(
-                        HStack(spacing: 0) {
-                            ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
-                                if index > 0 {
-                                    Text(" / ").fixedSize()
-                                }
-                                Text(Self.stem(part.file))
-                                    .truncationMode(.middle)
-                                Text(" \(part.detail)")
-                                    .fixedSize()
-                            }
-                        }
-                    )
+        let frameAndTimecode = "f \(videoFrame) · \(VideoTimecode.string(videoFrame: videoFrame, fps: film.fps))"
+        let head = headText("\(frameAndTimecode) ·")
+        Group {
+            if parts.isEmpty {
+                HStack(spacing: Brand.Space.s8) {
+                    head.layoutPriority(1)
+                    Text("not mapped")
+                        .font(Brand.Font.mono(12, weight: .medium))
+                        .foregroundStyle(Brand.Colors.text2)
+                        .lineLimit(1)
+                        .padding(BrandChrome.Inset.chip)
+                        .brandBadge()
                 }
             } else {
-                Text("not mapped")
-                    .font(Brand.Font.mono(12, weight: .medium))
-                    .foregroundStyle(Brand.Colors.text2)
-                    .padding(BrandChrome.Inset.chip)
-                    .brandBadge()
+                // The frame and timecode stay whole; the badge takes what is left. Whole when it fits;
+                // then without the ".blend" extension; then only the Blender frame and camera labels
+                // (`f 605 (S4L / S4R)`, what Duvan acts on), shortened in the middle when they are long.
+                // When there isn't room for even a short badge it goes, instead of shrinking to an
+                // empty pill and squeezing the timecode. The badge must never be wider than the room
+                // it is given, or the whole window reflows. The tooltip has it all.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Brand.Space.s8) {
+                        head.fixedSize()
+                        sourceBadge(Text(parts.map(\.text).joined(separator: " / ")).fixedSize())
+                    }
+                    HStack(spacing: Brand.Space.s8) {
+                        head.fixedSize()
+                        sourceBadge(Text(parts.map { "\(Self.stem($0.file)) \($0.detail)" }.joined(separator: " / ")).fixedSize())
+                    }
+                    HStack(spacing: Brand.Space.s8) {
+                        head.fixedSize()
+                        sourceBadge(
+                            Text(parts.map(\.detail).joined(separator: " / "))
+                                .truncationMode(.middle)
+                                .frame(minWidth: Self.shortestBadgeText, idealWidth: Self.shortestBadgeText)
+                        )
+                    }
+                    // No badge follows, so no dot to lead into it.
+                    headText(frameAndTimecode)
+                }
             }
         }
         .help(full)
@@ -713,9 +974,19 @@ private struct VideoFrameReadoutView: View {
         .accessibilityLabel(full)
     }
 
+    /// The least text a shortened badge may show (about `f 540 (S…l)`); with less room there is no badge.
+    private static let shortestBadgeText: CGFloat = 88
+
     /// `ONER_final` for `ONER_final.blend`.
     private static func stem(_ file: String) -> String {
         (file as NSString).deletingPathExtension
+    }
+
+    private func headText(_ text: String) -> some View {
+        Text(text)
+            .font(Brand.Font.mono(13, weight: .medium))
+            .foregroundStyle(Brand.Colors.text)
+            .lineLimit(1)
     }
 
     private func sourceBadge(_ text: some View) -> some View {
@@ -824,6 +1095,8 @@ struct TimelineScrubberView: View {
     let notes: [Note]
     let selectedNoteId: UUID?
     let draftRangeEnd: Int?
+    /// Frames of the phrases being said right now: provisional voice markers.
+    var liveVoiceFilmFrames: [Int] = []
     let onSeek: (Int) -> Void
     let onSelectNote: (Note) -> Void
     let onSetRangeEnd: (Int) -> Void
@@ -917,23 +1190,46 @@ struct TimelineScrubberView: View {
                 ForEach(notes) { note in
                     let pinX = xPosition(forFilmFrame: note.filmFrame, total: total, width: width)
                     let isSelected = note.id == selectedNoteId
+                    // A voice note's pin is a little larger and carries a mic.
+                    let pinSize: CGFloat = (note.isVoiceNote ? 11 : 8) + (isSelected ? 2 : 0)
                     Button {
                         onSelectNote(note)
                     } label: {
                         Circle()
                             .fill(pinColor(for: note.status))
-                            .frame(width: isSelected ? 10 : 8, height: isSelected ? 10 : 8)
+                            .frame(width: pinSize, height: pinSize)
                             .overlay(
                                 Circle()
                                     .strokeBorder(BrandChrome.OnVideo.pinOutline, lineWidth: 1)
                             )
+                            .overlay {
+                                if note.isVoiceNote {
+                                    Image(systemName: "mic.fill")
+                                        .font(.system(size: pinSize - 5, weight: .bold))
+                                        .foregroundStyle(BrandChrome.OnVideo.pinOutline)
+                                }
+                            }
                     }
                     .buttonStyle(.plain)
-                    .offset(x: pinX - (isSelected ? 5 : 4), y: 11)
+                    .offset(x: pinX - pinSize / 2, y: 11)
                     .help(note.text.isEmpty ? "Note at f \(note.blendFrame)" : "f \(note.blendFrame): \(note.text)")
-                    .accessibilityLabel(note.text.isEmpty ? "Note at frame \(note.blendFrame)" : "Note at frame \(note.blendFrame): \(note.text)")
+                    .accessibilityLabel(
+                        (note.isVoiceNote ? "Voice note" : "Note")
+                            + (note.text.isEmpty ? " at frame \(note.blendFrame)" : " at frame \(note.blendFrame): \(note.text)")
+                    )
                     .accessibilityValue(NoteStatusBadge.title(for: note.status))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+
+                // Phrases still being said: where their notes will land once the phrase is over.
+                ForEach(Array(liveVoiceFilmFrames.enumerated()), id: \.offset) { _, frame in
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Brand.Colors.accent)
+                        .frame(width: 12, height: 12)
+                        .offset(x: xPosition(forFilmFrame: frame, total: total, width: width) - 6, y: 11)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(height: 34)

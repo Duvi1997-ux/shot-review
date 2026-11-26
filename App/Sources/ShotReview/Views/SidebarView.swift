@@ -99,9 +99,13 @@ struct SidebarView: View {
                             .accessibilityLabel("Claude is working on this film")
                     }
                 }
+                // One line: a long subtitle (many versions, a long status) used to wrap and make the row taller.
                 Text(subtitle(for: film))
                     .font(.caption)
                     .foregroundStyle(Brand.Colors.text2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(subtitle(for: film))
             }
             Spacer()
             if openCount > 0 {

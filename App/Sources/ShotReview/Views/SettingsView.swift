@@ -45,6 +45,7 @@ struct SettingsView: View {
             previewDefaultsSection
             renderPrioritySection
             renderOnSection
+            voiceNotesSection
             storageSection
             hubDiagnosticsSection
         }
@@ -423,7 +424,41 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 6: Storage & Clean-Up
+    // MARK: - Section 6: Voice Notes
+
+    private var voiceNotesSection: some View {
+        Section {
+            Stepper(
+                value: Binding(
+                    get: { viewModel.settings.voiceNoteReactionDelay },
+                    set: { newDelay in
+                        // Whole tenths, so stepping up and down lands on the same values.
+                        let tenths = (newDelay * 10).rounded() / 10
+                        viewModel.updateSettings(PatchSettingsRequest(voiceReactionDelay: tenths))
+                    }
+                ),
+                in: VoiceNoteTiming.reactionDelayRange,
+                step: 0.1
+            ) {
+                HStack {
+                    Text("Pin notes earlier by")
+                    Spacer()
+                    Text(String(format: "%.1f s", viewModel.settings.voiceNoteReactionDelay))
+                        .font(Brand.Font.mono(13, weight: .semibold))
+                        .foregroundStyle(Brand.Colors.text)
+                }
+            }
+            .accessibilityValue(String(format: "%.1f seconds", viewModel.settings.voiceNoteReactionDelay))
+        } header: {
+            Label("Voice Notes", systemImage: "mic")
+        } footer: {
+            Text("Turn voice notes on with the mic button beside Play, or press V. While the film plays, what you say becomes draft notes on the frames you were watching; a one-second pause starts a new note. Each note is pinned a little before your first word, because you see something before you start talking. Speech is recognized on this Mac and nothing is sent to Claude until you press Send.")
+                .font(.caption)
+                .foregroundStyle(Brand.Colors.text2)
+        }
+    }
+
+    // MARK: - Section 7: Storage & Clean-Up
 
     private var storageSection: some View {
         Section {
@@ -506,7 +541,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 7: Hub Diagnostics
+    // MARK: - Section 8: Hub Diagnostics
 
     private var hubDiagnosticsSection: some View {
         Section {

@@ -146,6 +146,12 @@ enum BrandMotion {
         reduceMotion ? .easeOut(duration: 0.10) : easeOut(duration: pressDuration)
     }
 
+    /// The "microphone is open" ring fades between full and this opacity.
+    static let listeningPulseLowOpacity: Double = 0.3
+    /// The listening ring's slow fade (opacity only, 1 s each way, ease-in-out). Not used under
+    /// Reduce Motion, where the ring is steady.
+    static let listeningPulse: Animation = easeInOut(duration: 1.0).repeatForever(autoreverses: true)
+
     /// Panel and state change animation: 200ms ease-out, fades cleanly under Reduce Motion.
     static func panel(reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeOut(duration: 0.12) : easeOut(duration: panelDuration)

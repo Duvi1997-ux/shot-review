@@ -17,6 +17,19 @@ Open a finished video (`.mp4`, `.mov`, `.m4v`) the same way, or let Claude open 
 
 `shot_open` inputs: `path` (a `.blend` or a `.mp4` / `.mov` / `.m4v`) and an optional `map` (the sidecar JSON object, videos only).
 
+### Voice notes while playing
+
+Turn on the mic button beside Play (or press `V`), press Play and talk. Each thing you say becomes a **draft** note on the frames you were watching:
+
+- A pause of about a second starts a new note. A note starts where you began speaking and its range ends where you stopped, never past the end of that shot.
+- Each note is pinned half a second before your first word, to make up for reaction time (**Settings → Voice Notes**, 0–2 s).
+- A note shows up two to three seconds after you finish saying it: the recognizer runs about a second behind, and the note waits to see whether you carry on.
+- Pause stops listening once you stop talking, so you can finish a sentence (the microphone closes about a second and a half after Pause if you say nothing, eight seconds at most). Stepping, scrubbing or pausing mid-sentence still lands the note on the right frames.
+- Voice notes carry a mic on the timeline and a "Voice" badge in the Notes panel. Nothing is sent by itself: read them, fix a misheard word or draw on them with the pencil button on a draft, delete the ones you don't want, then Send (`⌘↩`) as usual.
+- Speech is recognized on this Mac (Apple's Speech framework, in the language macOS is set to). The first time, macOS asks for the microphone, and may download the speech model.
+
+The pencil button works on any draft, typed or spoken: it puts the note back in the note field on its own frame; Return saves the changes and Esc leaves the note as it was.
+
 ## Render on the render PC
 
 Shot Review can send renders to the office render PC (a Windows machine running Flamenco) instead of this Mac. You watch them in the Renders list like any other render: progress bar, frames, time left, Pause and Stop. Use it for finals, or for previews too.
@@ -52,6 +65,7 @@ There is one render at a time per machine, so a final on the PC never holds up a
 | `⇧←` / `⇧→` | Step back / forward 10 frames |
 | `↑` / `↓` | Previous / Next shot |
 | `N` | New note at current frame |
+| `V` | Turn voice notes on / off (the mic button beside Play) |
 | `1` – `5` | Drawing tools (Pin, Arrow, Box, Ellipse, Pen) |
 | `I` / `O` | Set frame range start / end at the playhead |
 | `Esc` | Cancel current draft drawing; in the note field, stop typing |
@@ -61,7 +75,7 @@ There is one render at a time per machine, so a final on the PC never holds up a
 | `⌘⇧R` | Render Final… (`.blend` films only) |
 | `⌘⌥F` | Check Fixes (Before / After) |
 
-The plain keys (Space, arrows, N, Return, 1–5, I, O, Esc) pause while you type in a text field; click outside the field, press Return or Esc to get them back.
+The plain keys (Space, arrows, N, V, Return, 1–5, I, O, Esc) pause while you type in a text field; click outside the field, press Return or Esc to get them back.
 
 ## Building & Installing
 

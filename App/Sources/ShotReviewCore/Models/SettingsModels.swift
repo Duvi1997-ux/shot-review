@@ -98,6 +98,10 @@ public struct AppSettings: Codable, Equatable, Hashable, Sendable {
     public var previewTarget: RenderTarget
     public var finalTarget: RenderTarget
     public var renderPC: RenderPCSettings
+    /// Voice notes: seconds a note is pinned before the first word, to make up for reaction time.
+    /// Optional so a settings file from before voice notes still loads; read it through
+    /// `voiceNoteReactionDelay`.
+    public var voiceReactionDelay: Double?
 
     public init(
         blenderPath: String = AppSettings.defaultBlenderPath,
@@ -106,7 +110,8 @@ public struct AppSettings: Codable, Equatable, Hashable, Sendable {
         finalPriority: RenderPriority = .background,
         previewTarget: RenderTarget = .thisMac,
         finalTarget: RenderTarget = .renderPC,
-        renderPC: RenderPCSettings = RenderPCSettings()
+        renderPC: RenderPCSettings = RenderPCSettings(),
+        voiceReactionDelay: Double? = nil
     ) {
         self.blenderPath = blenderPath
         self.defaultPreviewSettings = defaultPreviewSettings
@@ -115,9 +120,10 @@ public struct AppSettings: Codable, Equatable, Hashable, Sendable {
         self.previewTarget = previewTarget
         self.finalTarget = finalTarget
         self.renderPC = renderPC
+        self.voiceReactionDelay = voiceReactionDelay
     }
 
-    /// Settings saved before the render PC existed lack the new keys; they get the defaults.
+    /// Settings saved before the render PC or voice notes existed lack the new keys; they get the defaults.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         blenderPath = try c.decode(String.self, forKey: .blenderPath)
@@ -127,5 +133,11 @@ public struct AppSettings: Codable, Equatable, Hashable, Sendable {
         previewTarget = try c.decodeIfPresent(RenderTarget.self, forKey: .previewTarget) ?? .thisMac
         finalTarget = try c.decodeIfPresent(RenderTarget.self, forKey: .finalTarget) ?? .renderPC
         renderPC = try c.decodeIfPresent(RenderPCSettings.self, forKey: .renderPC) ?? RenderPCSettings()
+        voiceReactionDelay = try c.decodeIfPresent(Double.self, forKey: .voiceReactionDelay)
+    }
+
+    /// The reaction delay to use: the stored value kept between 0 and 2 seconds, or 0.5 by default.
+    public var voiceNoteReactionDelay: TimeInterval {
+        VoiceNoteTiming.clampedReactionDelay(voiceReactionDelay)
     }
 }
