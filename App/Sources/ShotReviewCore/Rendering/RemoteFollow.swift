@@ -177,6 +177,8 @@ final class RemoteFollow {
         case .failure(FlamencoError.notFound):
             if control.stop == .detach { throw CancellationError() }
             try await endRemotely()
+            // Gone with every frame here: it finished and was tidied before a quit (or by another Mac).
+            if missingFrameCount() == 0 { return .finished }
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
             lastUsablePass = nil

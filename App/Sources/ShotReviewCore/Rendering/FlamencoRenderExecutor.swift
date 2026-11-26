@@ -247,6 +247,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         )
         do {
             try await follow.run()
+            // The PC is tidied: the queue forgets the Flamenco job before it encodes, so a quit during the
+            // encode never re-attaches to a job that is gone.
+            request.onRemoteJob?(nil, remote.attempt)
         } catch {
             // Contract with the queue: a failure that isn't a stop leaves no live job on the PC (it is
             // ended, or its stop is saved), and the queue is told so with a nil id.

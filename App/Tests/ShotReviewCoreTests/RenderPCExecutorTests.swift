@@ -587,7 +587,7 @@ struct RenderPCExecutorTests {
             "submitter": "shot-review", "film": "TestFilm", "shot": "sh010", "kind": "final",
             "revision": "2", "shotreview_job": f.uuid, "attempt": "1",
         ])
-        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
         #expect(f.recorder.stages.first == "Sending scene 0%")
         #expect(f.recorder.stages.contains("Sending scene 50%"))
         #expect(f.recorder.stages.contains("Sending scene 100%"))
@@ -673,7 +673,7 @@ struct RenderPCExecutorTests {
         let job = try #require(f.fake.submissions.first)
         #expect(job.settings["frames"] == .string("3,5-6"))
         #expect(job.settings["output_dir"] == .string("D:/Flamenco/renders/shotreview/\(f.uuid)-3"))
-        #expect(f.recorder.remoteJobs == ["nil@3", "job-1@3"])
+        #expect(f.recorder.remoteJobs == ["nil@3", "job-1@3", "nil@3"])
         #expect((1...6).allSatisfy(f.hasLocal))
         #expect(f.recorder.savedLines.count == 3)
         expectTidied(f, remoteId: "job-1", attempt: 3)
@@ -703,7 +703,7 @@ struct RenderPCExecutorTests {
 
         #expect(f.packer.requests.isEmpty)
         #expect(f.fake.submissions.map(\.type) == ["shotreview-cleanup"])
-        #expect(f.recorder.remoteJobs.isEmpty)
+        #expect(f.recorder.remoteJobs == ["nil@2"])
         #expect(f.recorder.handle != nil)
         #expect(f.hasLocal(1) && f.hasLocal(2))
         expectTidied(f, remoteId: "job-7", attempt: 2)
@@ -763,7 +763,7 @@ struct RenderPCExecutorTests {
         }
         try await f.run(f.request(.final))
         #expect(f.packer.requests.count == 2)
-        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
     }
 
     @Test func packHelperOutputIsParsed() async throws {
@@ -1006,7 +1006,7 @@ struct RenderPCExecutorTests {
         try await f.run(f.request(.final, remoteAttempt: 1), executor)
 
         #expect(f.fake.submissions.filter { $0.type == "shotreview-render" }.count == 1)
-        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
         #expect(f.hasLocal(1) && f.hasLocal(2))
         expectTidied(f, remoteId: "job-1", attempt: 1)
     }
@@ -1037,7 +1037,7 @@ struct RenderPCExecutorTests {
         #expect(Array(types.prefix(3)) == ["shotreview-cleanup", "shotreview-cleanup", "shotreview-render"])
         #expect(f.fake.submissions.prefix(2).map { $0.settings["folder"] } == [.string("\(f.uuid)-1"), .string("\(f.uuid)-2")])
         #expect(f.fake.submissions[2].settings["output_dir"] == .string("D:/Flamenco/renders/shotreview/\(f.uuid)-3"))
-        #expect(f.recorder.remoteJobs == ["nil@3", "job-3@3"])
+        #expect(f.recorder.remoteJobs == ["nil@3", "job-3@3", "nil@3"])
     }
 
     @Test func attemptIsReservedBeforeSubmit() async throws {
@@ -1237,7 +1237,7 @@ struct RenderPCExecutorTests {
         try await f.run(f.request(.final, remoteAttempt: 1), executor)
 
         #expect(f.fake.statusChanges.isEmpty)
-        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
         #expect(f.fake.submissions.filter { $0.type == "shotreview-render" }.count == 1)
         #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
         #expect(f.hasLocal(1) && f.hasLocal(2))
@@ -1342,7 +1342,7 @@ struct RenderPCExecutorTests {
             return "completed"
         }
         try await f.run(f.request(.final, remoteAttempt: 1), executor)
-        #expect(f.recorder.remoteJobs.suffix(2) == ["nil@2", "job-2@2"])
+        #expect(f.recorder.remoteJobs.suffix(3) == ["nil@2", "job-2@2", "nil@2"])
         let kept = PendingCancelStore(paths: f.paths).load()
         #expect(kept.map(\.attempt) == [1])
         #expect(kept.first?.isWatch == true)
@@ -1371,7 +1371,7 @@ struct RenderPCExecutorTests {
         try await f.run(resume, executor)
 
         #expect(f.fake.statusChanges.isEmpty)
-        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1"])
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
         #expect(f.fake.submissions.filter { $0.type == "shotreview-render" }.count == 1)
         #expect(f.hasLocal(1) && f.hasLocal(2))
         #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
@@ -1418,7 +1418,7 @@ struct RenderPCExecutorTests {
 
         try await f.run(f.request(.final, remoteAttempt: 2))
 
-        #expect(f.recorder.remoteJobs == ["a-2@2"])
+        #expect(f.recorder.remoteJobs == ["a-2@2", "nil@2"])
         #expect(f.fake.statusChanges == [.init(jobId: "a-1", status: "cancel-requested", reason: "Stopped in Shot Review")])
         #expect(Array(f.fake.deleted.prefix(1)) == ["a-1"])
         #expect(f.fake.submissions.first?.settings["folder"] == .string("\(f.uuid)-1"))
@@ -1547,7 +1547,7 @@ struct RenderPCExecutorTests {
         #expect(f.fake.deleted.first == "old-rev")
         let render = try #require(f.fake.submissions.first { $0.type == "shotreview-render" })
         #expect(render.metadata["revision"] == "2" && render.metadata["attempt"] == "2")
-        #expect(f.recorder.remoteJobs == ["nil@2", "job-2@2"])
+        #expect(f.recorder.remoteJobs == ["nil@2", "job-2@2", "nil@2"])
     }
 
     // I3
@@ -2345,5 +2345,46 @@ struct RenderPCExecutorTests {
         #expect(has("Stage: Starting on the render PC"))
         #expect(has("Job completed on the render PC"))
         #expect(lines.count < 20, "no per-pass lines: \(lines.count)")
+    }
+
+    // MARK: Finish review fixes
+
+    // A1: a follow that ends normally has tidied the PC; the queue must forget the Flamenco id before the encode.
+    @Test func aFinishedFollowReportsTheRemoteJobEnded() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1); f.writeRemote(2) }
+            return "completed"
+        }
+        try await f.run(f.request(.final))
+        #expect(f.recorder.remoteJobs.last == "nil@1")
+
+        // A re-attach that finishes says so too.
+        let g = try PCFixture(frames: 1...1)
+        defer { g.cleanup() }
+        g.writeRemote(1, attempt: 2)
+        g.fake.jobPoll = { _ in "completed" }
+        try await g.run(g.request(.final, remoteJobId: "job-7", remoteAttempt: 2))
+        #expect(g.recorder.remoteJobs == ["nil@2"])
+    }
+
+    // A1: a relaunch finds the job gone (it was tidied before the quit) and every frame on the Mac: done, not cancelled.
+    @Test func aJobGoneOnReattachWithEveryFrameHereFinishes() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.writeLocal(1)
+        f.writeLocal(2)
+        f.fake.jobPoll = { _ in throw FlamencoError.notFound }
+        try await f.run(f.request(.final, remoteJobId: "job-5", remoteAttempt: 1))
+        #expect(f.recorder.remoteJobs.last == "nil@1")
+
+        // A frame still missing: it was cancelled or deleted on the PC.
+        let g = try PCFixture(frames: 1...2)
+        defer { g.cleanup() }
+        g.writeLocal(1)
+        g.fake.jobPoll = { _ in throw FlamencoError.notFound }
+        #expect(await failure { try await g.run(g.request(.final, remoteJobId: "job-5", remoteAttempt: 1)) }
+            == RenderQueueError.remoteCancelled.localizedDescription)
     }
 }
