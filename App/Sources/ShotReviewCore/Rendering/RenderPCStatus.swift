@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import NetFS
-import os
 
 // MARK: - Status
 
@@ -138,92 +137,5 @@ public struct RenderPCChecker: Sendable {
             detail: "Ready · worker awake · job script v\(FlamencoRenderExecutor.jobScriptVersion)"
         )
         return (ready, finishedCleanups)
-    }
-}
-
-// MARK: - Time limits
-
-/// Waits that never hang the caller: the work may keep running after the time-out, the caller moves on.
-enum RenderPCAsync {
-    enum Outcome<T: Sendable>: Sendable {
-        case value(T)
-        case failure(any Error)
-        case timedOut
-    }
-
-    /// Runs `operation` in its own task and returns whichever comes first, it or the time-out. A late
-    /// result is dropped and the operation is cancelled on time-out. Cancelling the caller counts as a time-out.
-    static func race<T: Sendable>(
-        timeout: Duration,
-        _ operation: @escaping @Sendable () async throws -> T
-    ) async -> Outcome<T> {
-        let once = OnceBox<Outcome<T>>()
-        let work = Task.detached {
-            do { once.resume(.value(try await operation())) } catch { once.resume(.failure(error)) }
-        }
-        let timer = Task.detached {
-            try? await Task.sleep(for: timeout)
-            once.resume(.timedOut)
-        }
-        let outcome = await withTaskCancellationHandler {
-            await once.wait()
-        } onCancel: {
-            once.resume(.timedOut)
-        }
-        timer.cancel()
-        if case .timedOut = outcome { work.cancel() }
-        return outcome
-    }
-
-    /// Runs blocking file I/O (SMB can hang when the network drops) on a GCD thread, so no Swift
-    /// concurrency thread is ever stuck in it.
-    static func blocking<T: Sendable>(
-        timeout: Duration,
-        _ operation: @escaping @Sendable () throws -> T
-    ) async -> Outcome<T> {
-        let once = OnceBox<Outcome<T>>()
-        DispatchQueue.global(qos: .utility).async {
-            do { once.resume(.value(try operation())) } catch { once.resume(.failure(error)) }
-        }
-        let timer = Task.detached {
-            try? await Task.sleep(for: timeout)
-            once.resume(.timedOut)
-        }
-        let outcome = await withTaskCancellationHandler {
-            await once.wait()
-        } onCancel: {
-            once.resume(.timedOut)
-        }
-        timer.cancel()
-        return outcome
-    }
-}
-
-/// One value, delivered once, to one waiter (who may arrive before or after it).
-final class OnceBox<T: Sendable>: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
-    private var value: T?
-    private var waiter: CheckedContinuation<T, Never>?
-
-    func resume(_ newValue: T) {
-        let toResume: CheckedContinuation<T, Never>? = lock.withLock {
-            guard value == nil else { return nil }
-            value = newValue
-            let w = waiter
-            waiter = nil
-            return w
-        }
-        toResume?.resume(returning: newValue)
-    }
-
-    func wait() async -> T {
-        await withCheckedContinuation { continuation in
-            let ready: T? = lock.withLock {
-                if let value { return value }
-                waiter = continuation
-                return nil
-            }
-            if let ready { continuation.resume(returning: ready) }
-        }
     }
 }
