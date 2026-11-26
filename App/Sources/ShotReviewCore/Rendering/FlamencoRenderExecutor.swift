@@ -189,6 +189,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         if request.job.remoteJobId == nil {
             let shotFrames = Self.shotFrames(request.config)
             frames = request.job.kind == .final ? shotFrames.filter { !present.contains($0) } : shotFrames
+            // A preview whose PC job already finished (the app quit during the encode) has every frame of
+            // its own revision here: nothing to send again.
+            if request.job.remoteAttempt > 0, shotFrames.allSatisfy(present.contains) { frames = [] }
             guard !frames.isEmpty else {
                 log.append("[shotreview] Every frame is already on this Mac.")
                 return
@@ -424,7 +427,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         // An app quit: touch nothing. A relaunch adopts the job by its Shot Review id if it was accepted.
         if control.stop == .detach { throw CancellationError() }
         if case .failure(FlamencoError.server(let status, let message)) = submitted, (400..<500).contains(status) {
-            // A clear refusal: nothing was created.
+            // A clear refusal: nothing was created. Its reason lives only in the job log (never in the
+            // job's error message).
+            log.append("[shotreview] The render PC refused the job (\(status)): \(message)")
             throw FlamencoError.server(status: status, message: message)
         }
         // The answer was lost: the Manager may have accepted the job anyway (and may list it late).

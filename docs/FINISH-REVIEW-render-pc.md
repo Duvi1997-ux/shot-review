@@ -58,7 +58,7 @@ Full reports: `.superpowers/sdd/2026-11-25-render-pc-flamenco/finish-*.md` (in t
 | B16 | Stage texts are defined in three places, one typed out again by hand. | One list of stage texts. | Small |
 | B17 | The final sheet's speed caption shows even when the PC is unavailable. | Show it only when the PC can be picked. | Small |
 
-## Minor: can wait (19)
+## Minor: can wait (25)
 
 - **C1** Resume pressed right after Pause can, rarely, attach to the job that is being cancelled and fail (medium).
 - **C2** After the share remounts under another name, the folder watch stays on the old path (falls back to plain checking; never wrong).
@@ -67,6 +67,7 @@ Full reports: `.superpowers/sdd/2026-11-25-render-pc-flamenco/finish-*.md` (in t
 - **C5** In the final sheet the picker can flip to This Mac a moment after it opens, when the first check answers.
 - **C6–C13** Code tidying: two near-identical time-limit helpers, files holding more than their name says, lane bookkeeping, repeated settings-field helpers, per-poll work that could be reduced, test helpers copied across four test files, protocol overloads kept only for tests.
 - **C14–C19** The backlog already logged during the build (hand-off note, "minor (deferred)" lines): for example a film removed during a reload can come back, log lines for a flapping share aren't rate-limited, a hung copy shows "Copying frames" with no limit.
+- **C20–C25** From the re-review and the live test of the fixed build (2026-11-26): the Render PC status row gets about 3 pt shorter while checking, so the fields below jump once per check; the needs-setup text wraps in the middle of "Install Shot Review Jobs"; a settings change made through the hub (not the field) doesn't refresh the status row or an open final sheet until Check Again; frames can trickle in for 15–30 s after the PC finishes when this Mac's network is busy with other downloads; in the MCP's in-process mode (app closed) `shot_render` for a shot with a saved PC job starts a local render instead of saying so; a stranger could name a Shaman checkout after one of ours and be adopted through its suffix. **Show Setup Folder** did not open Finder under the tester's automation (the same call works from the Reveal buttons): try it by hand once.
 
 ## Not covered by this review
 

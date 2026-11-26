@@ -1324,6 +1324,36 @@ struct RenderPCExecutorTests {
         #expect(await failure { try await f.run(f.request(.final)) } == refusal.localizedDescription)
         #expect(f.fake.calls.filter { $0 == "jobs" }.count == 1)  // no second look: nothing was created
         #expect(PendingCancelStore(paths: f.paths).load().isEmpty)
+        // The Manager's reason is kept where the owner can read it: the job log, not the error message.
+        let log = try String(contentsOf: f.root.appendingPathComponent("job.log"), encoding: .utf8)
+        #expect(log.contains("refused the job (400): setting 'frames' is not valid"))
+    }
+
+    @Test func previewFinishedOnThePCWithEveryFrameHereSkipsThePC() async throws {
+        // A quit during the encode: the follow already forgot the Flamenco job (remoteJobId nil) but the
+        // attempt count says the PC rendered this revision, and every frame is on this Mac.
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.writeLocal(1)
+        f.writeLocal(2)
+
+        try await f.run(f.request(.preview, remoteAttempt: 1))
+
+        #expect(f.packer.requests.isEmpty)
+        #expect(f.fake.calls.isEmpty)
+        #expect(f.recorder.remoteJobs.isEmpty)
+    }
+
+    @Test func freshPreviewWithOldFramesStillRendersEveryFrame() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.writeLocal(1)
+        f.writeLocal(2)
+        f.fake.submitError = FlamencoError.server(status: 400, message: "stop here")
+
+        _ = await failure { try await f.run(f.request(.preview)) }
+
+        #expect(f.packer.requests.count == 1)  // a first attempt sends every frame, present or not
     }
 
     @Test func detachDuringTheLastCopyPassTouchesNothing() async throws {
