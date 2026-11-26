@@ -309,4 +309,32 @@ struct RenderPCClientTests {
         #expect(try await client(h, path: "/flamenco/").version() == "3.9.3")
         #expect(route.seen.map(\.path) == ["/api/v3/version", "/flamenco/api/v3/version", "/flamenco/api/v3/version"])
     }
+
+    @Test func unusableIdsThrowWithoutAnyRequest() async throws {
+        let h = host()
+        let route = FlamencoStub.register(host: h) { _ in .json("{}") }
+        let c = client(h)
+        let expected = FlamencoError.server(status: 0, message: "The render PC sent an id Shot Review can't use.")
+        await #expect(throws: expected) { _ = try await c.job(id: "../x") }
+        await #expect(throws: expected) { _ = try await c.tasks(jobId: "a/b") }
+        await #expect(throws: expected) { _ = try await c.logTail(taskId: "..") }
+        await #expect(throws: expected) { try await c.setStatus(jobId: "", status: "cancel-requested", reason: "r") }
+        await #expect(throws: expected) { try await c.deleteJob(id: "") }
+        await #expect(throws: expected) { try await c.deleteJob(id: ".") }
+        #expect(route.seen.isEmpty)
+    }
+
+    @Test func normalUUIDIdStillWorks() async throws {
+        let h = host()
+        let id = UUID().uuidString.lowercased()
+        let route = FlamencoStub.register(host: h) { _ in .json(#"{"id":"x","name":"n","status":"active","type":"t"}"#) }
+        _ = try await client(h).job(id: id)
+        #expect(route.seen.first?.path == "/api/v3/jobs/\(id)")
+    }
+
+    @Test func sessionNeverUsesACache() {
+        let config = FlamencoClient.makeSession().configuration
+        #expect(config.urlCache == nil)
+        #expect(config.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    }
 }

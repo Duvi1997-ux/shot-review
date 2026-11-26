@@ -155,6 +155,8 @@ public struct FlamencoClient: FlamencoAPI {
         config.urlCredentialStorage = nil
         config.waitsForConnectivity = false
         config.connectionProxyDictionary = [:]
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }
 
@@ -208,26 +210,31 @@ public struct FlamencoClient: FlamencoAPI {
     }
 
     public func job(id: String) async throws -> FlamencoJob {
-        try await get(["api", "v3", "jobs", id], as: FlamencoJob.self)
+        try Self.checkID(id)
+        return try await get(["api", "v3", "jobs", id], as: FlamencoJob.self)
     }
 
     public func tasks(jobId: String) async throws -> [FlamencoTask] {
+        try Self.checkID(jobId)
         struct Reply: Decodable { let tasks: [FlamencoTask]? }
         return try await get(["api", "v3", "jobs", jobId, "tasks"], as: Reply.self).tasks ?? []
     }
 
     public func logTail(taskId: String) async throws -> String {
+        try Self.checkID(taskId)
         let (data, status) = try await send("GET", ["api", "v3", "tasks", taskId, "logtail"])
         if status == 204 { return "" }
         return String(decoding: data, as: UTF8.self)
     }
 
     public func setStatus(jobId: String, status: String, reason: String) async throws {
+        try Self.checkID(jobId)
         let body = try JSONEncoder().encode(["status": status, "reason": reason])
         _ = try await send("POST", ["api", "v3", "jobs", jobId, "setstatus"], body: body)
     }
 
     public func deleteJob(id: String) async throws {
+        try Self.checkID(id)
         do {
             _ = try await send("DELETE", ["api", "v3", "jobs", id])
         } catch FlamencoError.notFound {
@@ -236,6 +243,16 @@ public struct FlamencoClient: FlamencoAPI {
     }
 
     // MARK: Plumbing
+
+    /// Ids come from server answers and go into URL paths: refuse anything that could reach another endpoint.
+    private static func checkID(_ id: String) throws {
+        let ok = !id.isEmpty && id != "." && id != ".."
+            && id.utf8.allSatisfy { c in
+                (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+                    || c == 0x2E || c == 0x5F || c == 0x2D
+            }
+        if !ok { throw FlamencoError.server(status: 0, message: "The render PC sent an id Shot Review can't use.") }
+    }
 
     private func get<T: Decodable>(_ path: [String], as type: T.Type) async throws -> T {
         let (data, _) = try await send("GET", path)
