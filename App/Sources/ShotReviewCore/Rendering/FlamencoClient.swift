@@ -46,8 +46,45 @@ public struct FlamencoJob: Codable, Sendable, Equatable {
     public let status: String
     public let type: String
     public let metadata: [String: String]?
-    public init(id: String, name: String, status: String, type: String, metadata: [String: String]? = nil) {
+    /// The job's string settings (`blendfile`, …); settings of other kinds, or unreadable ones, are left out.
+    public let settings: [String: String]?
+    public init(
+        id: String, name: String, status: String, type: String, metadata: [String: String]? = nil,
+        settings: [String: String]? = nil
+    ) {
         self.id = id; self.name = name; self.status = status; self.type = type; self.metadata = metadata
+        self.settings = settings
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, status, type, metadata, settings }
+
+    /// One setting value: kept only when it is a string.
+    private struct LenientString: Decodable {
+        let value: String?
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(String.self)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        status = try c.decode(String.self, forKey: .status)
+        type = try c.decode(String.self, forKey: .type)
+        metadata = try c.decodeIfPresent([String: String].self, forKey: .metadata)
+        settings = (try? c.decodeIfPresent([String: LenientString].self, forKey: .settings))?
+            .flatMap { $0 }?.compactMapValues(\.value)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(status, forKey: .status)
+        try c.encode(type, forKey: .type)
+        try c.encodeIfPresent(metadata, forKey: .metadata)
+        try c.encodeIfPresent(settings, forKey: .settings)
     }
 }
 

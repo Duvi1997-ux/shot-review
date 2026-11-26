@@ -350,13 +350,20 @@ public struct FlamencoRenderExecutor: RenderExecutor {
                 : "\(count) files are missing on this Mac: \(names.joined(separator: ", "))\(more)")
         }
 
-        // What does the PC already have for this Shot Review job?
-        guard let earlier = await ourRenderJobs(request: request, client: client) else {
+        // What does the PC already have for this Shot Review job? Only jobs this Mac sent are touched: anyone
+        // on the PC's network can read and copy a job's labels.
+        guard let labelled = await ourRenderJobs(request: request, client: client) else {
             throw RenderQueueError.uploadInterrupted
+        }
+        let uuid = Self.jobUUID(request)
+        let recorded = recordedJobs(request: request)
+        let earlier = labelled.filter { Self.wasSentByThisMac($0, request: request, recorded: recorded) }
+        for job in labelled where !earlier.contains(where: { $0.id == job.id }) {
+            log.append("[shotreview] Left render PC job \(job.id) alone: it carries this render's labels, but this Mac didn't send it.")
+            event("Left job \(job.id) alone: labelled as \(uuid) but not sent by this Mac.")
         }
         // Live attempts of this revision: follow the newest, stop the others. Finished ones, and live
         // ones rendering another revision (an older scene): remove them.
-        let uuid = Self.jobUUID(request)
         let live = earlier
             .filter { Self.liveStatuses.contains($0.status) && Self.isSameRevision($0, request) }
             .sorted { (Self.attempt(of: $0) ?? -1) > (Self.attempt(of: $1) ?? -1) }
@@ -381,8 +388,9 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             return adopt(newest, request: request, log: log)
         }
         pendingCancels.removeSettled(shotreviewJob: uuid, attempts: settled)
+        // Every labelled attempt counts here, so a new attempt never shares a frames folder with one.
         var highest = request.job.remoteAttempt
-        for job in earlier { highest = max(highest, Self.attempt(of: job) ?? 0) }
+        for job in labelled { highest = max(highest, min(Self.attempt(of: job) ?? 0, Self.maxAttempt)) }
 
         let attempt = highest + 1
         // Saved before submitting: a retry never reuses this attempt's folder, even if the answer is lost.
@@ -422,6 +430,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         if let after = await ourRenderJobs(request: request, client: client),
            let live = after.first(where: {
                Self.attempt(of: $0) == attempt && Self.liveStatuses.contains($0.status) && Self.isSameRevision($0, request)
+                   && Self.wasSentByThisMac($0, request: request, recorded: recorded)
            }) {
             return adopt(live, request: request, log: log)
         }
@@ -458,6 +467,33 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         request.onRemoteJob?(job.id, attempt)
         return (job.id, attempt)
     }
+
+    /// The Flamenco jobs this Mac recorded for this Shot Review job: its saved id, the ids of its saved stops,
+    /// and the attempts of its lost-answer watches.
+    private func recordedJobs(request: RenderExecutionRequest) -> (ids: Set<String>, watchedAttempts: Set<Int>) {
+        let uuid = Self.jobUUID(request)
+        let entries = pendingCancels.load().filter { $0.shotreviewJob == uuid }
+        var ids = Set(entries.compactMap(\.jobId))
+        if let saved = request.job.remoteJobId { ids.insert(saved) }
+        return (ids, Set(entries.filter(\.isWatch).map(\.attempt)))
+    }
+
+    /// Whether this Mac sent `job`: its id (or its attempt's lost-answer watch) was recorded here, or its
+    /// `blendfile` points into this job's own checkout (`{jobs}/shotreview/<uuid>`, maybe with Shaman's suffix).
+    static func wasSentByThisMac(
+        _ job: FlamencoJob, request: RenderExecutionRequest, recorded: (ids: Set<String>, watchedAttempts: Set<Int>)
+    ) -> Bool {
+        if recorded.ids.contains(job.id) { return true }
+        if let attempt = attempt(of: job), recorded.watchedAttempts.contains(attempt) { return true }
+        guard let blendfile = job.settings?["blendfile"] else { return false }
+        let checkout = "{jobs}/shotreview/\(jobUUID(request))"
+        guard blendfile.hasPrefix(checkout) else { return false }
+        let next = blendfile.dropFirst(checkout.count).first
+        return next == "/" || next == "-"
+    }
+
+    /// Attempt numbers above this are not believed (they come from the PC's job list).
+    static let maxAttempt = 1_000_000
 
     /// This Shot Review job's render jobs on the PC; nil when the Manager can't be reached.
     private func ourRenderJobs(request: RenderExecutionRequest, client: any FlamencoAPI) async -> [FlamencoJob]? {

@@ -154,7 +154,7 @@ struct RenderPCClientTests {
         let route = FlamencoStub.register(host: h) { seen in
             switch seen.path {
             case "/api/v3/jobs":
-                return .json(#"{"jobs":[{"id":"j1","name":"n","status":"active","type":"t","metadata":{"submitter":"shot-review"},"priority":50}]}"#)
+                return .json(#"{"jobs":[{"id":"j1","name":"n","status":"active","type":"t","metadata":{"submitter":"shot-review"},"priority":50,"settings":{"blendfile":"{jobs}/a.blend","frames":"1-3","factory_startup":true,"script_version":1}}]}"#)
             case "/api/v3/jobs/j1":
                 return .json(#"{"id":"j1","name":"n","status":"queued","type":"t"}"#)
             case "/api/v3/jobs/j1/tasks":
@@ -166,6 +166,8 @@ struct RenderPCClientTests {
         let jobs = try await c.jobs()
         #expect(jobs.count == 1)
         #expect(jobs[0].metadata == ["submitter": "shot-review"])
+        // B4: settings are read leniently (only the strings are kept).
+        #expect(jobs[0].settings == ["blendfile": "{jobs}/a.blend", "frames": "1-3"])
         #expect(try await c.job(id: "j1").status == "queued")
         #expect(try await c.job(id: "j1").metadata == nil)
         let tasks = try await c.tasks(jobId: "j1")

@@ -81,7 +81,8 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
         let ours: [FlamencoJob] = lock.withLock {
             submitted.enumerated().compactMap { index, job in
                 job.type == "shotreview-render"
-                    ? FlamencoJob(id: "job-\(index + 1)", name: job.name, status: submittedStatus, type: job.type, metadata: job.metadata)
+                    ? FlamencoJob(id: "job-\(index + 1)", name: job.name, status: submittedStatus, type: job.type,
+                                  metadata: job.metadata, settings: job.settings.compactMapValues(\.text))
                     : nil
             }
         }
@@ -140,6 +141,14 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
             log.append("delete \(id)")
             deletedIds.append(id)
         }
+    }
+}
+
+extension FlamencoSettingValue {
+    /// The value when it is a string (what the Manager's job list gives back).
+    var text: String? {
+        if case .string(let value) = self { return value }
+        return nil
     }
 }
 
@@ -245,6 +254,10 @@ private struct PCFixture {
                         folder: filmDir.path, resolution: Resolution(width: 32, height: 18), shots: [shot])
         film.renderWithUserAddons = addons
         self.film = film
+        // The checkout Shaman gives this job, with the suffix it may add.
+        packer.result = PackResult(
+            checkoutPath: "shotreview/\(jobId.uuidString.lowercased())-x1", blendInCheckout: "Film/TestFilm.blend", missingFiles: []
+        )
     }
 
     var uuid: String { jobId.uuidString.lowercased() }
@@ -588,11 +601,11 @@ struct RenderPCExecutorTests {
         #expect(job.name == "Shot Review · TestFilm · sh010 · final r2")
         #expect(job.type == "shotreview-render")
         #expect(job.priority == 80)
-        #expect(job.shamanCheckoutId == "shotreview/abc-x1")
+        #expect(job.shamanCheckoutId == "shotreview/\(f.uuid)-x1")
         #expect(job.settings == [
-            "blendfile": .string("{jobs}/shotreview/abc-x1/Film/TestFilm.blend"),
-            "script": .string("{jobs}/shotreview/abc-x1/_shotreview/render_shot.py"),
-            "config": .string("{jobs}/shotreview/abc-x1/_shotreview/config.json"),
+            "blendfile": .string("{jobs}/shotreview/\(f.uuid)-x1/Film/TestFilm.blend"),
+            "script": .string("{jobs}/shotreview/\(f.uuid)-x1/_shotreview/render_shot.py"),
+            "config": .string("{jobs}/shotreview/\(f.uuid)-x1/_shotreview/config.json"),
             "output_dir": .string("D:/Flamenco/renders/shotreview/\(f.uuid)-1"),
             "frames": .string("1-3"),
             "factory_startup": .bool(true),
@@ -1033,7 +1046,8 @@ struct RenderPCExecutorTests {
         defer { f.cleanup() }
         func ours(_ id: String, _ status: String, attempt: Int, job: String) -> FlamencoJob {
             FlamencoJob(id: id, name: id, status: status, type: "shotreview-render",
-                        metadata: ["submitter": "shot-review", "shotreview_job": job, "attempt": String(attempt)])
+                        metadata: ["submitter": "shot-review", "shotreview_job": job, "attempt": String(attempt)],
+                        settings: ["blendfile": "{jobs}/shotreview/\(job)/Film/TestFilm.blend"])
         }
         f.fake.jobList = [
             ours("old-1", "completed", attempt: 1, job: f.uuid),
@@ -1419,7 +1433,8 @@ struct RenderPCExecutorTests {
         func ours(_ f: PCFixture, _ id: String, _ status: String, attempt: Int) -> FlamencoJob {
             FlamencoJob(id: id, name: id, status: status, type: "shotreview-render",
                         metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": String(attempt),
-                                   "revision": "2"])
+                                   "revision": "2"],
+                        settings: ["blendfile": "{jobs}/shotreview/\(f.uuid)/Film/TestFilm.blend"])
         }
         let f = try PCFixture(frames: 1...2)
         defer { f.cleanup() }
@@ -1551,7 +1566,8 @@ struct RenderPCExecutorTests {
         // The PC still runs revision 1 of this Shot Review job; the request is revision 2.
         f.fake.jobList = [FlamencoJob(
             id: "old-rev", name: "o", status: "active", type: "shotreview-render",
-            metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": "1", "revision": "1"]
+            metadata: ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": "1", "revision": "1"],
+            settings: ["blendfile": "{jobs}/shotreview/\(f.uuid)/Film/TestFilm.blend"]
         )]
         f.fake.jobPoll = { n in
             if n == 1 { f.writeRemote(1, attempt: 2); f.writeRemote(2, attempt: 2) }
@@ -2482,5 +2498,48 @@ struct RenderPCExecutorTests {
             }
         }
         #expect(lost == 0)
+    }
+
+    // B4: a live job carrying this job's labels is taken over only if this Mac sent it.
+    @Test func onlyJobsThisMacSentAreAdoptedOrRemoved() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let labels = ["submitter": "shot-review", "shotreview_job": f.uuid, "attempt": "4", "revision": "2"]
+        f.fake.jobList = [
+            // Someone else's copy of the labels, rendering their own scene.
+            FlamencoJob(id: "planted", name: "p", status: "active", type: "shotreview-render", metadata: labels,
+                        settings: ["blendfile": "{jobs}/theirs/x.blend"]),
+            // The labels and this job's id, but a lookalike checkout name.
+            FlamencoJob(id: "lookalike", name: "l", status: "queued", type: "shotreview-render",
+                        metadata: labels.merging(["attempt": "3"]) { $1 },
+                        settings: ["blendfile": "{jobs}/shotreview/\(f.uuid)evil/x.blend"]),
+        ]
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1, attempt: 5); f.writeRemote(2, attempt: 5) }
+            return "completed"
+        }
+        try await f.run(f.request(.final))
+
+        // Not followed, not cancelled, not deleted; a new attempt above theirs was sent instead.
+        #expect(f.fake.submissions.first?.type == "shotreview-render")
+        #expect(f.fake.submissions.first?.metadata["attempt"] == "5")
+        #expect(!f.fake.statusChanges.contains { $0.jobId == "planted" || $0.jobId == "lookalike" })
+        #expect(!f.fake.deleted.contains("planted") && !f.fake.deleted.contains("lookalike"))
+        let log = try String(contentsOf: f.root.appendingPathComponent("job.log"), encoding: .utf8)
+        #expect(log.contains("Left render PC job planted alone"))
+
+        // A job whose settings the list doesn't show is still ours when this Mac watches its attempt.
+        let g = try PCFixture(frames: 1...2)
+        defer { g.cleanup() }
+        g.fake.jobList = [FlamencoJob(id: "watched", name: "w", status: "active", type: "shotreview-render",
+                                      metadata: ["submitter": "shot-review", "shotreview_job": g.uuid, "attempt": "1", "revision": "2"])]
+        PendingCancelStore(paths: g.paths).add(PendingCancel(jobId: nil, shotreviewJob: g.uuid, attempt: 1, rendersRoot: "D:/Flamenco/renders"))
+        g.fake.jobPoll = { n in
+            if n == 1 { g.writeRemote(1, attempt: 1); g.writeRemote(2, attempt: 1) }
+            return "completed"
+        }
+        try await g.run(g.request(.final))
+        #expect(g.recorder.remoteJobs.first == "watched@1")
+        #expect(!g.fake.submissions.contains { $0.type == "shotreview-render" })
     }
 }
