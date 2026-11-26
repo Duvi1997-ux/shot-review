@@ -186,9 +186,34 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Code signing (ad-hoc + Hardened Runtime)..."
-codesign --force --options runtime --sign - "${MACOS_DIR}/shotreview-mcp"
-codesign --force --deep --options runtime --sign - "${APP_BUNDLE}"
+# Sign with a stable identity when this Mac has one, so the app keeps the same identity across
+# builds (a firewall such as Little Snitch then doesn't ask again after every rebuild).
+# SHOTREVIEW_SIGN_IDENTITY overrides the choice; "-" forces ad-hoc.
+SIGN_IDENTITY="${SHOTREVIEW_SIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+fi
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+    SIGN_IDENTITY="-"
+fi
+
+sign_app() {
+    local identity="$1"
+    codesign --force --options runtime --sign "${identity}" "${MACOS_DIR}/shotreview-mcp" \
+        && codesign --force --deep --options runtime --sign "${identity}" "${APP_BUNDLE}"
+}
+
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    echo "==> Code signing (ad-hoc + Hardened Runtime)..."
+    sign_app "-"
+else
+    echo "==> Code signing (${SIGN_IDENTITY} + Hardened Runtime)..."
+    if ! sign_app "${SIGN_IDENTITY}"; then
+        echo "    Signing with ${SIGN_IDENTITY} failed; falling back to ad-hoc." >&2
+        sign_app "-"
+    fi
+fi
 
 echo "==> Built: ${APP_BUNDLE}"
 PLIST_CHECK="$(plutil -lint "${CONTENTS_DIR}/Info.plist")"
