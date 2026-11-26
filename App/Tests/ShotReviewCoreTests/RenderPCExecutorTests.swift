@@ -2409,4 +2409,36 @@ struct RenderPCExecutorTests {
             jobs: [("a", false)], cleanup: unusable, client: badRoot, timeout: .seconds(2)) == .unusableRoot)
         #expect(badRoot.deleted == ["a"] && badRoot.submissions.isEmpty)
     }
+
+    // B1: the last copy before tidying takes every complete listed frame, even one listed for the first time.
+    @Test func framesListedOnlyAtTheEndAreCopiedBeforeTidying() async throws {
+        // Cancelled on the PC: frames 1 and 2 show up in the same pass that sees "canceled".
+        let cancelled = try PCFixture(frames: 1...3)
+        defer { cancelled.cleanup() }
+        cancelled.fake.jobPoll = { n in
+            if n == 2 { cancelled.writeRemote(1); cancelled.writeRemote(2) }
+            return n < 2 ? "active" : "canceled"
+        }
+        #expect(await failure { try await cancelled.run(cancelled.request(.final)) }
+            == RenderQueueError.remoteCancelled.localizedDescription)
+        #expect(cancelled.hasLocal(1) && cancelled.hasLocal(2))
+
+        // Stopped in Shot Review: a frame that finished since the last pass is kept; a half-written one isn't.
+        let stopped = try PCFixture(frames: 1...3)
+        defer { stopped.cleanup() }
+        let recorder = stopped.recorder
+        stopped.fake.jobPoll = { n in
+            if n == 2 {
+                stopped.writeRemote(1)
+                stopped.writeRemote(2, bytes: 30)
+                recorder.handle?.terminate()
+            }
+            return "active"
+        }
+        let request = stopped.request(.final)
+        #expect(isCancellation(await outcome(of: Task { try await stopped.run(request) })))
+        #expect(stopped.hasLocal(1))
+        #expect(!stopped.hasLocal(2))
+        expectTidied(stopped, remoteId: "job-1", attempt: 1)
+    }
 }

@@ -332,9 +332,11 @@ final class RemoteFollow {
         }
     }
 
-    /// The remote job is over: copy what's ready, then tidy. A quit during the copy touches nothing more.
+    /// The remote job is over (or being stopped): copy every complete listed frame, then tidy. Nothing more
+    /// will be written for good, so a frame listed for the first time is taken too; the PNG check keeps a
+    /// half-written one out. A quit during the copy touches nothing more.
     private func endRemotely() async throws {
-        _ = await copyPass(taskDone: false, interruptible: false)
+        _ = await copyPass(taskDone: true, interruptible: false)
         if control.stop == .detach { throw CancellationError() }
         await tidy()
     }
