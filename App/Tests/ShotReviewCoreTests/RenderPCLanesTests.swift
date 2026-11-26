@@ -997,4 +997,19 @@ struct RenderPCLanesTests {
         #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-20", "flamenco-21"] })
         #expect(FilmStore(paths: fx.paths).loadJobs().allSatisfy { $0.remoteJobId == nil })
     }
+
+    @Test("S7: a job that falls back to this Mac says why in its log too")
+    func fallbackNoticeIsInTheJobLog() async throws {
+        let notice = "Render PC not reachable. Rendering on this Mac."
+        let fx = try LaneFixture.make("fallback-log", pcAvailability: .unavailable(notice: notice))
+        defer { Task { await fx.cleanup() } }
+
+        let job = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { fx.mac.isActive(job.id) })
+        let logPath = try #require(await fx.queue.getJob(id: job.id)?.logPath)
+        let text = try String(contentsOfFile: logPath, encoding: .utf8)
+        #expect(text.components(separatedBy: "\n").filter { $0 == "[shotreview] \(notice)" }.count == 1)
+        fx.mac.release(job.id)
+        #expect(await waitUntil { await fx.status(job.id) == .completed })
+    }
 }

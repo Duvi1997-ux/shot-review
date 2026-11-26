@@ -1017,9 +1017,14 @@ public actor RenderQueue {
         jobs[idx].target = .thisMac
         jobs[idx].notice = notice
         jobs[idx].stage = nil
+        if jobs[idx].logPath == nil {
+            jobs[idx].logPath = paths.jobLogURL(jobId: id).path
+        }
         persistJobs()
         notifyJobsUpdated()
         logger.log("\(jobs[idx].shotName): \(notice)", category: "render")
+        // The job's own log says it too (the Renders list's "Show Log").
+        JobLogFile(url: jobs[idx].logPath.map { URL(fileURLWithPath: $0) }).append("[shotreview] \(notice)")
         ensureProcessingLoop(.thisMac)
     }
 
