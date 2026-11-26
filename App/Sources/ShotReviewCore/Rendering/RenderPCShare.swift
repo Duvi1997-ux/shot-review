@@ -15,26 +15,55 @@ public protocol RenderPCShareAccess: Sendable {
 public struct FileShareAccess: RenderPCShareAccess {
     public struct ShareMissing: Error {}
 
+    /// Names in a folder with their sizes (folders count as size 0).
+    public typealias Lister = @Sendable (URL) throws -> [String: Int64]
+
     private let requireMountPoint: Bool
+    private let lister: Lister
 
     /// `requireMountPoint`: an unmounted `/Volumes/Renders` can be a plain folder; it must not look empty.
     public init(requireMountPoint: Bool = true) {
-        self.requireMountPoint = requireMountPoint
+        self.init(requireMountPoint: requireMountPoint, lister: Self.liveList)
     }
 
-    public func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: shareRoot.path),
-              !requireMountPoint || NetFSShareMounter.isMountPoint(shareRoot.path) else { throw ShareMissing() }
-        guard fm.fileExists(atPath: folder.path) else { return nil }
-        let items = try fm.contentsOfDirectory(
+    init(requireMountPoint: Bool, lister: @escaping Lister) {
+        self.requireMountPoint = requireMountPoint
+        self.lister = lister
+    }
+
+    public static func liveList(_ folder: URL) throws -> [String: Int64] {
+        let items = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
         )
         var sizes: [String: Int64] = [:]
-        for url in items where url.pathExtension.lowercased() == "png" {
+        for url in items {
             sizes[url.lastPathComponent] = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
         return sizes
+    }
+
+    /// macOS's SMB client remembers "no such file" for a path asked about before it exists (for half a
+    /// minute or more, even after the PC has made it). So the job's folder is never touched until its name
+    /// shows up in a listing of the folder above it, walking down from the share root; "absent" is
+    /// decided from those listings only.
+    public func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
+        guard FileManager.default.fileExists(atPath: shareRoot.path),
+              !requireMountPoint || NetFSShareMounter.isMountPoint(shareRoot.path) else { throw ShareMissing() }
+        let root = shareRoot.standardizedFileURL.pathComponents
+        let target = folder.standardizedFileURL.pathComponents
+        if target.count > root.count, Array(target.prefix(root.count)) == root {
+            var current = shareRoot
+            for component in target.dropFirst(root.count) {
+                guard try lister(current)[component] != nil else { return nil }
+                current = current.appendingPathComponent(component, isDirectory: true)
+            }
+        } else {
+            let parent = folder.deletingLastPathComponent()
+            guard try lister(parent)[folder.lastPathComponent] != nil else { return nil }
+        }
+        return try lister(folder).filter { name, _ in
+            !name.hasPrefix(".") && (name as NSString).pathExtension.lowercased() == "png"
+        }
     }
 
     public func copy(_ source: URL, to destination: URL) throws {

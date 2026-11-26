@@ -1672,4 +1672,62 @@ struct RenderPCExecutorTests {
         #expect(failed == RenderQueueError.uploadInterrupted.localizedDescription)
         #expect(started.duration(to: .now) < .seconds(10))
     }
+
+    // Live findings: the SMB negative cache and placeholder frames
+
+    @Test func theJobFolderIsOnlyListedOnceItsParentShowsIt() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let folder = f.remoteFolder(attempt: 1).standardizedFileURL.path
+        let parent = (folder as NSString).deletingLastPathComponent
+        struct State { var parentLooks = 0; var asked: [String] = []; var touchedTooEarly = false; var shown = false }
+        let state = OSAllocatedUnfairLock(initialState: State())
+        // The PC made the folder at once, but the parent listing only shows it from its third look on
+        // (like a share that lags); asking for the folder itself before that would poison macOS's cache.
+        let lister: @Sendable (URL) throws -> [String: Int64] = { url in
+            let path = url.standardizedFileURL.path
+            let listing = try FileShareAccess.liveList(url)
+            let hide: Bool = state.withLock { st in
+                st.asked.append(path)
+                if path == folder, !st.shown { st.touchedTooEarly = true }
+                guard path == parent else { return false }
+                st.parentLooks += 1
+                if st.parentLooks < 3 { return true }
+                st.shown = true
+                return false
+            }
+            return hide ? listing.filter { $0.key != (folder as NSString).lastPathComponent } : listing
+        }
+        f.writeRemote(1)
+        f.writeRemote(2)
+        f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
+
+        try await f.run(f.request(.final), f.executor(share: FileShareAccess(requireMountPoint: false, lister: lister)))
+
+        #expect(f.hasLocal(1) && f.hasLocal(2))
+        let seen = state.withLock { $0 }
+        #expect(!seen.touchedTooEarly)
+        #expect(seen.parentLooks >= 3)
+        #expect(seen.asked.contains(folder))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+    }
+
+    @Test func zeroBytePlaceholderIsIgnoredUntilTheRealFrameReplacesIt() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        let checks = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        f.fake.jobPoll = { n in
+            switch n {
+            case 1: f.writeRemote(1, bytes: 0)  // Blender's placeholder when the frame starts
+            case 2, 3: checks.withLock { $0.append(f.hasLocal(1)) }  // the placeholder looks "stable" by now
+            case 4: f.writeRemote(1)  // the frame is saved
+            default: break
+            }
+            return n < 7 ? "active" : "completed"
+        }
+        try await f.run(f.request(.final))
+        #expect(checks.withLock { $0 } == [false, false])
+        #expect(try Data(contentsOf: f.localDir.appendingPathComponent("0001.png")) == minimalPNG)
+        #expect(f.recorder.savedLines.count == 1)
+    }
 }
