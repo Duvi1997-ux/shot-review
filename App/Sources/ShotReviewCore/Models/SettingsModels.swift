@@ -79,7 +79,7 @@ public struct RenderPCSettings: Codable, Equatable, Hashable, Sendable {
 
     /// Whether `root` is a plain drive path on the render PC: a drive letter, then only letters, digits,
     /// spaces and `_ . - / \`, and no `..` part. The cleanup job's `rmdir` gets it on a cmd line, where
-    /// `, ; =` and the like would split it (the job script checks the same rule).
+    /// `, ; =` and the like would split it (both job scripts check the same rule).
     public static func isValidRendersRoot(_ root: String) -> Bool {
         guard root.range(of: #"^[A-Za-z]:[\\/][A-Za-z0-9 _.\-\\/]*$"#, options: .regularExpression) != nil else {
             return false
