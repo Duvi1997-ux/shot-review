@@ -207,29 +207,83 @@ public struct BlenderPackRunner: RenderPCPacking {
         }
         defer { watchdog.cancel() }
 
+        // The result is decided only once the helper has exited AND its output has reached its end: every
+        // chunk goes through the one readability handler, in order, so the last lines are never lost.
         let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
             let reader = pipe.fileHandleForReading
+            let join = PackExitJoin { result in
+                reader.readabilityHandler = nil
+                if case .success = result { collector.finish() }
+                continuation.resume(with: result)
+            }
             reader.readabilityHandler = { h in
                 let data = h.availableData
-                if data.isEmpty { h.readabilityHandler = nil } else { collector.append(data) }
+                if data.isEmpty {
+                    h.readabilityHandler = nil
+                    join.outputEnded()
+                } else {
+                    collector.append(data)
+                }
             }
             process.terminationHandler = { proc in
-                reader.readabilityHandler = nil
-                collector.append(reader.readDataToEndOfFile())
-                collector.finish()
-                continuation.resume(returning: proc.terminationStatus)
+                join.exited(proc.terminationStatus)
             }
             do {
                 try process.run()
             } catch {
-                reader.readabilityHandler = nil
                 process.terminationHandler = nil
-                continuation.resume(throwing: error)
+                join.failed(error)
                 return
             }
             onStarted(handle)
         }
         return try collector.result(exitCode: exitCode, stopped: handle.wasTerminated)
+    }
+}
+
+/// Resumes once, when the helper has exited and its output has ended (or it couldn't start). A process
+/// whose output never ends after it exited (a child kept the pipe open) is let go after `outputGrace`.
+private final class PackExitJoin: @unchecked Sendable {
+    static let outputGrace: TimeInterval = 5
+    private let lock = OSAllocatedUnfairLock()
+    private var exitCode: Int32?
+    private var ended = false
+    private var done = false
+    private let finish: @Sendable (Result<Int32, any Error>) -> Void
+
+    init(finish: @escaping @Sendable (Result<Int32, any Error>) -> Void) {
+        self.finish = finish
+    }
+
+    func outputEnded() {
+        complete(code: nil, ended: true)
+    }
+
+    func exited(_ code: Int32) {
+        complete(code: code, ended: false)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.outputGrace) { [self] in
+            complete(code: nil, ended: true)
+        }
+    }
+
+    func failed(_ error: any Error) {
+        let go: Bool = lock.withLock {
+            guard !done else { return false }
+            done = true
+            return true
+        }
+        if go { finish(.failure(error)) }
+    }
+
+    private func complete(code: Int32?, ended newlyEnded: Bool) {
+        let result: Int32? = lock.withLock {
+            if let code { exitCode = code }
+            if newlyEnded { ended = true }
+            guard !done, ended, let exitCode else { return nil }
+            done = true
+            return exitCode
+        }
+        if let result { finish(.success(result)) }
     }
 }
 

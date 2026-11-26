@@ -2441,4 +2441,28 @@ struct RenderPCExecutorTests {
         #expect(!stopped.hasLocal(2))
         expectTidied(stopped, remoteId: "job-1", attempt: 1)
     }
+
+    // B2: the result waits for the end of the helper's output, so its last lines (the checkout) are never lost.
+    @Test func thePackResultWaitsForTheLastLinesOfOutput() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        // A burst of output, then the checkout lines, then an immediate exit: many runs, every one packed.
+        let blender = try fakeBlender(f, """
+        i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo "[shotreview] upload $i/400 \
+        padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding"; done
+        echo "[shotreview] checkout shotreview/x"
+        echo "[shotreview] blend Film/TestFilm.blend"
+        """)
+        let runner = BlenderPackRunner(paths: f.paths, inactivityLimit: .seconds(10))
+        var lost = 0
+        for _ in 0..<25 {
+            do {
+                let result = try await runner.pack(packRequest(f, blender: blender), onStarted: { _ in }, onProgress: { _, _ in })
+                if result.checkoutPath != "shotreview/x" { lost += 1 }
+            } catch {
+                lost += 1
+            }
+        }
+        #expect(lost == 0)
+    }
 }
