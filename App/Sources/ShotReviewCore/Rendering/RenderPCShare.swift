@@ -9,16 +9,22 @@ public protocol RenderPCShareAccess: Sendable {
     /// Non-hidden `*.png` files in `folder` with their sizes; nil when the folder doesn't exist (yet).
     /// Throws `FileShareAccess.ShareMissing` when the share itself isn't mounted.
     func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]?
+    /// Copies a frame. Only ever called for a name the same pass's listing showed: opening a name the SMB
+    /// client hasn't listed yet makes macOS cache "no such file" for it, and every later ask renews that.
     func copy(_ source: URL, to destination: URL) throws
-    /// Copies `folder/name` without listing `folder`: for frames Flamenco reports as finished, which a
-    /// stale listing may not show yet. Only ever called for a name that is known to exist.
-    func copyFrame(named name: String, in folder: URL, to destination: URL) throws
+    /// A kernel watch on `folder` (Finder does the same for open windows): the SMB client then asks the server
+    /// for change notifications, which may refresh its listing sooner. Nil when not supported; called only for
+    /// a folder that has shown up in a listing. `onChange` may be called on any thread.
+    func watch(folder: URL, onChange: @escaping @Sendable () -> Void) -> (any ShareWatch)?
+}
+
+/// A kernel watch on a folder of the share; `cancel()` closes it.
+public protocol ShareWatch: Sendable {
+    func cancel()
 }
 
 extension RenderPCShareAccess {
-    public func copyFrame(named name: String, in folder: URL, to destination: URL) throws {
-        try copy(folder.appendingPathComponent(name), to: destination)
-    }
+    public func watch(folder: URL, onChange: @escaping @Sendable () -> Void) -> (any ShareWatch)? { nil }
 }
 
 public struct FileShareAccess: RenderPCShareAccess {
@@ -78,6 +84,34 @@ public struct FileShareAccess: RenderPCShareAccess {
     public func copy(_ source: URL, to destination: URL) throws {
         try FileManager.default.copyItem(at: source, to: destination)
     }
+
+    /// `O_EVTONLY` + a vnode source on the folder; events closer than half a second apart are reported once.
+    public func watch(folder: URL, onChange: @escaping @Sendable () -> Void) -> (any ShareWatch)? {
+        let fd = open(folder.path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .attrib, .link], queue: .global(qos: .utility)
+        )
+        let lastReport = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+        source.setEventHandler {
+            let report: Bool = lastReport.withLock { last in
+                let now = ContinuousClock.now
+                if let last, last.duration(to: now) < .milliseconds(500) { return false }
+                last = now
+                return true
+            }
+            if report { onChange() }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return FolderWatch(source: source)
+    }
+}
+
+private final class FolderWatch: ShareWatch, @unchecked Sendable {
+    private let source: any DispatchSourceFileSystemObject
+    init(source: any DispatchSourceFileSystemObject) { self.source = source }
+    func cancel() { source.cancel() }
 }
 
 /// Share work that may outlive the wait for it: at most one listing and one copy at a time, and

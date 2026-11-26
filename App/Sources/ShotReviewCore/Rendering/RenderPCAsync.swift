@@ -99,6 +99,8 @@ final class RemoteRunControl: RenderRunningProcess, @unchecked Sendable {
     private var packProcess: (any RenderRunningProcess)?
     private var napper: (token: Int, continuation: CheckedContinuation<Void, Never>)?
     private var nextToken = 0
+    /// A nudge that came while nobody was napping: the next nap returns at once.
+    private var nudged = false
 
     var stop: Stop? { lock.withLock { stopRequest } }
 
@@ -127,11 +129,27 @@ final class RemoteRunControl: RenderRunningProcess, @unchecked Sendable {
 
     func packEnded() { lock.withLock { packProcess = nil } }
 
-    /// Sleeps for `duration`, or less when the job is stopped meanwhile.
+    /// Ends the current nap early (or the next one, when nobody is napping): something changed on the share.
+    func nudge() {
+        let sleeper: CheckedContinuation<Void, Never>? = lock.withLock {
+            guard let napper else {
+                nudged = true
+                return nil
+            }
+            self.napper = nil
+            return napper.continuation
+        }
+        sleeper?.resume()
+    }
+
+    /// Sleeps for `duration`, or less when the job is stopped or nudged meanwhile.
     func nap(_ duration: Duration) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let token: Int? = lock.withLock {
-                guard stopRequest == nil else { return nil }
+                guard stopRequest == nil, !nudged else {
+                    nudged = false
+                    return nil
+                }
                 nextToken += 1
                 napper = (nextToken, continuation)
                 return nextToken

@@ -40,8 +40,14 @@ final class RemoteFollow {
     private let remoteId: String
     private let attempt: Int
     private let localDir: URL
-    private let remoteFolder: URL
-    private let shareRoot: URL
+    /// Where the share is mounted: the configured path, or another mount of the same server share
+    /// (`/Volumes/Renders-1` after a remount). Looked up again after every remount.
+    private var shareRoot: URL
+    private var remoteFolder: URL {
+        shareRoot
+            .appendingPathComponent("shotreview", isDirectory: true)
+            .appendingPathComponent(FlamencoRenderExecutor.folderName(request: request, attempt: attempt), isDirectory: true)
+    }
     private let log: JobLogFile
     private let onOutputLine: @Sendable (String) -> Void
     private let work = ShareWork()
@@ -49,13 +55,15 @@ final class RemoteFollow {
     private var announced: Set<String>
     /// The file names of the frames this job renders; nothing else in the folder is copied.
     private let expectedNames: Set<String>
-    /// The frames this Flamenco job was asked for, ascending; nil when not known (a re-attached or adopted job).
-    private let requestedFrames: [Int]?
-    /// Frames Flamenco reports as finished: they exist on the share even when a (stale) listing doesn't show
-    /// them, so they are copied by their exact name. A name is never opened before its frame is in here.
-    private var knownDone: Set<String> = []
-    /// The job's frames folder was seen (listed, or a frame copied from it).
+    /// The job's frames folder was seen in a listing.
     private var folderSeen = false
+    /// Listed names whose copy failed ("No such file" or another read error): left alone until then. macOS's
+    /// SMB client renews a "no such file" answer each time the name is asked for, so it isn't asked every poll.
+    private var notReadyUntil: [String: ContinuousClock.Instant] = [:]
+    private var loggedNotReady: Set<String> = []
+    /// A kernel watch on the job folder (asks the SMB client for change notifications); started once the
+    /// folder has shown up in a listing, closed when the follow ends.
+    private let folderWatch = FolderWatchBox()
     private var removedStaleCopies = false
     private var lastSizes: [String: Int64] = [:]
     static let maxSeenLogLines = 400
@@ -63,17 +71,16 @@ final class RemoteFollow {
     private var recentLogLines: [String] = []
     private var scriptError: String?
     private var stage: String??
-    /// When the job was first seen completed with frames still missing: they are looked for until
-    /// `executor.missingFramesGrace` has passed (smbfs caches listings and "no such file" answers).
-    private var missingSince: ContinuousClock.Instant?
+    /// When Flamenco first said `completed`. From then on the follow is bounded: frames the listing hasn't
+    /// shown (it can be a minute stale) are waited for until `executor.missingFramesGrace` has passed.
+    private var completedAt: ContinuousClock.Instant?
     /// The remote job is finished or cancelled and the PC has been tidied.
     private(set) var settled = false
 
     init(
         executor: FlamencoRenderExecutor, client: any FlamencoAPI, control: RemoteRunControl,
         request: RenderExecutionRequest, remoteId: String, attempt: Int, localDir: URL,
-        announced: Set<String>, requestedFrames: [Int]?, log: JobLogFile,
-        onOutputLine: @escaping @Sendable (String) -> Void
+        announced: Set<String>, log: JobLogFile, onOutputLine: @escaping @Sendable (String) -> Void
     ) {
         self.executor = executor
         self.client = client
@@ -82,18 +89,20 @@ final class RemoteFollow {
         self.remoteId = remoteId
         self.attempt = attempt
         self.localDir = localDir
-        self.shareRoot = URL(fileURLWithPath: request.settings.renderPC.sharePath, isDirectory: true)
-        self.remoteFolder = shareRoot
-            .appendingPathComponent("shotreview", isDirectory: true)
-            .appendingPathComponent(FlamencoRenderExecutor.folderName(request: request, attempt: attempt), isDirectory: true)
+        self.shareRoot = Self.shareRoot(executor: executor, settings: request.settings.renderPC)
         self.announced = announced
         self.expectedNames = Set(FlamencoRenderExecutor.shotFrames(request.config).map(FlamencoRenderExecutor.frameFileName))
-        self.requestedFrames = requestedFrames.map { Array(Set($0)).sorted() }
         self.log = log
         self.onOutputLine = onOutputLine
     }
 
+    private static func shareRoot(executor: FlamencoRenderExecutor, settings: RenderPCSettings) -> URL {
+        let path = executor.checker.mounter.mountPoint(sharePath: settings.sharePath, shareURL: settings.shareURL)
+        return URL(fileURLWithPath: path ?? settings.sharePath, isDirectory: true)
+    }
+
     func run() async throws {
+        defer { folderWatch.close() }
         var backoff = executor.reconnectDelay
         while true {
             switch control.stop {
@@ -140,6 +149,7 @@ final class RemoteFollow {
             try await endRemotely()
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
+            if graceIsOver { try await failForMissingFrames() }
             return .reconnect
         }
         // A quit never sends anything, whatever the job is doing.
@@ -154,49 +164,51 @@ final class RemoteFollow {
             try await endRemotely()
             throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
         case "completed":
-            // Every requested frame was saved (when the request isn't known: every frame still missing here).
-            knownDone = Set(requestedFrames?.map(FlamencoRenderExecutor.frameFileName) ?? Array(expectedNames))
-            switch await copyPass(taskDone: true) {
-            case .unreachable: return .reconnect
-            case .pending:
-                setStage("Copying frames")
-                return .wait
-            case .done:
-                break
-            }
-            let present = FlamencoRenderExecutor.localFrames(in: localDir)
-            let missing = FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
-            if missing == 0 {
+            if completedAt == nil { completedAt = .now }
+            let pass = await copyPass(taskDone: true)
+            if missingFrameCount() == 0 {
                 await tidy()
                 return .finished
             }
-            // A listing (and a "no such file" answer) can lag behind the share: keep looking for a while.
-            let now = ContinuousClock.now
-            let since = missingSince ?? now
-            missingSince = since
-            if since.duration(to: now) < executor.missingFramesGrace {
-                setStage("Copying frames")
-                return .wait
-            }
-            // Keep the PC's frames: they are the only copy of what did render. A failure, not "Reconnecting…".
-            log.append(folderSeen
-                ? "[shotreview] \(missing) frames never arrived; the frames folder on the render PC is kept."
-                : "[shotreview] The render PC finished without writing any frames.")
-            await tidy(removeFrames: false)
-            throw RenderQueueError.remoteFramesMissing(missing)
+            // Nothing after "completed" is unbounded: a listing that stays stale, a name that won't open,
+            // a share that stays away all end here once the grace has passed.
+            if graceIsOver { try await failForMissingFrames() }
+            if pass == .unreachable { return .reconnect }
+            setStage("Copying frames")
+            return .wait
         default:
             guard case .value(let tasks) = await fetchTasks() else { return .reconnect }
+            let render = tasks.first { $0.name == "render" } ?? (tasks.count == 1 ? tasks.first : nil)
             if tasks.contains(where: { $0.status == "active" }) {
                 setStage(nil)
-            } else {
+            } else if render?.status == "queued" {
                 setStage(await anotherJobIsAhead() ? Self.waitingInLineStage : Self.startingStage)
             }
-            noteFinishedSteps(of: tasks)
             await readLogs(of: tasks)
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
             // A missing folder while the job isn't marked completed yet: wait for the job's verdict.
             return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
         }
+    }
+
+    private var graceIsOver: Bool {
+        guard let completedAt else { return false }
+        return completedAt.duration(to: .now) >= executor.missingFramesGrace
+    }
+
+    private func missingFrameCount() -> Int {
+        let present = FlamencoRenderExecutor.localFrames(in: localDir)
+        return FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
+    }
+
+    /// Keeps the PC's frames (they are the only copy of what did render) and fails the job.
+    private func failForMissingFrames() async throws -> Never {
+        let missing = missingFrameCount()
+        log.append(folderSeen
+            ? "[shotreview] \(missing) frames never arrived; the frames folder on the render PC is kept."
+            : "[shotreview] The render PC finished without writing any frames.")
+        await tidy(removeFrames: false)
+        throw RenderQueueError.remoteFramesMissing(missing)
     }
 
     static let waitingInLineStage = "Waiting in line on the render PC"
@@ -209,7 +221,12 @@ final class RemoteFollow {
         let remoteId = self.remoteId
         guard case .value(let jobs) = await RenderPCAsync.race(timeout: executor.listTimeout, { try await client.jobs() })
         else { return false }
-        return jobs.contains { $0.id != remoteId && ($0.status == "active" || $0.status == "queued") }
+        return jobs.contains { job in
+            job.id != remoteId && (job.status == "active" || job.status == "queued")
+                // Shot Review's own cleanup jobs are quick and not "a render ahead of ours".
+                && !(job.type == FlamencoRenderExecutor.cleanupJobType
+                    && job.metadata?["submitter"] == FlamencoRenderExecutor.submitter)
+        }
     }
 
     /// Half-copied frames (`*.part`) left in this job's frames folder by a quit in the middle of a copy.
@@ -308,17 +325,6 @@ final class RemoteFollow {
 
     // MARK: Tasks and logs
 
-    /// The worker counts one step per frame, after Blender saved it, rendering the requested frames in
-    /// ascending order: the first `steps_completed` requested frames exist. Counts that don't match the
-    /// request (another script, or no counts) are not used; the listing still finds those frames.
-    private func noteFinishedSteps(of tasks: [FlamencoTask]) {
-        guard let requested = requestedFrames,
-              let task = tasks.first(where: { $0.name == "render" }) ?? (tasks.count == 1 ? tasks.first : nil),
-              task.steps_total == requested.count, let done = task.steps_completed, done > 0
-        else { return }
-        knownDone.formUnion(requested.prefix(min(done, requested.count)).map(FlamencoRenderExecutor.frameFileName))
-    }
-
     private func fetchTasks() async -> RenderPCAsync.Outcome<[FlamencoTask]> {
         let client = self.client
         let remoteId = self.remoteId
@@ -371,11 +377,11 @@ final class RemoteFollow {
 
     // MARK: Frames
 
-    /// Copies frames that are ready: listed ones that are non-empty and the same size as at the previous
-    /// look (any non-empty one once the work is done), and the ones Flamenco reports as finished, by their
-    /// exact name, whether listed or not. One copy runs at a time; a slow one is picked up later.
-    /// A copy that isn't a whole PNG is dropped and tried again later; so is a finished frame the share
-    /// can't open yet. An `interruptible` pass stops at a stop request.
+    /// Copies frames that are ready: names in this pass's listing that are non-empty and the same size as at
+    /// the previous look (any non-empty one once the work is done). A frame name is never opened unless this
+    /// pass's listing shows it. One copy runs at a time; a slow one is picked up later. A copy that isn't a whole
+    /// PNG is dropped and tried next pass; a listed name that can't be opened or read is left alone for
+    /// `executor.failedNameBackoff`. An `interruptible` pass stops at a stop request.
     private func copyPass(taskDone: Bool, interruptible: Bool = true) async -> Pass {
         announce(work.takeFinished())
         guard work.beginListing() else { return .unreachable }
@@ -392,8 +398,9 @@ final class RemoteFollow {
         case .value(let value?):
             files = value
             folderSeen = true
+            folderWatch.start(share: share, folder: folder, control: control)
         case .value(nil):
-            // No folder in the listing yet (or a stale listing). Finished frames are still copied below.
+            // No folder in the (parent's) listing yet: nothing to copy this pass.
             // (`listPNGs` throws `ShareMissing` when the share itself isn't mounted.)
             files = [:]
         case .failure(let error):
@@ -405,27 +412,24 @@ final class RemoteFollow {
 
         let previous = lastSizes
         lastSizes = files
-        let listed = Set(files
+        let now = ContinuousClock.now
+        let ready = files
             .filter { name, size in
                 size > 0 && !announced.contains(name) && expectedNames.contains(name)
                     && (taskDone || previous[name] == size)
+                    && notReadyUntil[name].map { $0 <= now } ?? true
             }
-            .keys)
-        let finished = knownDone.filter { !announced.contains($0) && expectedNames.contains($0) }
+            .keys.sorted()
 
-        for name in listed.union(finished).sorted() where !announced.contains(name) {
+        for name in ready where !announced.contains(name) {
             if let stop = control.stop, interruptible || stop == .detach { return .pending }
             guard work.beginCopy(name) else { return .pending }
-            let byName = !listed.contains(name)
+            let source = folder.appendingPathComponent(name)
             let destination = localDir.appendingPathComponent(name)
             let part = localDir.appendingPathComponent("\(name).\(UUID().uuidString).part")
             let outcome = await RenderPCAsync.blocking(timeout: executor.listTimeout * 12) {
                 do {
-                    if byName {
-                        try share.copyFrame(named: name, in: folder, to: part)
-                    } else {
-                        try share.copy(folder.appendingPathComponent(name), to: part)
-                    }
+                    try share.copy(source, to: part)
                     guard PNGCheck.isComplete(part) else { throw PNGCheck.Truncated() }
                     if rename(part.path, destination.path) != 0 { throw CocoaError(.fileWriteUnknown) }
                     work.endCopy(name, copied: true)
@@ -438,16 +442,18 @@ final class RemoteFollow {
             announce(work.takeFinished())
             switch outcome {
             case .value:
-                folderSeen = true
-                continue
-            case .timedOut: return .pending
+                notReadyUntil[name] = nil
+            case .timedOut:
+                return .pending
             case .failure(let error) where error is PNGCheck.Truncated:
                 log.append("[shotreview] \(name) wasn't complete on the share yet; trying again.")
-                continue
-            case .failure where byName:
-                // Finished on the PC but not visible to this Mac yet: tried again on a later pass.
-                continue
-            case .failure: return .unreachable
+            case .failure:
+                // Listed but not readable yet ("No such file" from a cached answer, or a read error): not
+                // "Reconnecting". Asking again every poll would keep a cached "no such file" alive.
+                notReadyUntil[name] = .now + executor.failedNameBackoff
+                if loggedNotReady.insert(name).inserted {
+                    log.append("[shotreview] \(name) is listed on the share but couldn't be read yet; trying again later.")
+                }
             }
         }
         return work.copyInFlight ? .pending : .done
@@ -467,11 +473,57 @@ final class RemoteFollow {
         _ = await RenderPCAsync.race(timeout: executor.listTimeout) {
             await mounter.ensureMounted(sharePath: settings.sharePath, shareURL: settings.shareURL)
         }
+        // The share may have come back somewhere else (`/Volumes/Renders-1`).
+        let root = Self.shareRoot(executor: executor, settings: settings)
+        if root != shareRoot {
+            log.append("[shotreview] The Renders share is mounted at \(root.path) now.")
+            shareRoot = root
+            folderWatch.close(reopenable: true)
+        }
     }
 
     private func setStage(_ text: String?) {
         guard stage != .some(text) else { return }
         stage = .some(text)
         request.onStage?(text)
+    }
+}
+
+// MARK: - Folder watch
+
+/// The job folder's kernel watch. It is opened off the follow loop (opening a folder on SMB can hang) and
+/// closed when the follow ends, also when the open finishes only after that.
+final class FolderWatchBox: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock()
+    private var started = false
+    private var closed = false
+    private var watch: (any ShareWatch)?
+
+    /// Opens the watch once (after `close(reopenable: true)`, once more). Each change nudges the follow loop.
+    func start(share: any RenderPCShareAccess, folder: URL, control: RemoteRunControl) {
+        let go: Bool = lock.withLock {
+            guard !started, !closed else { return false }
+            started = true
+            return true
+        }
+        guard go else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let opened = share.watch(folder: folder) { control.nudge() }
+            let keep: Bool = self.lock.withLock {
+                guard !self.closed, self.watch == nil else { return false }
+                self.watch = opened
+                return true
+            }
+            if !keep { opened?.cancel() }
+        }
+    }
+
+    func close(reopenable: Bool = false) {
+        let old: (any ShareWatch)? = lock.withLock {
+            defer { watch = nil }
+            if reopenable { started = false } else { closed = true }
+            return watch
+        }
+        old?.cancel()
     }
 }

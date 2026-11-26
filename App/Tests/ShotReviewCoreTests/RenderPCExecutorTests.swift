@@ -13,6 +13,8 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
 
     // Checker answers.
     var versionError: (any Error)?
+    /// The first this-many `version()` calls fail as unreachable (a first request right after launch).
+    var versionFailures = 0
     var hangVersion = false
     var workerList: [FlamencoWorker] = []
     var types: [FlamencoJobType] = []
@@ -58,6 +60,12 @@ final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
         record("version")
         if hangVersion { try await Task.sleep(for: .seconds(3600)) }
         if let versionError { throw versionError }
+        let failNow: Bool = lock.withLock {
+            guard versionFailures > 0 else { return false }
+            versionFailures -= 1
+            return true
+        }
+        if failNow { throw FlamencoError.unreachable("Render PC not reachable.") }
         return "3.9.3"
     }
     func workers() async throws -> [FlamencoWorker] { record("workers"); return workerList }
@@ -241,7 +249,7 @@ private struct PCFixture {
 
     var uuid: String { jobId.uuidString.lowercased() }
 
-    /// How long a completed job's missing frames are looked for (90 s in the app).
+    /// How long a completed job's missing frames are looked for (180 s in the app).
     static let missingFramesGrace: Duration = .milliseconds(300)
 
     var paths: AppPaths { AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)) }
@@ -251,21 +259,24 @@ private struct PCFixture {
         share access: any RenderPCShareAccess = FileShareAccess(requireMountPoint: false),
         mounter: any ShareMounting = AlwaysMounted(),
         blenderVersion: @escaping @Sendable (String) -> String? = { _ in "5.3.0" },
-        missingFramesGrace: Duration = PCFixture.missingFramesGrace
+        missingFramesGrace: Duration = PCFixture.missingFramesGrace,
+        failedNameBackoff: Duration = .milliseconds(20),
+        pollInterval: Duration = .milliseconds(2)
     ) -> FlamencoRenderExecutor {
         let fake = self.fake
         return FlamencoRenderExecutor(
             makeClient: { _ in fake },
             packer: packer,
             checker: RenderPCChecker(makeClient: { _ in fake }, mounter: mounter),
-            pollInterval: .milliseconds(2),
+            pollInterval: pollInterval,
             listTimeout: listTimeout,
             reconnectDelay: .milliseconds(5),
             maxReconnectDelay: .milliseconds(20),
             share: access,
             blenderVersion: blenderVersion,
             paths: paths,
-            missingFramesGrace: missingFramesGrace
+            missingFramesGrace: missingFramesGrace,
+            failedNameBackoff: failedNameBackoff
         )
     }
 
@@ -363,47 +374,81 @@ private struct HookedShare: RenderPCShareAccess {
     }
 }
 
-/// A share whose listing froze (macOS's SMB client caches a folder listing for half a minute or more)
-/// while opening a file by its exact name works. A frame exists once `report(upTo:)` says Flamenco
-/// reported its step; the listing shows existing frames but never more than `frozenAt` of them. Every name
-/// opened is recorded, and so is each one opened before its frame existed (that would poison macOS's cache).
-private final class StaleShare: RenderPCShareAccess, @unchecked Sendable {
+/// A share whose listing the test controls (it can lag far behind Flamenco, as macOS's SMB listing cache does).
+/// It fails the test (records a violation) when a name is opened that the listing of that same pass didn't show,
+/// and it can refuse to open chosen names ("No such file", as a poisoned name does). It records every open with
+/// its time, and the folder watches it was asked for.
+private final class LaggingShare: RenderPCShareAccess, @unchecked Sendable {
     private let lock = NSLock()
-    private let frozenAt: Int
-    private var reported = 0
-    private var opened: [String] = []
-    private var openedEarly: [String] = []
+    private var shown: [String] = []
+    private var lastListing: Set<String> = []
+    private var opens: [(name: String, at: ContinuousClock.Instant)] = []
+    private var violationList: [String] = []
+    private var refused: Set<String>
+    private var listings = 0
+    /// Called with the 1-based number of each listing; returns the names it shows (nil: no folder yet).
+    let listingAt: @Sendable (Int) -> [String]?
+    private var watchStarts = 0
+    private var watchCancels = 0
+    private var watchedUnlisted = false
+    private var onChange: (@Sendable () -> Void)?
 
-    init(frozenAt: Int) { self.frozenAt = frozenAt }
+    init(refusing: Set<String> = [], listingAt: @escaping @Sendable (Int) -> [String]?) {
+        self.refused = refusing
+        self.listingAt = listingAt
+    }
 
-    var openedNames: [String] { lock.withLock { opened } }
-    var openedTooEarly: [String] { lock.withLock { openedEarly } }
+    var violations: [String] { lock.withLock { violationList } }
+    var openTimes: [(name: String, at: ContinuousClock.Instant)] { lock.withLock { opens } }
+    var listingCount: Int { lock.withLock { listings } }
+    var watches: (started: Int, cancelled: Int) { lock.withLock { (watchStarts, watchCancels) } }
+    /// A watch was asked for before any listing showed the folder.
+    var watchedBeforeListed: Bool { lock.withLock { watchedUnlisted } }
 
-    func report(upTo frame: Int) { lock.withLock { reported = max(reported, frame) } }
+    func fireChange() {
+        let callback = lock.withLock { onChange }
+        callback?()
+    }
 
     func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
-        let shown = lock.withLock { min(reported, frozenAt) }
-        guard shown > 0 else { return nil }
-        var sizes: [String: Int64] = [:]
-        for frame in 1...shown { sizes[String(format: "%04d.png", frame)] = Int64(minimalPNG.count) }
-        return sizes
+        let n = lock.withLock { () -> Int in listings += 1; return listings }
+        guard let names = listingAt(n) else {
+            lock.withLock { lastListing = [] }
+            return nil
+        }
+        lock.withLock { lastListing = Set(names) }
+        return Dictionary(uniqueKeysWithValues: names.map { ($0, Int64(minimalPNG.count)) })
     }
 
     func copy(_ source: URL, to destination: URL) throws {
         let name = source.lastPathComponent
-        let exists: Bool = lock.withLock {
-            opened.append(name)
-            let frame = Int(name.dropLast(4)) ?? .max
-            if frame > reported { openedEarly.append(name) }
-            return frame <= reported
+        let refuse: Bool = lock.withLock {
+            opens.append((name, .now))
+            if !lastListing.contains(name) { violationList.append(name) }
+            return refused.contains(name)
         }
-        guard exists else { throw CocoaError(.fileReadNoSuchFile) }
+        if refuse { throw CocoaError(.fileReadNoSuchFile) }
         try minimalPNG.write(to: destination)
     }
 
-    func copyFrame(named name: String, in folder: URL, to destination: URL) throws {
-        try copy(folder.appendingPathComponent(name), to: destination)
+    func watch(folder: URL, onChange: @escaping @Sendable () -> Void) -> (any ShareWatch)? {
+        lock.withLock {
+            watchStarts += 1
+            if lastListing.isEmpty { watchedUnlisted = true }
+            self.onChange = onChange
+        }
+        return CallbackWatch { [weak self] in self?.lock.withLock { self?.watchCancels += 1 } }
     }
+}
+
+private final class CallbackWatch: ShareWatch, @unchecked Sendable {
+    let onCancel: () -> Void
+    init(onCancel: @escaping () -> Void) { self.onCancel = onCancel }
+    func cancel() { onCancel() }
+}
+
+private func frameNames(_ frames: ClosedRange<Int>) -> [String] {
+    frames.map { String(format: "%04d.png", $0) }
 }
 
 private struct AlwaysMounted: ShareMounting {
@@ -1068,7 +1113,8 @@ struct RenderPCExecutorTests {
         defer { f.cleanup() }
         let mounter = CountingMounter()
         // The temp "share" is a plain folder, not a mounted volume: like /Volumes/Renders after an unmount.
-        let executor = f.executor(share: FileShareAccess(), mounter: mounter)
+        // Within the grace after "completed" an unmounted share is "Reconnecting…", not missing frames.
+        let executor = f.executor(share: FileShareAccess(), mounter: mounter, missingFramesGrace: .seconds(60))
         f.fake.jobPoll = { n in
             if n == 1 { f.writeRemote(1); f.writeRemote(2) }
             return "completed"
@@ -1826,77 +1872,6 @@ struct RenderPCExecutorTests {
         #expect(log.split(separator: "\n").filter { $0.hasPrefix("Saved: '\(f.localDir.path)") }.count == 48)
     }
 
-    @Test func staleListingDoesNotLoseFinishedFrames() async throws {
-        let f = try PCFixture(frames: 1...48)
-        defer { f.cleanup() }
-        let share = StaleShare(frozenAt: 20)
-        let steps = [0, 10, 20, 30, 40, 48]
-        f.fake.taskList = { n in
-            let done = steps[min(n, steps.count) - 1]
-            share.report(upTo: done)
-            return [FlamencoTask(id: "t1", name: "render", status: "active", steps_completed: done, steps_total: 48)]
-        }
-        f.fake.jobPoll = { n in
-            if n > steps.count { share.report(upTo: 48) }
-            return n <= steps.count ? "active" : "completed"
-        }
-
-        try await f.run(f.request(.final), f.executor(share: share))
-
-        #expect((1...48).allSatisfy(f.hasLocal))
-        #expect(share.openedTooEarly.isEmpty)
-        #expect(Set(share.openedNames).count == 48)
-        #expect(f.recorder.savedLines.count == 48)
-        expectTidied(f, remoteId: "job-1", attempt: 1)
-    }
-
-    @Test func stepCountsDriveCopiesDuringTheRender() async throws {
-        let f = try PCFixture(frames: 1...4)
-        defer { f.cleanup() }
-        let share = StaleShare(frozenAt: 0)  // the listing never shows a frame
-        let checks = OSAllocatedUnfairLock<[[Bool]]>(initialState: [])
-        let steps = [0, 2, 2, 4, 4]
-        f.fake.taskList = { n in
-            let done = steps[min(n, steps.count) - 1]
-            share.report(upTo: done)
-            return [FlamencoTask(id: "t1", name: "render", status: "active", steps_completed: done, steps_total: 4)]
-        }
-        f.fake.jobPoll = { n in
-            if n == 3 || n == 5 { checks.withLock { $0.append((1...4).map(f.hasLocal)) } }
-            return n <= steps.count ? "active" : "completed"
-        }
-
-        try await f.run(f.request(.final), f.executor(share: share))
-
-        // Frames 1-2 arrived after step 2 was reported, while the PC was still rendering; 3-4 after step 4.
-        #expect(checks.withLock { $0 } == [[true, true, false, false], [true, true, true, true]])
-        #expect(share.openedTooEarly.isEmpty)
-        #expect(f.recorder.savedLines.count == 4)
-    }
-
-    @Test func stepCountsThatDoNotMatchTheRequestAreNotUsed() async throws {
-        let f = try PCFixture(frames: 1...4)
-        defer { f.cleanup() }
-        let share = StaleShare(frozenAt: 0)
-        let early = OSAllocatedUnfairLock<[Bool]>(initialState: [])
-        f.fake.taskList = { n in
-            share.report(upTo: min(4, n))
-            // A different script: 8 steps for 4 frames. Its counts say nothing about which frames are done.
-            return [FlamencoTask(id: "t1", name: "render", status: "active", steps_completed: min(8, n * 2), steps_total: 8)]
-        }
-        f.fake.jobPoll = { n in
-            if n == 4 { early.withLock { $0.append((1...4).contains(where: f.hasLocal)) } }
-            if n > 5 { share.report(upTo: 4) }
-            return n <= 5 ? "active" : "completed"
-        }
-
-        try await f.run(f.request(.final), f.executor(share: share))
-
-        #expect(early.withLock { $0 } == [false])
-        #expect((1...4).allSatisfy(f.hasLocal))
-        #expect(share.openedTooEarly.isEmpty)
-    }
-
     @Test func queuedOnAnIdlePCSaysStartingNotWaitingInLine() async throws {
         // Nothing else on the Manager: the worker just hasn't picked the job up yet.
         let idle = try PCFixture(frames: 1...1)
@@ -1928,6 +1903,20 @@ struct RenderPCExecutorTests {
         #expect(busy.recorder.stages.contains("Waiting in line on the render PC"))
         #expect(!busy.recorder.stages.contains("Starting on the render PC"))
 
+        // Only Shot Review's own cleanup job is queued (after a pause): the PC is idle, so "Starting".
+        let ownCleanup = try PCFixture(frames: 1...1)
+        defer { ownCleanup.cleanup() }
+        ownCleanup.fake.jobList = [FlamencoJob(id: "c1", name: "c", status: "queued", type: "shotreview-cleanup",
+                                               metadata: ["submitter": "shot-review"])]
+        ownCleanup.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 3 ? "queued" : "active")] }
+        ownCleanup.fake.jobPoll = { n in
+            if n == 3 { ownCleanup.writeRemote(1) }
+            return n < 5 ? (n < 3 ? "queued" : "active") : "completed"
+        }
+        try await ownCleanup.run(ownCleanup.request(.final))
+        #expect(ownCleanup.recorder.stages.contains("Starting on the render PC"))
+        #expect(!ownCleanup.recorder.stages.contains("Waiting in line on the render PC"))
+
         // The job list can't be read: "Starting".
         let unknown = try PCFixture(frames: 1...1)
         defer { unknown.cleanup() }
@@ -1955,5 +1944,168 @@ struct RenderPCExecutorTests {
         let logs = (try? FileManager.default.contentsOfDirectory(at: f.paths.logsDir, includingPropertiesForKeys: nil)) ?? []
         let text = logs.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined()
         #expect(text.contains("\(f.uuid)-1") && text.contains("isn't a plain drive path"))
+    }
+
+    // Live run 3: only listed names are opened; a stale listing is waited out; a name that won't open is backed off
+
+    @Test func framesAreOpenedOnlyWhenListed() async throws {
+        let f = try PCFixture(frames: 1...48)
+        defer { f.cleanup() }
+        // Flamenco says "completed" on poll 2; the listing lags far behind and catches up 6 names per pass.
+        let share = LaggingShare { n in n < 3 ? nil : frameNames(1...min(48, (n - 2) * 6)) }
+        f.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "active", steps_completed: 48, steps_total: 48)] }
+        f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
+
+        try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: .seconds(5)))
+
+        #expect(share.violations.isEmpty)
+        #expect((1...48).allSatisfy(f.hasLocal))
+        #expect(f.recorder.savedLines.count == 48)
+        #expect(!f.recorder.stages.contains("Reconnecting…"))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+    }
+
+    @Test func staleListingIsWaitedOutAfterCompleted() async throws {
+        let f = try PCFixture(frames: 1...48)
+        defer { f.cleanup() }
+        // Frozen at 20 of 48 names for 40 passes after "completed", then the listing catches up.
+        let share = LaggingShare { n in frameNames(1...(n <= 40 ? 20 : 48)) }
+        f.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 2 ? "active" : "completed")] }
+        f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
+
+        try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: .seconds(5)))
+
+        #expect((1...48).allSatisfy(f.hasLocal))
+        #expect(share.violations.isEmpty)
+        #expect(share.listingCount > 40)
+        #expect(f.recorder.stages.contains("Copying frames"))
+        #expect(!f.recorder.stages.contains("Reconnecting…"))
+        #expect(!f.recorder.stages.contains("Starting on the render PC"))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+    }
+
+    @Test func aListedNameThatWontOpenIsBackedOffNotHammered() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        let share = LaggingShare(refusing: ["0002.png"]) { _ in frameNames(1...3) }
+        f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
+        let backoff: Duration = .milliseconds(60)
+        let grace: Duration = .milliseconds(500)
+
+        let started = ContinuousClock.now
+        let failed = await failure {
+            try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: grace, failedNameBackoff: backoff))
+        }
+
+        #expect(failed == RenderQueueError.remoteFramesMissing(1).localizedDescription)
+        #expect(started.duration(to: .now) >= grace)
+        #expect(f.hasLocal(1) && f.hasLocal(3) && !f.hasLocal(2))
+        let tries = share.openTimes.filter { $0.name == "0002.png" }.map(\.at)
+        #expect(tries.count >= 2)
+        #expect(tries.count <= 12)  // about grace / backoff, not one per 2 ms poll
+        for (earlier, later) in zip(tries, tries.dropFirst()) {
+            #expect(earlier.duration(to: later) >= backoff)
+        }
+        #expect(!f.recorder.stages.contains("Reconnecting…"))
+        #expect(share.violations.isEmpty)
+        #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })  // its frames stay on the PC
+    }
+
+    @Test func anUnmountedShareAfterCompletedEndsAfterTheGrace() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { _ in "completed" }
+        // The temp "share" is a plain folder, not a mounted volume, for the whole run.
+        let executor = f.executor(share: FileShareAccess(), mounter: CountingMounter(), missingFramesGrace: .milliseconds(300))
+        #expect(await failure { try await f.run(f.request(.final), executor) }
+            == RenderQueueError.remoteFramesMissing(2).localizedDescription)
+        #expect(f.recorder.stages.contains("Reconnecting…"))
+    }
+
+    @Test func aChangeInTheWatchedFolderStartsAPassAtOnce() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let share = LaggingShare { _ in frameNames(1...2) }
+        f.fake.jobPoll = { n in n < 3 ? "active" : "completed" }
+        // Polls are 30 s apart: the run only ends in time if the watch wakes the follow loop.
+        let executor = f.executor(share: share, pollInterval: .seconds(30))
+        let runner = Task { try await f.run(f.request(.final), executor, within: .seconds(8)) }
+        // The folder is watched only once a listing shows it.
+        #expect(await eventually(.seconds(5)) { share.watches.started == 1 })
+        #expect(!share.watchedBeforeListed)
+        for _ in 0..<4 {
+            share.fireChange()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await runner.value
+        #expect((1...2).allSatisfy(f.hasLocal))
+        #expect(share.watches == (1, 1))
+    }
+
+    @Test func theLiveShareWatchReportsAChangeAndCloses() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        let folder = f.remoteFolder(attempt: 1)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fired = OSAllocatedUnfairLock(initialState: 0)
+        let watch = try #require(FileShareAccess(requireMountPoint: false).watch(folder: folder) { fired.withLock { $0 += 1 } })
+        f.writeRemote(1)
+        #expect(await eventually(.seconds(3)) { fired.withLock { $0 } > 0 })
+        watch.cancel()
+        // A folder that isn't there gives no watch.
+        #expect(FileShareAccess(requireMountPoint: false).watch(folder: f.root.appendingPathComponent("nope")) { } == nil)
+    }
+
+    @Test func aFirstUnreachableAnswerIsAskedAgainOnce() async throws {
+        let fake = FakeFlamenco()
+        fake.workerList = [FlamencoWorker(id: "w1", name: "render-pc", status: "awake")]
+        fake.types = [FlamencoJobType(name: "shotreview-render", scriptVersion: FlamencoRenderExecutor.jobScriptVersion)]
+        fake.versionFailures = 1
+        let checker = RenderPCChecker(makeClient: { _ in fake }, mounter: AlwaysMounted(), retryDelay: .milliseconds(50))
+        #expect(await checker.status(settings: RenderPCSettings()).state == .ready)
+        #expect(fake.calls.filter { $0 == "version" }.count == 2)
+
+        let down = FakeFlamenco()
+        down.versionFailures = 5
+        let downChecker = RenderPCChecker(makeClient: { _ in down }, mounter: AlwaysMounted(), retryDelay: .milliseconds(50))
+        #expect(await downChecker.status(settings: RenderPCSettings()).state == .unreachable)
+        #expect(down.calls.filter { $0 == "version" }.count == 2)
+    }
+
+    @Test func framesAreFollowedWhereTheShareIsActuallyMounted() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        // The share came back as "Renders-1": the configured path is empty, the frames are under the other mount.
+        struct ElsewhereMounted: ShareMounting {
+            let point: String
+            func ensureMounted(sharePath: String, shareURL: String) async -> Bool { true }
+            func mountPoint(sharePath: String, shareURL: String) -> String? { point }
+        }
+        let elsewhere = f.root.appendingPathComponent("Renders-1", isDirectory: true)
+        let folder = elsewhere.appendingPathComponent("shotreview/\(f.uuid)-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try minimalPNG.write(to: folder.appendingPathComponent("0001.png"))
+        try minimalPNG.write(to: folder.appendingPathComponent("0002.png"))
+        f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
+
+        try await f.run(f.request(.final), f.executor(mounter: ElsewhereMounted(point: elsewhere.path)))
+
+        #expect(f.hasLocal(1) && f.hasLocal(2))
+    }
+
+    @Test func aFinishedTaskNeverShowsStartingOrWaiting() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobList = [FlamencoJob(id: "theirs", name: "t", status: "queued", type: "simple-blender-render")]
+        // The render task is done while the job itself still reads "active" for a few polls.
+        f.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 2 ? "active" : "completed")] }
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1); f.writeRemote(2) }
+            return n < 5 ? "active" : "completed"
+        }
+        try await f.run(f.request(.final))
+        #expect(!f.recorder.stages.contains("Starting on the render PC"))
+        #expect(!f.recorder.stages.contains("Waiting in line on the render PC"))
+        #expect(f.hasLocal(1) && f.hasLocal(2))
     }
 }
