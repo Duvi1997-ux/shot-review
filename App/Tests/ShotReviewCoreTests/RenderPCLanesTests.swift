@@ -488,30 +488,36 @@ struct RenderPCLanesTests {
         defer { Task { await fx.cleanup() } }
         #expect(await fx.queue.hasRemoteExecutor == false)
 
-        // A job saved for the render PC is loaded onto this Mac.
-        let saved = fx.job("sh030", .final, on: .renderPC, remoteJobId: "flamenco-old")
+        // A job saved for the render PC (left rendering there when the app quit) is left exactly as it
+        // is, in memory and on disk: this queue (the MCP's in-process hub) can't follow it, and the app
+        // re-attaches to it on its next launch.
+        var saved = fx.job("sh030", .final, on: .renderPC, remoteJobId: "flamenco-old")
+        saved.status = .running
         try FilmStore(paths: fx.paths).saveJobs([saved])
+        let savedBytes = try Data(contentsOf: fx.paths.jobsJSONURL)
         let loaded = await fx.queue.loadPersistedJobs(startProcessing: false)
-        #expect(loaded.first?.target == .thisMac)
-        #expect(loaded.first?.remoteJobId == nil)
-        #expect(FilmStore(paths: fx.paths).loadJobs().first?.remoteJobId == nil)
+        #expect(loaded.first?.target == .renderPC)
+        #expect(loaded.first?.remoteJobId == "flamenco-old")
+        #expect(loaded.first?.status == .running)
+        #expect(try Data(contentsOf: fx.paths.jobsJSONURL) == savedBytes)
 
         let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .preview, on: .thisMac))
         let final = jobs[0], preview = jobs[1]
         #expect(final.target == .thisMac)
         #expect(final.notice == nil)
 
-        // Preview first, then the finals, one at a time.
+        // Preview first, then the final, one at a time; the render PC job is never picked here.
         #expect(await waitUntil { fx.mac.isActive(preview.id) })
         #expect(await fx.status(final.id) == .queued)
         fx.mac.release(preview.id)
-        #expect(await waitUntil { fx.mac.isActive(saved.id) })
-        fx.mac.release(saved.id)
         #expect(await waitUntil { fx.mac.isActive(final.id) })
         fx.mac.release(final.id)
         #expect(await waitUntil { await fx.status(final.id) == .completed })
-        #expect(fx.mac.started == [preview.id, saved.id, final.id])
+        #expect(fx.mac.started == [preview.id, final.id])
         #expect(fx.mac.maxConcurrent == 1)
+        let untouched = try #require(await fx.queue.getJob(id: saved.id))
+        #expect(untouched.status == .running && untouched.target == .renderPC && untouched.remoteJobId == "flamenco-old")
+        #expect(FilmStore(paths: fx.paths).loadJobs().first { $0.id == saved.id }?.remoteJobId == "flamenco-old")
     }
 
     @Test("The preview-waits banner shows only when the preview waits in the final's lane")

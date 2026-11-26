@@ -564,25 +564,21 @@ public actor RenderQueue {
     /// Loads persisted `jobs.json` and resets any `.running` job from a prior crash/quit back to `.queued`
     /// so it resumes cleanly (skipping already completed PNGs). A render PC job keeps its `remoteJobId`
     /// so it re-attaches to the job still running on the PC.
+    ///
+    /// Without a remote executor (the MCP's in-process hub, used while the app isn't running) render PC
+    /// jobs are left exactly as they are, in memory and on disk: no lane here picks them, and the app
+    /// re-attaches to them on its next launch.
     @discardableResult
     public func loadPersistedJobs(startProcessing: Bool = true) -> [RenderJob] {
         var loaded = store.loadJobs()
         var mutated = false
         for i in loaded.indices {
+            if remoteExecutor == nil, loaded[i].target == .renderPC { continue }
             if loaded[i].status == .running {
                 loaded[i].status = .queued
                 loaded[i].startedAt = nil
                 loaded[i].etaSeconds = nil
                 loaded[i].stage = nil
-                mutated = true
-            }
-            // Without a remote executor there is only the Mac lane.
-            if remoteExecutor == nil,
-               loaded[i].target == .renderPC,
-               loaded[i].status != .completed,
-               loaded[i].status != .cancelled {
-                loaded[i].target = .thisMac
-                loaded[i].remoteJobId = nil
                 mutated = true
             }
         }
