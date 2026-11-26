@@ -55,11 +55,8 @@ public struct FlamencoTask: Codable, Sendable, Equatable {
     public let id: String
     public let name: String
     public let status: String
-    public let steps_completed: Int?
-    public let steps_total: Int?
-    public init(id: String, name: String, status: String, steps_completed: Int? = nil, steps_total: Int? = nil) {
+    public init(id: String, name: String, status: String) {
         self.id = id; self.name = name; self.status = status
-        self.steps_completed = steps_completed; self.steps_total = steps_total
     }
 }
 

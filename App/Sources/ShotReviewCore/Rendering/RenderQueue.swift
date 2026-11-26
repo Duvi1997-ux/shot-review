@@ -943,11 +943,17 @@ public actor RenderQueue {
         jobs[idx].remoteJobId = nil
         heldUntil[job.id] = nil
         holdLogged.remove(job.id)
-        guard lane(runningJobId: job.id) == nil, let remoteExecutor else { return }
+        guard lane(runningJobId: job.id) == nil else { return }
+        cancelRemoteInBackground(id: remoteJobId, job: job)
+    }
+
+    /// Asks the remote executor (in the background) to cancel a render PC job no lane is following.
+    private func cancelRemoteInBackground(id: String, job: RenderJob) {
+        guard let remoteExecutor else { return }
         let callbacks = self.callbacks
         Task {
             let settings = await callbacks?.resolveSettings() ?? AppSettings()
-            await remoteExecutor.cancelRemoteJob(id: remoteJobId, job: job, settings: settings)
+            await remoteExecutor.cancelRemoteJob(id: id, job: job, settings: settings)
         }
     }
 
@@ -1008,8 +1014,6 @@ public actor RenderQueue {
         guard job.remoteJobId != nil, let until = heldUntil[job.id] else { return false }
         return until > now
     }
-
-    static let waitingForDriveStage = "Waiting for the project drive"
 
     /// A local precondition failed (film or shot out of reach, no render script). A job that already has
     /// a job on the render PC must never be failed or cancelled for a local reason: it stays queued with
@@ -1079,11 +1083,11 @@ public actor RenderQueue {
 
         var job = jobs[idx]
         guard let film = await callbacks.resolveFilm(job.filmId) else {
-            failOrHold(id: id, message: "Film not found for job.", stage: Self.waitingForDriveStage)
+            failOrHold(id: id, message: "Film not found for job.", stage: RenderStage.waitingForDrive)
             return
         }
         guard let shot = film.shots.first(where: { $0.id == job.shotId }) else {
-            failOrHold(id: id, message: "Shot '\(job.shotName)' not found in film.", stage: Self.waitingForDriveStage)
+            failOrHold(id: id, message: "Shot '\(job.shotName)' not found in film.", stage: RenderStage.waitingForDrive)
             return
         }
         guard let scriptURL = scriptURLOverride ?? AppPaths.scriptURL(named: "render_shot.py") else {
@@ -1367,13 +1371,9 @@ public actor RenderQueue {
             let jobBeforeFailure = jobs.first(where: { $0.id == id })
             markFailed(id: id, message: error.localizedDescription)
             clearRunningState(lane: lane)
-            if lane == .renderPC, !endedByExecutor, let stillRemote, let jobBeforeFailure, let remoteExecutor {
+            if lane == .renderPC, !endedByExecutor, let stillRemote, let jobBeforeFailure, remoteExecutor != nil {
                 logger.log("Cancelling render PC job \(stillRemote) left by a failed run", category: "render")
-                let callbacks = self.callbacks
-                Task {
-                    let settings = await callbacks?.resolveSettings() ?? AppSettings()
-                    await remoteExecutor.cancelRemoteJob(id: stillRemote, job: jobBeforeFailure, settings: settings)
-                }
+                cancelRemoteInBackground(id: stillRemote, job: jobBeforeFailure)
             }
         }
     }

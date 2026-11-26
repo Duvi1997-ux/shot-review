@@ -1983,7 +1983,7 @@ struct RenderPCExecutorTests {
         defer { f.cleanup() }
         // Flamenco says "completed" on poll 2; the listing lags far behind and catches up 6 names per pass.
         let share = LaggingShare { n in n < 3 ? nil : frameNames(1...min(48, (n - 2) * 6)) }
-        f.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "active", steps_completed: 48, steps_total: 48)] }
+        f.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "active")] }
         f.fake.jobPoll = { n in n < 2 ? "active" : "completed" }
 
         try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: .seconds(5)))

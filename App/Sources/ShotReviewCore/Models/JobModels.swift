@@ -39,6 +39,19 @@ public enum RenderTarget: String, Codable, CaseIterable, Equatable, Hashable, Se
     }
 }
 
+/// The texts a running job's `stage` can show (the views and VoiceOver read them as they are).
+public enum RenderStage {
+    public static let reconnecting = "Reconnecting…"
+    public static let waitingInLine = "Waiting in line on the render PC"
+    public static let starting = "Starting on the render PC"
+    public static let copyingFrames = "Copying frames"
+    public static let waitingForDrive = "Waiting for the project drive"
+
+    public static func sendingScene(percent: Int) -> String {
+        "Sending scene \(percent)%"
+    }
+}
+
 public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var id: UUID
     public var filmId: UUID

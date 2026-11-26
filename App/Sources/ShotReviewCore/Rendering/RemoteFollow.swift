@@ -33,7 +33,6 @@ final class RemoteFollow {
     /// `reconnectShare`: the Manager answered but the share wasn't usable; retried soon (the share usually is
     /// back within seconds), not with the growing back-off.
     private enum Step { case finished, wait, reconnect, reconnectShare }
-    static let reconnectingStage = "Reconnecting…"
     private enum Pass { case done, pending, unreachable }
 
     private let executor: FlamencoRenderExecutor
@@ -137,12 +136,12 @@ final class RemoteFollow {
                 // Not usable time: a drive away for long must not use up the grace after "completed".
                 lastUsablePass = nil
                 lastPassAt = nil
-                setStage(RenderQueue.waitingForDriveStage)
+                setStage(RenderStage.waitingForDrive)
                 await control.nap(backoff)
                 backoff = min(backoff * 2, executor.maxReconnectDelay)
                 continue
             }
-            if stage == .some(RenderQueue.waitingForDriveStage) { setStage(nil) }
+            if stage == .some(RenderStage.waitingForDrive) { setStage(nil) }
             if !removedStaleCopies {
                 removedStaleCopies = true
                 removeStaleCopies()
@@ -156,11 +155,11 @@ final class RemoteFollow {
                 backoff = executor.reconnectDelay
                 await control.nap(executor.pollInterval)
             case .reconnect:
-                setStage(Self.reconnectingStage)
+                setStage(RenderStage.reconnecting)
                 await control.nap(backoff)
                 backoff = min(backoff * 2, executor.maxReconnectDelay)
             case .reconnectShare:
-                setStage(Self.reconnectingStage)
+                setStage(RenderStage.reconnecting)
                 let cap = executor.pollInterval * 2
                 await control.nap(min(backoff, cap))
                 backoff = min(backoff * 2, cap)
@@ -234,7 +233,7 @@ final class RemoteFollow {
                 executor.event("Gave up after \(usableTimeAfterCompleted) of usable time: \(missing) frames missing.")
                 try await failForMissingFrames()
             }
-            setStage("Copying frames")
+            setStage(RenderStage.copyingFrames)
             return .wait
         default:
             guard case .value(let tasks) = await fetchTasks() else { return .reconnect }
@@ -243,7 +242,7 @@ final class RemoteFollow {
             if tasks.contains(where: { $0.status == "active" }) {
                 taskStage = .some(nil)
             } else if render?.status == "queued" {
-                taskStage = .some(await anotherJobIsAhead() ? Self.waitingInLineStage : Self.startingStage)
+                taskStage = .some(await anotherJobIsAhead() ? RenderStage.waitingInLine : RenderStage.starting)
             }
             await readLogs(of: tasks)
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
@@ -252,7 +251,7 @@ final class RemoteFollow {
             if await copyPass(taskDone: tasksDone) == .unreachable { return .reconnectShare }
             if let taskStage {
                 setStage(taskStage)
-            } else if stage == .some(Self.reconnectingStage) {
+            } else if stage == .some(RenderStage.reconnecting) {
                 setStage(nil)
             }
             return .wait
@@ -275,9 +274,6 @@ final class RemoteFollow {
         await tidy(removeFrames: false)
         throw RenderQueueError.remoteFramesMissing(missing)
     }
-
-    static let waitingInLineStage = "Waiting in line on the render PC"
-    static let startingStage = "Starting on the render PC"
 
     /// While our task waits: is the PC busy with another job (rendering or queued)? The worker takes a
     /// few seconds to pick up a job on an idle PC, which is "Starting", not "Waiting in line". Unknown is "Starting".

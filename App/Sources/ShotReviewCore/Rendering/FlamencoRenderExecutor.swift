@@ -270,7 +270,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             if let client = checker.client(for: request.settings.renderPC) { return client }
             if !announced {
                 announced = true
-                request.onStage?("Reconnecting…")
+                request.onStage?(RenderStage.reconnecting)
             }
             await control.nap(backoff)
             backoff = min(backoff * 2, maxReconnectDelay)
@@ -325,7 +325,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         let lastPercent = OSAllocatedUnfairLock(initialState: -1)
         let onStage = request.onStage
         if control.stop != nil { throw CancellationError() }
-        onStage?("Sending scene 0%")
+        onStage?(RenderStage.sendingScene(percent: 0))
         let packed = try await packer.pack(
             pack,
             onStarted: { control.packStarted($0) },
@@ -335,7 +335,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
                     defer { last = percent }
                     return last != percent
                 }
-                if changed { onStage?("Sending scene \(percent)%") }
+                if changed { onStage?(RenderStage.sendingScene(percent: percent)) }
             }
         )
         control.packEnded()

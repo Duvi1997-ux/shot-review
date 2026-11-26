@@ -169,8 +169,7 @@ struct RenderPCClientTests {
         #expect(try await c.job(id: "j1").status == "queued")
         #expect(try await c.job(id: "j1").metadata == nil)
         let tasks = try await c.tasks(jobId: "j1")
-        #expect(tasks[0].steps_completed == 3 && tasks[0].steps_total == 10)
-        #expect(tasks[1].steps_completed == nil)
+        #expect(tasks.map(\.status) == ["active", "queued"])
         #expect(route.seen.allSatisfy { $0.method == "GET" })
     }
 
