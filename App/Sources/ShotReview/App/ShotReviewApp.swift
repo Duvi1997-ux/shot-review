@@ -204,6 +204,7 @@ private struct DetailRouterView: View {
                 films: viewModel.films,
                 waitingOnFinalDescription: viewModel.waitingOnFinalDescription,
                 onPauseJob: { viewModel.pauseJob(id: $0) },
+                onPauseRunningFinal: { viewModel.pauseRunningFinal() },
                 onResumeJob: { viewModel.resumeJob(id: $0) },
                 onCancelJob: { viewModel.cancelJob(id: $0) },
                 onMoveJobToThisMac: { viewModel.moveJobToThisMac(id: $0) },

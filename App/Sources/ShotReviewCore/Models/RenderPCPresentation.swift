@@ -65,3 +65,36 @@ public enum RenderPCPresentation {
         return parts.joined(separator: ", ")
     }
 }
+
+/// Latest wins: each request takes a token, and only the newest token's answer is applied.
+/// An older answer that arrives late is dropped (it would overwrite a newer one).
+public struct LatestRequestGate: Sendable {
+    private var latest = 0
+
+    public init() {}
+
+    public mutating func begin() -> Int {
+        latest += 1
+        return latest
+    }
+
+    public func isLatest(_ token: Int) -> Bool {
+        token == latest
+    }
+}
+
+/// Editing the render PC's address or frames share in Settings.
+public enum RenderPCFieldEditing {
+    /// A field saves only a real change, and never while its previous save is still on its way
+    /// (Return starts a save, and the focus loss right after it must not start a second one).
+    public static func shouldSave(draft: String, saved: String, inFlight: Bool) -> Bool {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !inFlight && !trimmed.isEmpty && trimmed != saved
+    }
+
+    /// What the field shows once a save answers: the value the hub saved (which, for a rejected value,
+    /// is the old one), unless the user kept typing meanwhile.
+    public static func draftAfterSave(submitted: String, currentDraft: String, saved: String) -> String {
+        currentDraft.trimmingCharacters(in: .whitespacesAndNewlines) == submitted ? saved : currentDraft
+    }
+}

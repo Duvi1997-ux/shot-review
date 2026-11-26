@@ -7,6 +7,8 @@ struct RendersView: View {
     let films: [Film]
     let waitingOnFinalDescription: String?
     let onPauseJob: (UUID) -> Void
+    /// Pauses the running final that holds up waiting previews (the queue picks it by lane).
+    let onPauseRunningFinal: () -> Void
     let onResumeJob: (UUID) -> Void
     let onCancelJob: (UUID) -> Void
     let onMoveJobToThisMac: (UUID) -> Void
@@ -15,10 +17,6 @@ struct RendersView: View {
     let onAssembleFilm: (UUID) -> Void
 
     @State private var inspectedLogJob: RenderJob?
-
-    private var activeJob: RenderJob? {
-        jobs.first { $0.status == .running }
-    }
 
     /// One job can run on this Mac and one on the render PC at the same time.
     private var activeJobs: [RenderJob] {
@@ -87,10 +85,8 @@ struct RendersView: View {
                                 .font(.callout)
                                 .foregroundStyle(Brand.Colors.text)
                             Spacer()
-                            if let activeJob, activeJob.kind == .final {
-                                Button("Pause Final") {
-                                    onPauseJob(activeJob.id)
-                                }
+                            if activeJobs.contains(where: { $0.kind == .final }) {
+                                Button("Pause Final", action: onPauseRunningFinal)
                                 .buttonStyle(BrandCapsuleSecondaryButtonStyle())
                                 .controlSize(.small)
                             }
@@ -656,7 +652,8 @@ private struct RenderNoticeCaption: View {
         Label(notice, systemImage: "info.circle")
             .font(.caption)
             .foregroundStyle(Brand.Colors.text2)
-            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(notice)
     }
 }
 

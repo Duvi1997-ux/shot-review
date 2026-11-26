@@ -21,6 +21,8 @@ struct SettingsView: View {
     @State private var renderPCAddressError: String?
     @State private var renderPCShareError: String?
     @FocusState private var focusedRenderPCField: RenderPCField?
+    /// Fields whose save is on its way to the hub.
+    @State private var savingRenderPCFields: Set<RenderPCField> = []
 
     private enum RenderPCField: Hashable {
         case address
@@ -376,7 +378,12 @@ struct SettingsView: View {
                         .font(Brand.Font.mono(12))
                         .multilineTextAlignment(.trailing)
                         .focused($focusedRenderPCField, equals: .address)
-                        .onSubmit { commitRenderPCAddress() }
+                        .onSubmit {
+                            // Return saves and leaves the field; the focus change that follows finds the save
+                            // in flight and doesn't start a second one.
+                            commitRenderPCAddress()
+                            focusedRenderPCField = nil
+                        }
                 }
                 if let renderPCAddressError {
                     RenderPCFieldError(message: renderPCAddressError)
@@ -390,7 +397,10 @@ struct SettingsView: View {
                         .font(Brand.Font.mono(12))
                         .multilineTextAlignment(.trailing)
                         .focused($focusedRenderPCField, equals: .share)
-                        .onSubmit { commitRenderPCShare() }
+                        .onSubmit {
+                            commitRenderPCShare()
+                            focusedRenderPCField = nil
+                        }
                 }
                 if let renderPCShareError {
                     RenderPCFieldError(message: renderPCShareError)
@@ -681,30 +691,59 @@ struct SettingsView: View {
         }
     }
 
-    private func commitRenderPCAddress() {
-        let draft = renderPCAddressDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard draft != viewModel.settings.renderPC.address else {
-            // Nothing new to save; an earlier error stays until a save succeeds.
-            renderPCAddressDraft = viewModel.settings.renderPC.address
+    private func commitRenderPCAddress() { commitRenderPCField(.address) }
+    private func commitRenderPCShare() { commitRenderPCField(.share) }
+
+    /// Saves the field's draft. The field then shows what the hub saved (the old value when it was rejected,
+    /// the tidied one when it was accepted), never the app's copy, which may still wait on another patch.
+    private func commitRenderPCField(_ field: RenderPCField) {
+        let saved = savedRenderPCValue(field)
+        let draft = renderPCDraft(field).trimmingCharacters(in: .whitespacesAndNewlines)
+        let inFlight = savingRenderPCFields.contains(field)
+        guard RenderPCFieldEditing.shouldSave(draft: draft, saved: saved, inFlight: inFlight) else {
+            if !inFlight {
+                // Nothing new (or empty): show the saved value. Typing the saved value back clears an old error.
+                if draft == saved { setRenderPCError(field, nil) }
+                setRenderPCDraft(field, saved)
+            }
             return
         }
+        savingRenderPCFields.insert(field)
+        let patch = field == .address
+            ? PatchSettingsRequest(renderPCAddress: draft)
+            : PatchSettingsRequest(renderPCSharePath: draft)
         Task {
-            let message = await viewModel.saveRenderPCConnection(PatchSettingsRequest(renderPCAddress: draft))
-            renderPCAddressError = message
-            // Rejected or saved, the field shows what is saved (the hub may tidy the address, e.g. a trailing /).
-            renderPCAddressDraft = viewModel.settings.renderPC.address
+            let outcome = await viewModel.saveRenderPCConnection(patch)
+            savingRenderPCFields.remove(field)
+            setRenderPCError(field, outcome.message)
+            let savedNow = field == .address ? outcome.saved.address : outcome.saved.sharePath
+            setRenderPCDraft(field, RenderPCFieldEditing.draftAfterSave(
+                submitted: draft,
+                currentDraft: renderPCDraft(field),
+                saved: savedNow
+            ))
         }
     }
 
-    private func commitRenderPCShare() {
-        let draft = renderPCShareDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draft.isEmpty, draft != viewModel.settings.renderPC.sharePath else {
-            renderPCShareDraft = viewModel.settings.renderPC.sharePath
-            return
+    private func savedRenderPCValue(_ field: RenderPCField) -> String {
+        field == .address ? viewModel.settings.renderPC.address : viewModel.settings.renderPC.sharePath
+    }
+
+    private func renderPCDraft(_ field: RenderPCField) -> String {
+        field == .address ? renderPCAddressDraft : renderPCShareDraft
+    }
+
+    private func setRenderPCDraft(_ field: RenderPCField, _ value: String) {
+        switch field {
+        case .address: renderPCAddressDraft = value
+        case .share: renderPCShareDraft = value
         }
-        Task {
-            renderPCShareError = await viewModel.saveRenderPCConnection(PatchSettingsRequest(renderPCSharePath: draft))
-            renderPCShareDraft = viewModel.settings.renderPC.sharePath
+    }
+
+    private func setRenderPCError(_ field: RenderPCField, _ message: String?) {
+        switch field {
+        case .address: renderPCAddressError = message
+        case .share: renderPCShareError = message
         }
     }
 
@@ -870,14 +909,14 @@ private struct RenderPCStatusRow: View {
                         Button("Connect", action: onConnectShare)
                             .controlSize(.small)
                             .help("Connect to the Renders share on the render PC.")
-                            .accessibilityLabel("Connect the Renders share")
+                            .accessibilityHint("Connects the Renders share on the render PC.")
                     case nil:
                         EmptyView()
                     }
                     Button("Check Again", action: onCheckAgain)
                         .controlSize(.small)
                         .disabled(isChecking)
-                        .accessibilityLabel("Check the render PC again")
+                        .accessibilityHint("Checks the render PC again.")
                 }
             }
         } label: {

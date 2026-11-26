@@ -42,6 +42,7 @@ final class AppViewModel {
     var isCheckingRenderPC = false
     /// At least one check finished, so a nil `renderPCStatus` means "no render PC lane", not "not checked yet".
     var hasCheckedRenderPC = false
+    @ObservationIgnored private var renderPCCheckGate = LatestRequestGate()
     var isBusy: Bool = false
     var busyMessage: String?
     /// The error banner over the detail area (what failed, what is safe, and the system error).
@@ -965,24 +966,33 @@ final class AppViewModel {
     // MARK: - Render PC
 
     /// Checks the render PC now (Settings opening, Check Again, a changed address, the Render Final sheet).
-    /// Never runs on a timer.
+    /// Never runs on a timer. Only the newest check's answer is shown: an older one that answers late
+    /// (say, a dead address timing out) is dropped and doesn't end "checking" for the newer one.
     func refreshRenderPCStatus() {
+        let token = renderPCCheckGate.begin()
         isCheckingRenderPC = true
         Task {
             let status = await hub.renderPCStatus(refresh: true)
+            guard self.renderPCCheckGate.isLatest(token) else { return }
             self.renderPCStatus = status
             self.hasCheckedRenderPC = true
             self.isCheckingRenderPC = false
         }
     }
 
-    /// Saves the render PC's address or frames share. Not applied ahead of the hub: a rejected address
-    /// returns the hub's message for the field to show, and settings keep the saved value.
-    /// A saved change checks the PC again.
-    func saveRenderPCConnection(_ patch: PatchSettingsRequest) async -> String? {
+    /// What a render PC connection save left behind: the hub's saved render PC settings (the old ones
+    /// when the change was rejected) and, for a rejected value, the message to show under the field.
+    struct RenderPCSaveOutcome {
+        let saved: RenderPCSettings
+        let message: String?
+    }
+
+    /// Saves the render PC's address or frames share. Not applied ahead of the hub: the field shows what
+    /// the hub saved, and a rejected address returns the hub's message. A saved change checks the PC again.
+    func saveRenderPCConnection(_ patch: PatchSettingsRequest) async -> RenderPCSaveOutcome {
         let previous = settingsUpdateTask
         pendingSettingsPatches += 1
-        let save = Task { () -> String? in
+        let save = Task { () -> RenderPCSaveOutcome in
             await previous?.value
             defer { self.pendingSettingsPatches -= 1 }
             do {
@@ -990,20 +1000,21 @@ final class AppViewModel {
                 if self.pendingSettingsPatches == 1 {
                     self.settings = updated
                 }
-                return nil
+                return RenderPCSaveOutcome(saved: updated.renderPC, message: nil)
             } catch HubServiceError.invalidSettings(let message) {
-                return message
+                return RenderPCSaveOutcome(saved: await hub.getSettings().renderPC, message: message)
             } catch {
+                // The banner says what failed; the field just goes back to the saved value.
                 self.errorBanner = AppFailure.saveSettings.banner(error)
-                return AppFailure.saveSettings.message
+                return RenderPCSaveOutcome(saved: await hub.getSettings().renderPC, message: nil)
             }
         }
         settingsUpdateTask = Task { _ = await save.value }
-        let message = await save.value
-        if message == nil {
+        let outcome = await save.value
+        if outcome.message == nil {
             refreshRenderPCStatus()
         }
-        return message
+        return outcome
     }
 
     // MARK: - Finder Reveal Helpers
