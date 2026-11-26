@@ -443,8 +443,8 @@ struct RenderQueueTests {
             scriptURL: scriptURL, useFactoryStartup: false, priority: .background,
             config: cfg, logURL: URL(fileURLWithPath: "/tmp/job.log")
         )
-        let bgCmd = BlenderRenderExecutor.buildLaunchCommand(request: bgReq, configURL: configURL)
-        #expect(bgCmd.executablePath == "/usr/bin/taskpolicy")
+        let bgCmd = BlenderRenderExecutor.buildLaunchCommand(request: bgReq, configURL: configURL, taskpolicyPath: "/usr/sbin/taskpolicy")
+        #expect(bgCmd.executablePath == "/usr/sbin/taskpolicy")
         #expect(bgCmd.arguments.prefix(2) == ["-b", "/Applications/Blender.app/Contents/MacOS/Blender"])
         #expect(!bgCmd.arguments.contains("--factory-startup"))
     }

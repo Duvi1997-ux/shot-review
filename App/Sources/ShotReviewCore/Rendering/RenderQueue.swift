@@ -315,11 +315,28 @@ public struct BlenderLaunchCommand: Equatable, Sendable {
 }
 
 public struct BlenderRenderExecutor: RenderExecutor, Sendable {
-    public init() {}
+    /// Where `taskpolicy` may live: `/usr/sbin` on current macOS, `/usr/bin` on older ones.
+    static let taskpolicyCandidates = ["/usr/sbin/taskpolicy", "/usr/bin/taskpolicy"]
+    static let noTaskpolicyLine = "Couldn't find taskpolicy; rendering at normal priority."
 
+    private let findTaskpolicy: @Sendable () -> String?
+
+    public init(findTaskpolicy: @escaping @Sendable () -> String? = { BlenderRenderExecutor.findTaskpolicy() }) {
+        self.findTaskpolicy = findTaskpolicy
+    }
+
+    /// The first `taskpolicy` that is an executable file on this Mac; nil when there is none.
+    public static func findTaskpolicy(
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        taskpolicyCandidates.first(where: isExecutable)
+    }
+
+    /// `taskpolicyPath` is the tool for Background priority; nil runs Blender directly (normal priority).
     public static func buildLaunchCommand(
         request: RenderExecutionRequest,
-        configURL: URL
+        configURL: URL,
+        taskpolicyPath: String? = findTaskpolicy()
     ) -> BlenderLaunchCommand {
         var blenderArgs = ["-b"]
         if request.useFactoryStartup {
@@ -334,9 +351,9 @@ public struct BlenderRenderExecutor: RenderExecutor, Sendable {
             configURL.path,
         ])
 
-        if request.priority == .background {
+        if request.priority == .background, let taskpolicyPath {
             return BlenderLaunchCommand(
-                executablePath: "/usr/bin/taskpolicy",
+                executablePath: taskpolicyPath,
                 arguments: ["-b", request.blenderPath] + blenderArgs
             )
         }
@@ -368,8 +385,12 @@ public struct BlenderRenderExecutor: RenderExecutor, Sendable {
         try AtomicStore.encodeAndWriteAtomic(request.config, to: configURL)
         defer { try? fm.removeItem(at: configURL) }
 
-        let command = Self.buildLaunchCommand(request: request, configURL: configURL)
+        let taskpolicy = request.priority == .background ? findTaskpolicy() : nil
+        let command = Self.buildLaunchCommand(request: request, configURL: configURL, taskpolicyPath: taskpolicy)
         let accumulator = LogLineAccumulator(logURL: request.logURL, onLine: onOutputLine)
+        if request.priority == .background, taskpolicy == nil {
+            accumulator.append(Data("[shotreview] \(Self.noTaskpolicyLine)\n".utf8))
+        }
         let headerLine = "[shotreview] Launching: \(command.executablePath) \(command.arguments.joined(separator: " "))\n"
         accumulator.append(Data(headerLine.utf8))
 
