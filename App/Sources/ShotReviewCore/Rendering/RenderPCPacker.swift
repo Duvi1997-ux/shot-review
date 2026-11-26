@@ -137,12 +137,14 @@ public struct BlenderPackRunner: RenderPCPacking {
     static let wheelName = "vendor/blender_asset_tracer-2.1.0-py3-none-any.whl"
 
     private let paths: AppPaths
-    private let timeout: Duration
+    private let inactivityLimit: Duration
 
-    /// `timeout`: the helper waits for its own second Blender without a limit, so the whole pack gets one.
-    public init(paths: AppPaths = .default, timeout: Duration = .seconds(60 * 60)) {
+    /// `inactivityLimit`: the helper waits for its own second Blender without a limit, so it is stopped
+    /// once it prints nothing for this long. There is no total limit: a first upload of a big scene over a
+    /// slow link takes as long as it takes, printing progress all the while.
+    public init(paths: AppPaths = .default, inactivityLimit: Duration = .seconds(10 * 60)) {
         self.paths = paths
-        self.timeout = timeout
+        self.inactivityLimit = inactivityLimit
     }
 
     var hashCacheURL: URL {
@@ -192,11 +194,18 @@ public struct BlenderPackRunner: RenderPCPacking {
         process.standardOutput = pipe
         process.standardError = pipe
         let handle = PackProcessHandle(process)
-        let timer = Task.detached { [timeout] in
-            try? await Task.sleep(for: timeout)
-            if !Task.isCancelled { handle.terminate() }
+        let watchdog = Task.detached { [inactivityLimit] in
+            while !Task.isCancelled {
+                let quiet = collector.quietFor()
+                if quiet >= inactivityLimit {
+                    log.append("[shotreview] The pack helper printed nothing for \(inactivityLimit); stopped it.")
+                    handle.terminate()
+                    return
+                }
+                try? await Task.sleep(for: inactivityLimit - quiet)
+            }
         }
-        defer { timer.cancel() }
+        defer { watchdog.cancel() }
 
         let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
             let reader = pipe.fileHandleForReading
@@ -250,16 +259,23 @@ private final class PackCollector: @unchecked Sendable {
     private let onProgress: @Sendable (Int64, Int64) -> Void
     private var buffer = Data()
     private var outcome = PackOutcome()
+    private var lastOutput = ContinuousClock.now
 
     init(log: JobLogFile, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
         self.log = log
         self.onProgress = onProgress
     }
 
+    /// How long since the helper last printed anything (or since it was started).
+    func quietFor() -> Duration {
+        lock.withLock { lastOutput.duration(to: .now) }
+    }
+
     func append(_ chunk: Data) {
         guard !chunk.isEmpty else { return }
         log.appendRaw(chunk)
         let lines: [String] = lock.withLock {
+            lastOutput = .now
             buffer.append(chunk)
             var lines: [String] = []
             while let newline = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {

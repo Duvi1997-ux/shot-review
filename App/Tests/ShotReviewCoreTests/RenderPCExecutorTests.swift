@@ -1625,4 +1625,51 @@ struct RenderPCExecutorTests {
         let sent = try JSONDecoder().decode(RenderExecutionConfig.self, from: Data(try #require(f.packer.sentConfig).utf8))
         #expect(sent.expectBlender == nil)
     }
+
+    // S2
+
+    /// A stand-in for Blender that runs `body` as a shell script (it ignores Blender's arguments).
+    private func fakeBlender(_ f: PCFixture, _ body: String) throws -> String {
+        let url = f.root.appendingPathComponent("fake-blender.sh")
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url.path
+    }
+
+    private func packRequest(_ f: PCFixture, blender: String) -> PackRequest {
+        PackRequest(
+            blendPath: f.film.mainBlendPath, projectFolder: f.film.folder, managerURL: "http://127.0.0.1:9",
+            checkoutName: "shotreview/x", extras: [], blenderPath: blender, logURL: f.root.appendingPathComponent("pack.log")
+        )
+    }
+
+    @Test func aLongUploadThatKeepsTalkingIsNotStopped() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        // Runs about 1.5 s in all, never quiet for more than 0.1 s: longer than the 0.6 s limit.
+        let blender = try fakeBlender(f, """
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo "[shotreview] upload $i/15"; sleep 0.1; done
+        echo "[shotreview] checkout shotreview/x"
+        echo "[shotreview] blend Film/TestFilm.blend"
+        """)
+        let runner = BlenderPackRunner(paths: f.paths, inactivityLimit: .milliseconds(600))
+        let result = try await runner.pack(packRequest(f, blender: blender), onStarted: { _ in }, onProgress: { _, _ in })
+        #expect(result.checkoutPath == "shotreview/x")
+    }
+
+    @Test func aHelperThatGoesQuietIsStopped() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        let blender = try fakeBlender(f, """
+        echo "[shotreview] upload 1/100"
+        sleep 30
+        """)
+        let runner = BlenderPackRunner(paths: f.paths, inactivityLimit: .milliseconds(400))
+        let started = ContinuousClock.now
+        let failed = await failure {
+            _ = try await runner.pack(packRequest(f, blender: blender), onStarted: { _ in }, onProgress: { _, _ in })
+        }
+        #expect(failed == RenderQueueError.uploadInterrupted.localizedDescription)
+        #expect(started.duration(to: .now) < .seconds(10))
+    }
 }
