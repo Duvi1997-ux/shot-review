@@ -486,7 +486,7 @@ public actor HubService {
     private func makeRenderQueueCallbacks() -> RenderQueueCallbacks {
         RenderQueueCallbacks(
             resolveFilm: { [weak self] filmId in
-                await self?.getFilm(id: filmId)
+                await self?.filmForRender(id: filmId)
             },
             resolveSettings: { [weak self] in
                 await self?.getSettings() ?? AppSettings()
@@ -569,6 +569,29 @@ public actor HubService {
 
     public func getSettings() -> AppSettings {
         settings
+    }
+
+    /// The film a render job belongs to. A Blender film skipped at launch because its `film.json` was out
+    /// of reach (its drive wasn't mounted) is looked for again, so a render PC job waiting for that drive
+    /// carries on once it is back, without a relaunch.
+    func filmForRender(id: UUID) -> Film? {
+        if let film = getFilm(id: id) { return film }
+        guard let entry = store.loadFilmLibrary().first(where: { $0.id == id }),
+              !VideoProbe.isVideoPath(entry.mainBlendPath),
+              let diskFilm = try? store.loadFilm(mainBlendPath: entry.mainBlendPath)
+        else {
+            return nil
+        }
+        let (film, foreign) = adoptLoadedFilm(diskFilm, mainBlendPath: entry.mainBlendPath)
+        guard film.id == id, !films.contains(where: { $0.id == id }) else { return nil }
+        films.append(film)
+        loadNotesAndChannel(for: film, foreign: foreign)
+        if foreign || film != diskFilm {
+            try? persistFilm(film)
+        }
+        logger.log("Film '\(film.name)' is within reach again: loaded it for its render", category: "hub")
+        broadcast(.filmsChanged(films))
+        return film
     }
 
     public func getNotes(filmId: UUID) -> [Note] {

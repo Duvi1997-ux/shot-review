@@ -118,7 +118,11 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         onOutputLine: @escaping @Sendable (String) -> Void
     ) async throws {
         let localDir = URL(fileURLWithPath: request.config.outputDir, isDirectory: true)
-        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        // A job already on the PC never fails for a local reason: re-attaching waits for its frames
+        // folder (and the PC) inside the follow loop instead.
+        if request.job.remoteJobId == nil {
+            try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        }
         let log = JobLogFile(url: request.logURL)
         let present = Self.localFrames(in: localDir)
 
@@ -132,7 +136,12 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             }
         }
         onStarted(control)
-        guard let client = checker.client(for: request.settings.renderPC) else {
+        let client: any FlamencoAPI
+        if let built = checker.client(for: request.settings.renderPC) {
+            client = built
+        } else if let existing = request.job.remoteJobId {
+            client = try await clientWhenReachable(request: request, remoteId: existing, control: control, log: log)
+        } else {
             throw FlamencoError.unreachable("Render PC not reachable.")
         }
         // Stops saved earlier go out first (bounded; they never hold up the render). This Shot Review
@@ -162,11 +171,46 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         do {
             try await follow.run()
         } catch {
-            // Contract with the queue: a failure that isn't a stop leaves no live job on the PC.
-            if !(error is CancellationError), !follow.settled {
-                await follow.stopRemote()
+            // Contract with the queue: a failure that isn't a stop leaves no live job on the PC (it is
+            // ended, or its stop is saved), and the queue is told so with a nil id.
+            if !(error is CancellationError) {
+                if !follow.settled {
+                    await follow.stopRemote()
+                }
+                request.onRemoteJob?(nil, remote.attempt)
             }
             throw error
+        }
+    }
+
+    /// A re-attaching job whose address gives no client is treated like an unreachable PC: it shows
+    /// "Reconnecting…" until it is stopped (a stop is saved for when the PC can be reached) or let go.
+    private func clientWhenReachable(
+        request: RenderExecutionRequest, remoteId: String, control: RemoteRunControl, log: JobLogFile
+    ) async throws -> any FlamencoAPI {
+        var backoff = reconnectDelay
+        var announced = false
+        while true {
+            switch control.stop {
+            case .detach:
+                throw CancellationError()
+            case .terminate:
+                pendingCancels.add(PendingCancel(
+                    jobId: remoteId, shotreviewJob: Self.jobUUID(request), attempt: request.job.remoteAttempt,
+                    rendersRoot: Self.rendersRoot(request.settings.renderPC)
+                ))
+                log.append("[shotreview] Couldn't reach the render PC to cancel job \(remoteId); it will be cancelled when the PC is back.")
+                throw CancellationError()
+            case nil:
+                break
+            }
+            if let client = checker.client(for: request.settings.renderPC) { return client }
+            if !announced {
+                announced = true
+                request.onStage?("Reconnecting…")
+            }
+            await control.nap(backoff)
+            backoff = min(backoff * 2, maxReconnectDelay)
         }
     }
 

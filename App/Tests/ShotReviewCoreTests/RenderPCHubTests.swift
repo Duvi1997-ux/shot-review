@@ -285,4 +285,36 @@ struct RenderPCHubTests {
             }
         }
     }
+
+    // MARK: Final review fixes
+
+    @Test func aFilmOnADriveMountedAfterLaunchResolvesForTheRenderQueue() async throws {
+        let fx = try await HubFixture.make()
+        let film = try await fx.openFilm()
+        await fx.hub.stop()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+
+        // Relaunch with the film's drive unmounted: its film.json can't be read, so it isn't loaded.
+        let filmDir = fx.blend.deletingLastPathComponent()
+        let away = fx.root.appendingPathComponent("Unmounted", isDirectory: true)
+        try FileManager.default.moveItem(at: filmDir, to: away)
+        let relaunched = HubService(
+            paths: AppPaths(appSupportDir: fx.root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: NoDetector(), executor: HoldingExecutor(), remoteExecutor: HoldingExecutor(), portRange: 0...0
+        )
+        await relaunched.loadStateWithoutHTTP(startRenderProcessing: false)
+        #expect(await relaunched.getFilms().isEmpty)
+        #expect(await relaunched.filmForRender(id: film.id) == nil)
+
+        // The drive is back: the render queue's next look finds the film without a relaunch.
+        try FileManager.default.moveItem(at: away, to: filmDir)
+        let found = await relaunched.filmForRender(id: film.id)
+        #expect(found?.id == film.id)
+        #expect(found?.shots.count == 2)
+        #expect(await relaunched.getFilms().map(\.id) == [film.id])
+        // Asked again: the same film, not a second copy.
+        #expect(await relaunched.filmForRender(id: film.id)?.id == film.id)
+        #expect(await relaunched.getFilms().count == 1)
+        await relaunched.stop()
+    }
 }

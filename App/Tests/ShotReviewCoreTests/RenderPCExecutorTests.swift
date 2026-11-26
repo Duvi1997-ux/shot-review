@@ -1318,4 +1318,74 @@ struct RenderPCExecutorTests {
             .filter { $0.hasPrefix("render-pc-pending-cancels.corrupt-") }
         #expect(aside.isEmpty)
     }
+
+    // MARK: Final review fixes
+
+    @Test func reattachWithoutAClientReconnectsInsteadOfThrowing() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        var request = f.request(.final, remoteJobId: "job-7", remoteAttempt: 2)
+        var settings = request.settings
+        settings.renderPC.address = "not an address"
+        request = RenderExecutionRequest(
+            job: request.job, film: request.film, shot: request.shot, blendPath: request.blendPath,
+            blenderPath: request.blenderPath, scriptURL: request.scriptURL, useFactoryStartup: request.useFactoryStartup,
+            priority: request.priority, config: request.config, logURL: request.logURL, settings: settings,
+            onStage: request.onStage, onRemoteJob: request.onRemoteJob, onNotice: request.onNotice
+        )
+        let runner = Task { [request] in try await f.run(request) }
+        #expect(await eventually { f.recorder.stages.contains("Reconnecting…") })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(f.recorder.handle != nil)
+
+        // The user stops it: nothing can be sent now, so the stop is saved for when the PC is back.
+        f.recorder.handle?.terminate()
+        #expect(isCancellation(await outcome(of: runner)))
+        let saved = PendingCancelStore(paths: f.paths).load()
+        #expect(saved.map(\.jobId) == ["job-7"])
+        #expect(saved.first?.folder == "\(f.uuid)-2")
+    }
+
+    @Test func reattachWaitsForTheFramesFolderInsteadOfThrowing() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        // The frames folder can't be created (its drive is away): a file sits where the folder goes.
+        try Data("x".utf8).write(to: f.localDir)
+        f.writeRemote(1, attempt: 2)
+        f.writeRemote(2, attempt: 2)
+        f.fake.jobPoll = { _ in "completed" }
+        let request = f.request(.final, remoteJobId: "job-7", remoteAttempt: 2)
+        let runner = Task { try await f.run(request) }
+
+        #expect(await eventually { f.recorder.stages.contains("Waiting for the project drive") })
+        #expect(f.fake.deleted.isEmpty)
+        #expect(f.fake.statusChanges.isEmpty)
+
+        // The drive is back.
+        try FileManager.default.removeItem(at: f.localDir)
+        #expect(await outcome(of: runner, within: .seconds(10)).map { (try? $0.get()) != nil } == true)
+        #expect(f.hasLocal(1) && f.hasLocal(2))
+        expectTidied(f, remoteId: "job-7", attempt: 2)
+    }
+
+    @Test func aFailureAfterFollowingReportsTheRemoteJobEnded() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in n < 2 ? "active" : "failed" }
+        f.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "failed")] }
+        _ = await failure { try await f.run(f.request(.final)) }
+        #expect(f.recorder.remoteJobs == ["nil@1", "job-1@1", "nil@1"])
+
+        // A stop is not a failure: the queue drops the id itself.
+        let stopped = try PCFixture(frames: 1...2)
+        defer { stopped.cleanup() }
+        let recorder = stopped.recorder
+        stopped.fake.jobPoll = { n in
+            if n == 2 { recorder.handle?.terminate() }
+            return "active"
+        }
+        let request = stopped.request(.final)
+        #expect(isCancellation(await outcome(of: Task { try await stopped.run(request) })))
+        #expect(stopped.recorder.remoteJobs == ["nil@1", "job-1@1"])
+    }
 }

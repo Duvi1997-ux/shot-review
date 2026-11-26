@@ -63,6 +63,14 @@ final class RemoteFollow {
                 throw CancellationError()
             case nil: break
             }
+            // The frames folder lives on the film's drive: while it can't be made, wait (never a failure).
+            guard ensureLocalDir() else {
+                setStage(RenderQueue.waitingForDriveStage)
+                await control.nap(backoff)
+                backoff = min(backoff * 2, executor.maxReconnectDelay)
+                continue
+            }
+            if stage == .some(RenderQueue.waitingForDriveStage) { setStage(nil) }
             switch try await pollOnce() {
             case .finished:
                 return
@@ -132,6 +140,10 @@ final class RemoteFollow {
             let tasksDone = !tasks.isEmpty && tasks.allSatisfy { $0.status == "completed" }
             return await copyPass(taskDone: tasksDone) == .unreachable ? .reconnect : .wait
         }
+    }
+
+    private func ensureLocalDir() -> Bool {
+        (try? FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)) != nil
     }
 
     // MARK: Ends

@@ -19,6 +19,10 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
         case detach
         /// The render fails the way a job cancelled on the PC does.
         case fail
+        /// The render fails for a reason that doesn't end the remote job (it stays live on the PC).
+        case failLocally
+        /// The executor ends the remote job itself (reports a nil id), then fails.
+        case failAfterEnding
     }
 
     private struct State: Sendable {
@@ -62,6 +66,10 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
         _ = lock.withLock { $0.gates[id] }?.yield(.fail)
     }
 
+    func send(_ signal: Signal, to id: UUID) {
+        _ = lock.withLock { $0.gates[id] }?.yield(signal)
+    }
+
     func cancelRemoteJob(id: String, settings: AppSettings) async {
         lock.withLock { $0.cancelledRemoteIds.append(id) }
     }
@@ -80,7 +88,7 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
             switch signal {
             case .terminate: state.terminated.append(id)
             case .detach: state.detached.append(id)
-            case .release, .fail: break
+            case .release, .fail, .failLocally, .failAfterEnding: break
             }
         }
     }
@@ -138,6 +146,11 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
                 return
             case .fail:
                 throw RenderQueueError.remoteCancelled
+            case .failLocally:
+                throw RenderQueueError.blenderExited(code: 1, detail: "Local trouble")
+            case .failAfterEnding:
+                request.onRemoteJob?(nil, request.job.remoteAttempt)
+                throw RenderQueueError.blenderExited(code: 1, detail: "Failed on the PC")
             }
         }
         throw CancellationError()
@@ -210,12 +223,17 @@ private struct LaneFixture {
     let pc: GatedExecutor?
     let broadcasts: Broadcasts
     let queue: RenderQueue
+    /// Whether `resolveFilm` finds the film (false: its drive is unmounted).
+    let filmReachable: OSAllocatedUnfairLock<Bool>
+    let resolveCount: OSAllocatedUnfairLock<Int>
 
     static func make(
         _ label: String,
         remote: Bool = true,
         pcAvailability: RenderAvailability = .available,
-        holdAvailabilityCalls: Int = 0
+        holdAvailabilityCalls: Int = 0,
+        filmReachable reachable: Bool = true,
+        remoteHoldInterval: Duration = .seconds(15)
     ) throws -> LaneFixture {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("shotreview-lanes-\(label)-\(UUID().uuidString)", isDirectory: true)
@@ -247,8 +265,13 @@ private struct LaneFixture {
         let mac = GatedExecutor()
         let pc = remote ? GatedExecutor(availability: pcAvailability, holdAvailabilityCalls: holdAvailabilityCalls) : nil
         let broadcasts = Broadcasts()
+        let filmReachable = OSAllocatedUnfairLock(initialState: reachable)
+        let resolveCount = OSAllocatedUnfairLock(initialState: 0)
         let callbacks = RenderQueueCallbacks(
-            resolveFilm: { id in id == film.id ? film : nil },
+            resolveFilm: { id in
+                resolveCount.withLock { $0 += 1 }
+                return id == film.id && filmReachable.withLock({ $0 }) ? film : nil
+            },
             resolveSettings: { AppSettings() },
             onJobsUpdated: { jobs, _ in await broadcasts.record(jobs) },
             onShotRendered: { _ in }
@@ -258,9 +281,13 @@ private struct LaneFixture {
             executor: mac,
             scriptURLOverride: root.appendingPathComponent("render_shot.py"),
             callbacks: callbacks,
-            remoteExecutor: pc
+            remoteExecutor: pc,
+            remoteHoldInterval: remoteHoldInterval
         )
-        return LaneFixture(root: root, paths: paths, film: film, mac: mac, pc: pc, broadcasts: broadcasts, queue: queue)
+        return LaneFixture(
+            root: root, paths: paths, film: film, mac: mac, pc: pc, broadcasts: broadcasts, queue: queue,
+            filmReachable: filmReachable, resolveCount: resolveCount
+        )
     }
 
     func job(_ shotName: String, _ kind: RenderJobKind, on target: RenderTarget, remoteJobId: String? = nil) -> RenderJob {
@@ -833,5 +860,101 @@ struct RenderPCLanesTests {
         #expect(pc.terminated == [running.id])
         #expect(pc.cancelledRemoteIds == ["flamenco-9", "flamenco-10", "flamenco-11"])
         #expect(await fx.queue.getJob(id: running.id)?.remoteJobId == nil)
+    }
+
+    // MARK: Final review fixes
+
+    @Test("C1: a relaunched PC job whose film is out of reach waits for the drive and is never cancelled for it")
+    func remoteJobWaitsForTheProjectDrive() async throws {
+        let fx = try LaneFixture.make("drive", filmReachable: false, remoteHoldInterval: .milliseconds(200))
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        // As after a relaunch with the film's drive unmounted.
+        let waiting = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-1")
+        let local = fx.job("sh020", .final, on: .thisMac)
+        try FilmStore(paths: fx.paths).saveJobs([waiting, local])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: true)
+
+        // A job without a remote job fails as before.
+        #expect(await waitUntil { await fx.status(local.id) == .failed })
+        #expect(await fx.queue.getJob(id: local.id)?.errorMessage == "Film not found for job.")
+
+        #expect(await waitUntil { await fx.queue.getJob(id: waiting.id)?.stage == "Waiting for the project drive" })
+        try await Task.sleep(for: .seconds(1))
+        let held = try #require(await fx.queue.getJob(id: waiting.id))
+        #expect(held.status == .queued)
+        #expect(held.remoteJobId == "flamenco-1")
+        #expect(held.target == .renderPC)
+        #expect(pc.cancelledRemoteIds.isEmpty)
+        #expect(pc.started.isEmpty)
+        #expect(pc.availabilityCalls == 0)
+        // Held between tries: about one look per hold, not a busy loop.
+        let looks = fx.resolveCount.withLock { $0 }
+        #expect(looks >= 2 && looks <= 12, "resolveFilm was asked \(looks) times in about a second")
+
+        // The drive comes back: the job re-attaches to its remote job.
+        fx.filmReachable.withLock { $0 = true }
+        #expect(await waitUntil { pc.isActive(waiting.id) })
+        #expect(pc.request(waiting.id)?.job.remoteJobId == "flamenco-1")
+        #expect(await fx.queue.getJob(id: waiting.id)?.stage == nil)
+        pc.release(waiting.id)
+        #expect(await waitUntil { await fx.status(waiting.id) == .completed })
+        #expect(pc.cancelledRemoteIds.isEmpty)
+    }
+
+    @Test("C1: a job held for its drive can still be cancelled; its remote job is cancelled once")
+    func heldJobCancelledByTheUser() async throws {
+        let fx = try LaneFixture.make("drive-cancel", filmReachable: false, remoteHoldInterval: .milliseconds(100))
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let waiting = fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-2")
+        let moving = fx.job("sh020", .final, on: .renderPC, remoteJobId: "flamenco-3")
+        try FilmStore(paths: fx.paths).saveJobs([waiting, moving])
+        _ = await fx.queue.loadPersistedJobs(startProcessing: true)
+        #expect(await waitUntil {
+            let a = await fx.queue.getJob(id: waiting.id)?.stage
+            let b = await fx.queue.getJob(id: moving.id)?.stage
+            return a == "Waiting for the project drive" && b == "Waiting for the project drive"
+        })
+
+        _ = try await fx.queue.cancelJob(id: waiting.id)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-2"] })
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(pc.cancelledRemoteIds == ["flamenco-2"])
+        #expect(await fx.status(waiting.id) == .cancelled)
+
+        // Render on This Mac Instead: the remote job is cancelled and the hold doesn't keep it from the Mac lane.
+        fx.filmReachable.withLock { $0 = true }
+        _ = try await fx.queue.moveToThisMac(id: moving.id)
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-2", "flamenco-3"] })
+        #expect(await waitUntil { fx.mac.isActive(moving.id) })
+        fx.mac.release(moving.id)
+        #expect(await waitUntil { await fx.status(moving.id) == .completed })
+        #expect(pc.started.isEmpty)
+    }
+
+    @Test("C1: a failure that leaves the remote job live cancels it; one the executor ended doesn't")
+    func failureWithALiveRemoteJobCancelsIt() async throws {
+        let fx = try LaneFixture.make("fail-cancel")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let live = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(live.id) })
+        pc.request(live.id)?.onRemoteJob?("flamenco-5", 1)
+        pc.send(.failLocally, to: live.id)
+        #expect(await waitUntil { await fx.status(live.id) == .failed })
+        #expect(await waitUntil { pc.cancelledRemoteIds == ["flamenco-5"] })
+        #expect(await fx.queue.getJob(id: live.id)?.remoteJobId == nil)
+
+        let ended = await fx.enqueue(fx.job("sh020", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(ended.id) })
+        pc.request(ended.id)?.onRemoteJob?("flamenco-6", 1)
+        pc.send(.failAfterEnding, to: ended.id)
+        #expect(await waitUntil { await fx.status(ended.id) == .failed })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pc.cancelledRemoteIds == ["flamenco-5"])
     }
 }

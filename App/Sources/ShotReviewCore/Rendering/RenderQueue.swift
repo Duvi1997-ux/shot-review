@@ -134,6 +134,14 @@ public protocol RenderExecutor: Sendable {
     /// Cancels a remote job no lane is running (e.g. a job waiting to re-attach after a relaunch that the
     /// user pauses, cancels or moves to this Mac). Errors are the executor's to swallow.
     func cancelRemoteJob(id: String, settings: AppSettings) async
+
+    /// The same, knowing the Shot Review job it belonged to (the render PC executor also cleans its frames
+    /// folder, and saves the stop when the PC can't be reached).
+    func cancelRemoteJob(id: String, job: RenderJob, settings: AppSettings) async
+
+    /// Background upkeep the executor wants now and then (the render PC executor sends saved stops).
+    /// Called at launch and after a render PC check that found the PC; never awaited by the caller.
+    func housekeeping(settings: AppSettings) async
 }
 
 extension RenderExecutor {
@@ -146,6 +154,12 @@ extension RenderExecutor {
     }
 
     public func cancelRemoteJob(id: String, settings: AppSettings) async {}
+
+    public func cancelRemoteJob(id: String, job: RenderJob, settings: AppSettings) async {
+        await cancelRemoteJob(id: id, settings: settings)
+    }
+
+    public func housekeeping(settings: AppSettings) async {}
 }
 
 /// Optional hook for obtaining a live snapshot copy from the Blender Bridge (M5/M6).
@@ -509,6 +523,9 @@ public actor RenderQueue {
     private var snapshotCache: [String: String] = [:]
     /// Jobs whose `onShotRendered` is being delivered; they no longer count as pending finals.
     private var deliveringJobIds: Set<UUID> = []
+    /// Render PC jobs waiting for something on this Mac (their film's drive): not picked until then.
+    private var heldUntil: [UUID: ContinuousClock.Instant] = [:]
+    private let remoteHoldInterval: Duration
 
     public init(
         paths: AppPaths = .default,
@@ -516,8 +533,10 @@ public actor RenderQueue {
         snapshotProvider: (any SnapshotProviding)? = nil,
         scriptURLOverride: URL? = nil,
         callbacks: RenderQueueCallbacks? = nil,
-        remoteExecutor: (any RenderExecutor)? = nil
+        remoteExecutor: (any RenderExecutor)? = nil,
+        remoteHoldInterval: Duration = .seconds(15)
     ) {
+        self.remoteHoldInterval = remoteHoldInterval
         self.paths = paths
         self.store = FilmStore(paths: paths)
         self.executor = executor
@@ -735,6 +754,7 @@ public actor RenderQueue {
 
         if jobs[idx].status == .queued {
             jobs[idx].status = .paused
+            jobs[idx].stage = nil
             dropRemoteJob(at: idx)
             let paused = jobs[idx]
             persistJobs()
@@ -813,6 +833,7 @@ public actor RenderQueue {
         case .queued, .paused:
             jobs[idx].status = .cancelled
             jobs[idx].etaSeconds = nil
+            jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
             dropRemoteJob(at: idx)
             let cancelled = jobs[idx]
@@ -876,12 +897,14 @@ public actor RenderQueue {
     /// executor is asked to cancel it. Only an app quit (`.detach`) keeps the id.
     private func dropRemoteJob(at idx: Int) {
         guard let remoteJobId = jobs[idx].remoteJobId else { return }
+        let job = jobs[idx]
         jobs[idx].remoteJobId = nil
-        guard lane(runningJobId: jobs[idx].id) == nil, let remoteExecutor else { return }
+        heldUntil[job.id] = nil
+        guard lane(runningJobId: job.id) == nil, let remoteExecutor else { return }
         let callbacks = self.callbacks
         Task {
             let settings = await callbacks?.resolveSettings() ?? AppSettings()
-            await remoteExecutor.cancelRemoteJob(id: remoteJobId, settings: settings)
+            await remoteExecutor.cancelRemoteJob(id: remoteJobId, job: job, settings: settings)
         }
     }
 
@@ -927,11 +950,55 @@ public actor RenderQueue {
     }
 
     /// Scheduling policy (SPEC §9), per lane: queued previews always jump ahead of queued finals,
-    /// without interrupting a currently running final. A job another lane is still holding is skipped.
+    /// without interrupting a currently running final. A job another lane is still holding is skipped,
+    /// and so is a render PC job waiting for something on this Mac (`holdRemoteJob`).
     private func pickNextQueuedJobId(in lane: RenderTarget) -> UUID? {
         let held = Set(lanes.values.compactMap(\.runningJobId))
-        let candidates = jobs.filter { $0.status == .queued && $0.target == lane && !held.contains($0.id) }
+        let now = ContinuousClock.now
+        let candidates = jobs.filter {
+            $0.status == .queued && $0.target == lane && !held.contains($0.id) && !isHeld($0, now: now)
+        }
         return (candidates.first { $0.kind == .preview } ?? candidates.first { $0.kind == .final })?.id
+    }
+
+    private func isHeld(_ job: RenderJob, now: ContinuousClock.Instant) -> Bool {
+        guard job.remoteJobId != nil, let until = heldUntil[job.id] else { return false }
+        return until > now
+    }
+
+    static let waitingForDriveStage = "Waiting for the project drive"
+
+    /// A local precondition failed (film or shot out of reach, no render script). A job that already has
+    /// a job on the render PC must never be failed or cancelled for a local reason: it stays queued with
+    /// its remote job, is held for a while, and is tried again. Any other job fails as before.
+    private func failOrHold(id: UUID, message: String, stage: String?) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .queued,
+              jobs[idx].target == .renderPC,
+              jobs[idx].remoteJobId != nil
+        else {
+            markFailed(id: id, message: message)
+            return
+        }
+        heldUntil[id] = ContinuousClock.now + remoteHoldInterval
+        if jobs[idx].stage != stage {
+            jobs[idx].stage = stage
+            notifyJobsUpdated()
+        }
+        logger.log("\(jobs[idx].shotName): \(message) Keeping its render PC job and trying again.", category: "render")
+        let interval = remoteHoldInterval
+        Task { [weak self] in
+            try? await Task.sleep(for: interval)
+            await self?.holdEnded()
+        }
+    }
+
+    private func holdEnded() {
+        let now = ContinuousClock.now
+        heldUntil = heldUntil.filter { $0.value > now }
+        if !isStopped {
+            ensureProcessingLoops()
+        }
     }
 
     /// The render PC can't take the job: it renders on this Mac instead, unless it was cancelled,
@@ -958,21 +1025,21 @@ public actor RenderQueue {
         guard jobs[idx].status == .queued else { return }
 
         guard let callbacks else {
-            markFailed(id: id, message: "Render queue callbacks not configured.")
+            failOrHold(id: id, message: "Render queue callbacks not configured.", stage: nil)
             return
         }
 
         var job = jobs[idx]
         guard let film = await callbacks.resolveFilm(job.filmId) else {
-            markFailed(id: id, message: "Film not found for job.")
+            failOrHold(id: id, message: "Film not found for job.", stage: Self.waitingForDriveStage)
             return
         }
         guard let shot = film.shots.first(where: { $0.id == job.shotId }) else {
-            markFailed(id: id, message: "Shot '\(job.shotName)' not found in film.")
+            failOrHold(id: id, message: "Shot '\(job.shotName)' not found in film.", stage: Self.waitingForDriveStage)
             return
         }
         guard let scriptURL = scriptURLOverride ?? AppPaths.scriptURL(named: "render_shot.py") else {
-            markFailed(id: id, message: RenderQueueError.renderScriptNotFound.localizedDescription)
+            failOrHold(id: id, message: RenderQueueError.renderScriptNotFound.localizedDescription, stage: nil)
             return
         }
 
@@ -1075,7 +1142,9 @@ public actor RenderQueue {
         )
         lanes[lane, default: Lane()].lastProgressBroadcastAt = .distantPast
 
+        heldUntil[id] = nil
         jobs[currentIdx].status = .running
+        jobs[currentIdx].stage = nil
         jobs[currentIdx].startedAt = now
         jobs[currentIdx].finishedAt = nil
         jobs[currentIdx].errorMessage = nil
@@ -1098,6 +1167,8 @@ public actor RenderQueue {
             overrideSamples: nil
         )
 
+        // The remote job the executor reported last (`.some(nil)`: it ended it); `nil` while it reported none.
+        let reportedRemote = OSAllocatedUnfairLock<String??>(initialState: nil)
         let request = RenderExecutionRequest(
             job: jobs[currentIdx],
             film: film,
@@ -1114,6 +1185,9 @@ public actor RenderQueue {
                 Task { await self?.applyStage(jobId: id, lane: lane, stage: stage) }
             },
             onRemoteJob: { [weak self] remoteJobId, attempt in
+                // Recorded before the hop to the actor: a failure that arrives right after an "ended"
+                // report must see it (see the catch below).
+                reportedRemote.withLock { $0 = .some(remoteJobId) }
                 Task { await self?.applyRemoteJob(jobId: id, lane: lane, remoteJobId: remoteJobId, attempt: attempt) }
             },
             onNotice: { [weak self] notice in
@@ -1227,10 +1301,29 @@ public actor RenderQueue {
                 finishStoppedJob(id: id, lane: lane, intent: intent)
                 return
             }
-            // Marked failed while the lane still holds the job: its remote id is dropped without a
-            // separate cancel (the executor ended the remote job itself).
+            // A failure must not leave a live job on the PC. The executor ends the remote job itself when
+            // it fails after following it (it reports a nil id, or throws one of the errors it raises only
+            // after ending it); otherwise the queue cancels whatever remote job the run still had.
+            let lastReported = reportedRemote.withLock { $0 }
+            let stillRemote: String? = switch lastReported {
+            case .some(let reported): reported
+            case .none: jobs.first(where: { $0.id == id })?.remoteJobId
+            }
+            let endedByExecutor: Bool = switch error {
+            case RenderQueueError.remoteCancelled, RenderQueueError.remoteFramesMissing: true
+            default: false
+            }
+            let jobBeforeFailure = jobs.first(where: { $0.id == id })
             markFailed(id: id, message: error.localizedDescription)
             clearRunningState(lane: lane)
+            if lane == .renderPC, !endedByExecutor, let stillRemote, let jobBeforeFailure, let remoteExecutor {
+                logger.log("Cancelling render PC job \(stillRemote) left by a failed run", category: "render")
+                let callbacks = self.callbacks
+                Task {
+                    let settings = await callbacks?.resolveSettings() ?? AppSettings()
+                    await remoteExecutor.cancelRemoteJob(id: stillRemote, job: jobBeforeFailure, settings: settings)
+                }
+            }
         }
     }
 
