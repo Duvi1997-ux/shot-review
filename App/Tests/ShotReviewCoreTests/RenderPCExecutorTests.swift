@@ -1942,4 +1942,18 @@ struct RenderPCExecutorTests {
         #expect(unknown.recorder.stages.contains("Starting on the render PC"))
         #expect(!unknown.recorder.stages.contains("Waiting in line on the render PC"))
     }
+
+    @Test func aSavedStopWithAnUnusableRendersRootIsDroppedAndLogged() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        let store = PendingCancelStore(paths: f.paths)
+        store.add(PendingCancel(jobId: "old-1", shotreviewJob: f.uuid, attempt: 1, rendersRoot: "D:"))
+        await store.drain(client: f.fake, timeout: .seconds(2))
+        #expect(store.load().isEmpty)
+        #expect(f.fake.deleted == ["old-1"])
+        #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })
+        let logs = (try? FileManager.default.contentsOfDirectory(at: f.paths.logsDir, includingPropertiesForKeys: nil)) ?? []
+        let text = logs.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined()
+        #expect(text.contains("\(f.uuid)-1") && text.contains("isn't a plain drive path"))
+    }
 }

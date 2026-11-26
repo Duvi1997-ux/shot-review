@@ -2916,7 +2916,7 @@ public actor HubService {
         var renderPCRendersRoot: String?
         if let raw = patch.renderPCRendersRoot {
             let root = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard RenderPCSettings.isValidRendersRoot(root) else {
+            guard RenderPCSettings.isUsableRendersRoot(root) else {
                 throw HubServiceError.invalidSettings("Enter the render PC's renders folder like D:/Flamenco/renders.")
             }
             renderPCRendersRoot = root

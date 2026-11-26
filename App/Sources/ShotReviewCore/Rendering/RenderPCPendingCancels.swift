@@ -169,7 +169,8 @@ struct PendingCancelStore: Sendable {
         await startDrain(client: client, timeout: timeout)?.value
     }
 
-    private enum Resolution { case done, keep, expired }
+    /// `unusableRoot`: settled, but its frames folder can't be cleaned (the renders root isn't a plain drive path).
+    private enum Resolution { case done, keep, expired, unusableRoot }
 
     /// Cancel, delete, then the frames-folder cleanup for each entry. An entry is removed only once
     /// the PC answered for it; an entry that can't be settled now is skipped, not a reason to stop.
@@ -195,6 +196,12 @@ struct PendingCancelStore: Sendable {
                 case .expired:
                     self.remove(id: entry.id)
                     self.logger.log("Gave up watching for render PC job \(entry.folder): it never showed up.", category: "render")
+                case .unusableRoot:
+                    self.remove(id: entry.id)
+                    self.logger.log(
+                        "Didn't clean up \(entry.folder) on the render PC: the renders folder \(entry.rendersRoot) isn't a plain drive path.",
+                        category: "render"
+                    )
                 case .keep:
                     continue
                 }
@@ -232,14 +239,13 @@ struct PendingCancelStore: Sendable {
             if FlamencoRenderExecutor.isUnreachable(delete) { return .keep }
         }
         // The folder holds the only copy of frames that never reached the Mac: keep it.
-        guard entry.cleanFolder,
-              let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-                  folder: entry.folder,
-                  rendersRoot: entry.rendersRoot,
-                  metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
-                             "attempt": String(entry.attempt)]
-              )
-        else { return .done }
+        guard entry.cleanFolder else { return .done }
+        guard let cleanup = FlamencoRenderExecutor.cleanupSubmission(
+            folder: entry.folder,
+            rendersRoot: entry.rendersRoot,
+            metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
+                       "attempt": String(entry.attempt)]
+        ) else { return .unusableRoot }
         let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
         return FlamencoRenderExecutor.isUnreachable(submit) ? .keep : .done
     }

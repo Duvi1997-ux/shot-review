@@ -409,6 +409,28 @@ struct RenderPCHubTests {
         }
     }
 
+    @Test func settingsAcceptAnyRendersRootTheExecutorAccepts() async throws {
+        let fx = try await HubFixture.make()
+        defer { Task { await fx.cleanup() } }
+        // `D:/` looks fine but the executor sends the normalized `D:`, which it refuses: so is it here.
+        do {
+            _ = try await fx.hub.updateSettings(PatchSettingsRequest(renderPCRendersRoot: "D:/"))
+            Issue.record("accepted D:/")
+        } catch {
+            #expect(error.localizedDescription == "Enter the render PC's renders folder like D:/Flamenco/renders.")
+        }
+        #expect(try await fx.hub.updateSettings(PatchSettingsRequest(renderPCRendersRoot: "D:/x/")).renderPC.rendersRoot == "D:/x/")
+        #expect(try await fx.hub.updateSettings(PatchSettingsRequest(renderPCRendersRoot: "D:/Flamenco/renders"))
+            .renderPC.rendersRoot == "D:/Flamenco/renders")
+        // One rule for both: whatever Settings accepts, the executor can clean up with.
+        for root in ["D:/", "D:/x/", "D:\\", "D:/Flamenco/renders", RenderPCSettings().rendersRoot, "D:", "E:\\R\\", "D:/a,b"] {
+            var settings = RenderPCSettings()
+            settings.rendersRoot = root
+            #expect(RenderPCSettings.isUsableRendersRoot(root)
+                == RenderPCSettings.isValidRendersRoot(FlamencoRenderExecutor.rendersRoot(settings)), "\(root)")
+        }
+    }
+
     @Test func addressWithAUserOrPasswordIsRefused() async throws {
         let fx = try await HubFixture.make()
         defer { Task { await fx.cleanup() } }

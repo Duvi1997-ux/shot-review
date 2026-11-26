@@ -518,9 +518,7 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     }
 
     static func rendersRoot(_ settings: RenderPCSettings) -> String {
-        var root = settings.rendersRoot.replacingOccurrences(of: "\\", with: "/")
-        while root.hasSuffix("/") { root.removeLast() }
-        return root
+        RenderPCSettings.normalizedRendersRoot(settings.rendersRoot)
     }
 
     /// Nil when `rendersRoot` isn't a plain drive path (`RenderPCSettings.isValidRendersRoot`): such a

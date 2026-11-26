@@ -40,6 +40,19 @@ public struct RenderPCSettings: Codable, Equatable, Hashable, Sendable {
         return text
     }
 
+    /// The renders root as the render PC gets it: `/` separators, no trailing slash (`D:\\x\\` → `D:/x`).
+    public static func normalizedRendersRoot(_ raw: String) -> String {
+        var root = raw.replacingOccurrences(of: "\\", with: "/")
+        while root.hasSuffix("/") { root.removeLast() }
+        return root
+    }
+
+    /// The one rule for Settings and the executor: the normalized root is a plain drive path. So `D:/`
+    /// (sent as `D:`) is refused here too, and whatever is saved can be cleaned up with.
+    public static func isUsableRendersRoot(_ raw: String) -> Bool {
+        isValidRendersRoot(normalizedRendersRoot(raw))
+    }
+
     /// Whether `root` is a plain drive path on the render PC: a drive letter, then only letters, digits,
     /// spaces and `_ . - / \`, and no `..` part. The cleanup job's `rmdir` gets it on a cmd line, where
     /// `, ; =` and the like would split it (the job script checks the same rule).
