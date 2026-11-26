@@ -164,6 +164,55 @@ def build_upload_list(entries: Iterable[tuple[Path, str]]) -> dict[str, list[Any
     return {"files": files, "missing": missing}
 
 
+def rewritten_copies_to_delete(
+    recorded: Iterable[Path], rewrite_dir: Path, originals: Iterable[Path]
+) -> list[Path]:
+    """The rewritten `.blend` copies this run may delete.
+
+    Only paths this run recorded as BAT's rewritten copies, only files that really sit under BAT's
+    rewrite directory (links and `..` resolved), and never one of the run's original files.
+    """
+    try:
+        root = rewrite_dir.resolve()
+    except OSError:
+        return []
+    kept = set()
+    for original in originals:
+        try:
+            kept.add(Path(original).resolve())
+        except OSError:
+            continue
+    chosen: list[Path] = []
+    for path in recorded:
+        try:
+            real = Path(path).resolve()
+        except OSError:
+            continue
+        if real in kept or real == root or root not in real.parents or not real.is_file():
+            continue
+        if Path(path) not in chosen:
+            chosen.append(Path(path))
+    return chosen
+
+
+def remove_rewritten_copies(recorded: Iterable[Path], rewrite_dir: Path, originals: Iterable[Path]) -> list[Path]:
+    """Deletes what `rewritten_copies_to_delete` allows; returns the files removed."""
+    removed: list[Path] = []
+    for path in rewritten_copies_to_delete(recorded, rewrite_dir, originals):
+        try:
+            path.unlink()
+            removed.append(path)
+        except OSError:
+            continue
+        # BAT files copies in two-letter folders; drop the folder once it is empty.
+        if path.parent.resolve() != rewrite_dir.resolve():
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
 class ProgressPrinter:
     """Prints `upload <done>/<total>` at most 4 times a second, and always at the end."""
 
@@ -196,8 +245,10 @@ class ProgressPrinter:
 class _BATReporter:
     """Collects what BAT reports while it traces and rewrites."""
 
-    def __init__(self) -> None:
+    def __init__(self, rewritten: list[Path] | None = None) -> None:
         self.errors: list[str] = []
+        # The rewritten copies BAT writes this run (recorded when it starts one, so a half-written copy counts).
+        self.rewritten = rewritten if rewritten is not None else []
 
     def on_error_on_error(self, message: str, exception: Exception) -> None:
         self.errors.append(f"{message}: {exception}")
@@ -210,7 +261,9 @@ class _BATReporter:
 
     def on_copy_start(self, src: Path, dest: Any) -> None: ...
     def on_copy_done(self, src: Path, dest: Any) -> None: ...
-    def on_rewrite_start(self, blendfile: Path, save_to: Path) -> None: ...
+    def on_rewrite_start(self, blendfile: Path, save_to: Path) -> None:
+        self.rewritten.append(Path(save_to))
+
     def on_rewrite_done(self, blendfile: Path, save_to: Path) -> None: ...
     def on_missing_file(self, blendfile: Path, relpath_in_pack: Any) -> None: ...
 
@@ -218,9 +271,13 @@ class _BATReporter:
 class _RecordingTransfer:
     """BAT FileTransferProtocol that records the files instead of copying them."""
 
-    def __init__(self, project: Path) -> None:
+    def __init__(self, project: Path, record: RewriteRecord | None = None) -> None:
         self._project = project
         self.entries: list[tuple[Path, str]] = []
+        # Rewritten copies this run uses (also ones BAT found already made), and the originals behind them.
+        self._record = record if record is not None else RewriteRecord()
+        self.rewritten = self._record.rewritten
+        self.originals = self._record.originals
         self._blend_in_pack: PurePosixPath | None = None
         self._blend_source: Path | None = None
 
@@ -231,7 +288,13 @@ class _RecordingTransfer:
             # A missing original is reported by its own path, not by BAT's rewrite cache path.
             local = Path(info.path_to_pack) if Path(info.source_path).exists() else Path(info.source_path)
             self.entries.append((local, inside_posix))
+            self.originals.append(Path(info.source_path))
+            if info.rewritten_file_path is not None:
+                self.rewritten.append(Path(info.rewritten_file_path))
         source_info = batpacker.source_file_info()
+        self.originals.append(Path(source_info.source_path))
+        if source_info.rewritten_file_path is not None:
+            self.rewritten.append(Path(source_info.rewritten_file_path))
         self._blend_in_pack = PurePosixPath(source_info.relpath_in_pack.as_posix())
         self._blend_source = Path(source_info.path_to_pack)
 
@@ -250,19 +313,39 @@ class _RecordingTransfer:
         return len(self.entries), 0
 
 
-def trace_with_bat(blend: Path, project: Path, bat_wheel: Path) -> tuple[list[tuple[Path, str]], str]:
+class RewriteRecord:
+    """What `trace_with_bat` leaves behind: BAT's rewritten copies and the originals they stand for."""
+
+    def __init__(self) -> None:
+        self.rewritten: list[Path] = []
+        self.originals: list[Path] = []
+        self.rewrite_dir: Path | None = None
+
+    def remove(self) -> list[Path]:
+        if self.rewrite_dir is None:
+            return []
+        return remove_rewritten_copies(self.rewritten, self.rewrite_dir, self.originals)
+
+
+def trace_with_bat(
+    blend: Path, project: Path, bat_wheel: Path, record: RewriteRecord | None = None
+) -> tuple[list[tuple[Path, str]], str]:
     """Open `blend` here and let BAT trace it and rewrite paths for the checkout.
 
-    Returns ([(file to upload, path in checkout)], path of the .blend in the checkout).
+    Returns ([(file to upload, path in checkout)], path of the .blend in the checkout). The
+    rewritten copies BAT made are noted in `record` (the caller deletes them when done).
     """
     import bpy  # noqa: PLC0415 (only available inside Blender)
 
     sys.path.insert(0, str(bat_wheel))
-    from blender_asset_tracer import file_usage, pack  # noqa: PLC0415
+    from blender_asset_tracer import file_usage, pack, path_rewriting  # noqa: PLC0415
 
+    record = record if record is not None else RewriteRecord()
+    record.rewrite_dir = Path(path_rewriting._rewritten_files_cache_path)  # noqa: SLF001 (BAT's own cache folder)
+    record.originals.append(blend)
     bpy.ops.wm.open_mainfile(filepath=str(blend), load_ui=False)
-    reporter = _BATReporter()
-    transfer = _RecordingTransfer(project)
+    reporter = _BATReporter(record.rewritten)
+    transfer = _RecordingTransfer(project, record)
     packer = pack.BATPacker(project, file_usage.Options(), reporter, file_transfer=transfer)
     packer.start()
     while packer.step():
@@ -445,7 +528,20 @@ def run(args: argparse.Namespace) -> None:
     if not args.bat_wheel.is_file():
         raise PackError(f"Can't find the BAT wheel {args.bat_wheel}")
 
-    traced, blend_in_checkout = trace_with_bat(blend, project, args.bat_wheel)
+    # BAT's rewritten .blend copies (about the size of the scene) are deleted however this run ends.
+    record = RewriteRecord()
+    try:
+        upload_traced(args, blend, project, extras, record)
+    finally:
+        for path in record.remove():
+            print(f"[shotreview] removed rewritten copy {path}", flush=True)
+
+
+def upload_traced(
+    args: argparse.Namespace, blend: Path, project: Path, extras: list[tuple[Path, str]], record: RewriteRecord
+) -> None:
+    traced, blend_in_checkout = trace_with_bat(blend, project, args.bat_wheel, record)
+    record.originals.extend(local for local, _ in extras)
     plan = build_upload_list([*traced, *extras])
     files: list[tuple[Path, str]] = plan["files"]
 

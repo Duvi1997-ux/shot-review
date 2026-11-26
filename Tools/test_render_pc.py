@@ -133,6 +133,54 @@ class ParseExtraTests(unittest.TestCase):
         self.assertEqual(inside, "shotreview/cfg.json")
 
 
+class RewrittenCopyTests(unittest.TestCase):
+    """Only BAT's rewritten copies this run recorded are deleted, never a project file."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name).resolve()
+        self.rewrite_dir = base / "cache" / "bat" / "path_rewrite_files"
+        (self.rewrite_dir / "ab").mkdir(parents=True)
+        self.project = base / "My Film"
+        self.project.mkdir()
+        self.copy = self.rewrite_dir / "ab" / "abcdef.blend"
+        self.copy.write_bytes(b"rewritten")
+        self.original = self.project / "shot.blend"
+        self.original.write_bytes(b"original")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_recorded_copy_under_the_rewrite_dir_is_deleted(self) -> None:
+        chosen = pack.rewritten_copies_to_delete([self.copy], self.rewrite_dir, originals=[self.original])
+        self.assertEqual(chosen, [self.copy])
+
+    def test_files_outside_the_rewrite_dir_are_never_deleted(self) -> None:
+        sneaky = self.rewrite_dir / ".." / ".." / ".." / "My Film" / "shot.blend"
+        chosen = pack.rewritten_copies_to_delete(
+            [self.original, sneaky, self.project], self.rewrite_dir, originals=[]
+        )
+        self.assertEqual(chosen, [])
+
+    def test_an_original_is_never_deleted_even_inside_the_rewrite_dir(self) -> None:
+        chosen = pack.rewritten_copies_to_delete([self.copy], self.rewrite_dir, originals=[self.copy])
+        self.assertEqual(chosen, [])
+
+    def test_a_link_in_the_rewrite_dir_to_a_project_file_is_kept(self) -> None:
+        link = self.rewrite_dir / "ab" / "link.blend"
+        link.symlink_to(self.original)
+        self.assertEqual(pack.rewritten_copies_to_delete([link], self.rewrite_dir, originals=[]), [])
+
+    def test_unrecorded_files_stay(self) -> None:
+        other = self.rewrite_dir / "ab" / "someone-else.blend"
+        other.write_bytes(b"x")
+        removed = pack.remove_rewritten_copies([self.copy], self.rewrite_dir, originals=[self.original])
+        self.assertEqual(removed, [self.copy])
+        self.assertFalse(self.copy.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(self.original.exists())
+
+
 class RenderShotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
