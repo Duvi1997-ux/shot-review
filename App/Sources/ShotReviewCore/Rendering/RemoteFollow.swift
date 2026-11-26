@@ -194,7 +194,7 @@ final class RemoteFollow {
         case "failed":
             if case .value(let tasks) = await fetchTasks() { await readLogs(of: tasks) }
             try await endRemotely()
-            throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
+            throw RenderQueueError.renderPCFailed(logExcerpt: failureDetail())
         case "completed":
             let pass = await copyPass(taskDone: true)
             // A quit or a stop during the last copies: never tidy or fail here, the run loop handles it.

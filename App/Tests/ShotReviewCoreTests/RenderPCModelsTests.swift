@@ -28,6 +28,7 @@ struct RenderPCModelsTests {
         #expect(job.remoteAttempt == 0)
         #expect(job.stage == nil)
         #expect(job.notice == nil)
+        #expect(job.renderPCLogExcerpt == nil)
         #expect(job.shotName == "sh010")
     }
 
@@ -89,5 +90,19 @@ struct RenderPCModelsTests {
         await reloaded.loadStateWithoutHTTP(startRenderProcessing: false)
         #expect(await reloaded.getSettings().previewTarget == .renderPC)
         #expect(await reloaded.getSettings().renderPC.rendersRoot == "E:/Renders")
+    }
+
+    // A7: text from the render PC's log is kept short, on one line, with no control characters.
+    @Test func renderPCLogExcerptIsShortOneLineAndPlain() throws {
+        #expect(RenderJob.renderPCLogExcerpt(from: "Render PC has Blender 5.2,\nthis Mac has 5.3.") == "Render PC has Blender 5.2, | this Mac has 5.3.")
+        #expect(RenderJob.renderPCLogExcerpt(from: "a\r\nb\u{1B}[31mc\u{7}\td") == "a | b[31mc d")
+        #expect(RenderJob.renderPCLogExcerpt(from: String(repeating: "x", count: 900))?.count == 300)
+        #expect(RenderJob.renderPCLogExcerpt(from: " \n\u{0} ") == nil)
+
+        var job = RenderJob(filmId: UUID(), shotId: UUID(), shotName: "sh010", kind: .final, revision: 1, totalFrames: 2)
+        job.renderPCLogExcerpt = "Render PC has Blender 5.2, this Mac has 5.3."
+        let data = try JSONEncoder().encode(job)
+        #expect(String(decoding: data, as: UTF8.self).contains("\"renderPCLogExcerpt\""))
+        #expect(try JSONDecoder().decode(RenderJob.self, from: data).renderPCLogExcerpt == job.renderPCLogExcerpt)
     }
 }

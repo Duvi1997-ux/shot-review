@@ -23,6 +23,8 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
         case failLocally
         /// The executor ends the remote job itself (reports a nil id), then fails.
         case failAfterEnding
+        /// The render failed on the PC; its log said something.
+        case failOnPC
     }
 
     private struct State: Sendable {
@@ -88,7 +90,7 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
             switch signal {
             case .terminate: state.terminated.append(id)
             case .detach: state.detached.append(id)
-            case .release, .fail, .failLocally, .failAfterEnding: break
+            case .release, .fail, .failLocally, .failAfterEnding, .failOnPC: break
             }
         }
     }
@@ -151,6 +153,9 @@ private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
             case .failAfterEnding:
                 request.onRemoteJob?(nil, request.job.remoteAttempt)
                 throw RenderQueueError.blenderExited(code: 1, detail: "Failed on the PC")
+            case .failOnPC:
+                request.onRemoteJob?(nil, request.job.remoteAttempt)
+                throw RenderQueueError.renderPCFailed(logExcerpt: "Render PC has Blender 5.2,\nthis Mac has 5.3.\u{7}")
             }
         }
         throw CancellationError()
@@ -1196,5 +1201,34 @@ struct RenderPCLanesTests {
         #expect(second.id == macFinal.id)
         pc.release(pcFinal.id)
         #expect(await waitUntil { await fx.status(pcFinal.id) == .completed })
+    }
+
+    @Test("A7, B3: a PC failure keeps the PC's log text out of the error; Retry clears it with the notice and stage")
+    func pcFailureKeepsLogTextApartAndRetryClearsIt() async throws {
+        let fx = try LaneFixture.make("pc-failure")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let job = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(job.id) })
+        pc.request(job.id)?.onNotice?("Uses your add-ons: the render PC needs the same ones.")
+        pc.request(job.id)?.onStage?("Copying frames")
+        #expect(await waitUntil { await fx.queue.getJob(id: job.id)?.stage == "Copying frames" })
+        #expect(await fx.queue.getJob(id: job.id)?.notice != nil)
+        pc.send(.failOnPC, to: job.id)
+        #expect(await waitUntil { await fx.status(job.id) == .failed })
+        let failed = try #require(await fx.queue.getJob(id: job.id))
+        #expect(failed.errorMessage == "The render failed on the render PC. Details are in the job log.")
+        #expect(failed.renderPCLogExcerpt == "Render PC has Blender 5.2, | this Mac has 5.3.")
+        #expect(FilmStore(paths: fx.paths).loadJobs().first { $0.id == job.id }?.renderPCLogExcerpt == failed.renderPCLogExcerpt)
+
+        let retried = try await fx.queue.resumeJob(id: job.id)
+        #expect(retried.errorMessage == nil)
+        #expect(retried.renderPCLogExcerpt == nil)
+        #expect(retried.notice == nil)
+        #expect(retried.stage == nil)
+        #expect(await waitUntil { pc.started.filter { $0 == job.id }.count == 2 && pc.isActive(job.id) })
+        pc.release(job.id)
+        #expect(await waitUntil { await fx.status(job.id) == .completed })
     }
 }

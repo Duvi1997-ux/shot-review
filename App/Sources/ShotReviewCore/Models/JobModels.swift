@@ -79,13 +79,32 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var remoteAttempt: Int
     public var stage: String?
     public var notice: String?
+    /// Text from the render PC's own log when a job failed there (at most 300 characters, one line). It
+    /// comes from outside this Mac: shown to the user as it is, never acted on.
+    public var renderPCLogExcerpt: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, filmId, shotId, shotName, kind, revision, status, priority, totalFrames, completedFrames
         case currentFrame, etaSeconds, startedAt, finishedAt, errorMessage, outputMovPath, finalExportPath
         case snapshotPath, logPath, createdAt
         case target = "renderedOn"
-        case remoteJobId, remoteAttempt, stage, notice
+        case remoteJobId, remoteAttempt, stage, notice, renderPCLogExcerpt
+    }
+
+    static let renderPCLogExcerptLimit = 300
+
+    /// `text` as a job keeps it: control characters removed, line breaks turned into " | ", at most 300
+    /// characters; nil when nothing is left.
+    public static func renderPCLogExcerpt(from text: String) -> String? {
+        let lines = text.components(separatedBy: .newlines).map { line in
+            String(String.UnicodeScalarView(line.unicodeScalars.compactMap { scalar -> Unicode.Scalar? in
+                if scalar == "\t" { return " " }
+                return CharacterSet.controlCharacters.contains(scalar) ? nil : scalar
+            }))
+            .split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        }
+        let joined = lines.filter { !$0.isEmpty }.joined(separator: " | ")
+        return joined.isEmpty ? nil : String(joined.prefix(renderPCLogExcerptLimit))
     }
 
     public init(from decoder: Decoder) throws {
@@ -115,6 +134,7 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
         remoteAttempt = try c.decodeIfPresent(Int.self, forKey: .remoteAttempt) ?? 0
         stage = try c.decodeIfPresent(String.self, forKey: .stage)
         notice = try c.decodeIfPresent(String.self, forKey: .notice)
+        renderPCLogExcerpt = try c.decodeIfPresent(String.self, forKey: .renderPCLogExcerpt)
     }
 
     public init(
@@ -142,7 +162,8 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
         remoteJobId: String? = nil,
         remoteAttempt: Int = 0,
         stage: String? = nil,
-        notice: String? = nil
+        notice: String? = nil,
+        renderPCLogExcerpt: String? = nil
     ) {
         self.id = id
         self.filmId = filmId
@@ -169,6 +190,7 @@ public struct RenderJob: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.remoteAttempt = remoteAttempt
         self.stage = stage
         self.notice = notice
+        self.renderPCLogExcerpt = renderPCLogExcerpt
     }
 
     public var progress: Double {

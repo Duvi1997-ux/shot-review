@@ -182,6 +182,9 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
     /// A queue without a render PC lane (the MCP's in-process hub while the app is closed) can't stop,
     /// start or move a render PC job: only the app can reach the PC.
     case renderPCNeedsApp
+    /// The render failed on the render PC. `logExcerpt` is text from the PC's log: it goes into the job's
+    /// `renderPCLogExcerpt`, never into its error message.
+    case renderPCFailed(logExcerpt: String)
 
     public var errorDescription: String? {
         switch self {
@@ -211,6 +214,8 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
             "Lost the render PC while sending the scene. Resume to continue."
         case .renderPCNeedsApp:
             "Open Shot Review to stop a render PC job."
+        case .renderPCFailed:
+            "The render failed on the render PC. Details are in the job log."
         }
     }
 }
@@ -837,6 +842,9 @@ public actor RenderQueue {
 
         jobs[idx].status = .queued
         jobs[idx].errorMessage = nil
+        jobs[idx].renderPCLogExcerpt = nil
+        jobs[idx].notice = nil
+        jobs[idx].stage = nil
         jobs[idx].finishedAt = nil
         jobs[idx].etaSeconds = nil
         let resumed = jobs[idx]
@@ -915,6 +923,7 @@ public actor RenderQueue {
         jobs[idx].stage = nil
         jobs[idx].notice = "Moved to this Mac."
         jobs[idx].errorMessage = nil
+        jobs[idx].renderPCLogExcerpt = nil
         jobs[idx].startedAt = nil
         jobs[idx].finishedAt = nil
         jobs[idx].etaSeconds = nil
@@ -1203,6 +1212,7 @@ public actor RenderQueue {
         jobs[currentIdx].startedAt = now
         jobs[currentIdx].finishedAt = nil
         jobs[currentIdx].errorMessage = nil
+        jobs[currentIdx].renderPCLogExcerpt = nil
         jobs[currentIdx].totalFrames = shot.frameCount
         jobs[currentIdx].completedFrames = existingPNGCount
         jobs[currentIdx].logPath = logURL.path
@@ -1365,11 +1375,15 @@ public actor RenderQueue {
             case .none: jobs.first(where: { $0.id == id })?.remoteJobId
             }
             let endedByExecutor: Bool = switch error {
-            case RenderQueueError.remoteCancelled, RenderQueueError.remoteFramesMissing: true
+            case RenderQueueError.remoteCancelled, RenderQueueError.remoteFramesMissing, RenderQueueError.renderPCFailed: true
             default: false
             }
+            var logExcerpt: String?
+            if case RenderQueueError.renderPCFailed(let excerpt) = error {
+                logExcerpt = RenderJob.renderPCLogExcerpt(from: excerpt)
+            }
             let jobBeforeFailure = jobs.first(where: { $0.id == id })
-            markFailed(id: id, message: error.localizedDescription)
+            markFailed(id: id, message: error.localizedDescription, renderPCLogExcerpt: logExcerpt)
             clearRunningState(lane: lane)
             if lane == .renderPC, !endedByExecutor, let stillRemote, let jobBeforeFailure, remoteExecutor != nil {
                 logger.log("Cancelling render PC job \(stillRemote) left by a failed run", category: "render")
@@ -1493,13 +1507,14 @@ public actor RenderQueue {
         notifyJobsUpdated()
     }
 
-    private func markFailed(id: UUID, message: String) {
+    private func markFailed(id: UUID, message: String, renderPCLogExcerpt: String? = nil) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             jobs[idx].status = .failed
             jobs[idx].etaSeconds = nil
             jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
             jobs[idx].errorMessage = message
+            jobs[idx].renderPCLogExcerpt = renderPCLogExcerpt
             dropRemoteJob(at: idx)
             logger.log("Render job \(jobs[idx].shotName) failed: \(message)", category: "render")
         }

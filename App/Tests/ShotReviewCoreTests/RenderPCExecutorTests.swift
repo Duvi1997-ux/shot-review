@@ -530,6 +530,22 @@ private func failure(_ body: () async throws -> Void) async -> String? {
     }
 }
 
+/// The error `body` threw (nil when it didn't throw).
+private func thrownError(_ body: () async throws -> Void) async -> (any Error)? {
+    do {
+        try await body()
+        return nil
+    } catch {
+        return error
+    }
+}
+
+/// The render PC log excerpt a failure carries, if it is one.
+private func renderPCExcerpt(_ error: any Error) -> String? {
+    if case RenderQueueError.renderPCFailed(let excerpt) = error { return excerpt }
+    return nil
+}
+
 private func expectTidied(_ f: PCFixture, remoteId: String, attempt: Int) {
     #expect(f.fake.deleted.contains(remoteId))
     let cleanup = f.fake.submissions.last
@@ -930,8 +946,10 @@ struct RenderPCExecutorTests {
                 : "pid=9 > Read blend: D:/x.blend\npid=9 > [shotreview] error: Render PC has Blender 5.2, this Mac has 5.3.\n"
         }
 
-        #expect(await failure { try await f.run(f.request(.final)) }
-            == RenderQueueError.blenderExited(code: 1, detail: "Render PC has Blender 5.2, this Mac has 5.3.").localizedDescription)
+        // A7: the PC's log text never becomes the error message; it travels as the log excerpt.
+        let thrown = await thrownError { try await f.run(f.request(.final)) }
+        #expect(thrown?.localizedDescription == "The render failed on the render PC. Details are in the job log.")
+        #expect(thrown.flatMap(renderPCExcerpt) == "Render PC has Blender 5.2, this Mac has 5.3.")
         #expect(f.fake.statusChanges.isEmpty)  // it already failed: nothing to cancel
         expectTidied(f, remoteId: "job-1", attempt: 1)
 
@@ -941,8 +959,8 @@ struct RenderPCExecutorTests {
         plain.fake.jobPoll = { _ in "failed" }
         plain.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "failed")] }
         plain.fake.logText = { _ in "pid=9 > Fra:1\npid=9 > Error: Out of GPU memory\n" }
-        #expect(await failure { try await plain.run(plain.request(.final)) }
-            == RenderQueueError.blenderExited(code: 1, detail: "Fra:1 | Error: Out of GPU memory").localizedDescription)
+        let plainError = await thrownError { try await plain.run(plain.request(.final)) }
+        #expect(plainError.flatMap(renderPCExcerpt) == "Fra:1 | Error: Out of GPU memory")
     }
 
     @Test func tidyNeverTouchesForeignJobs() async throws {
