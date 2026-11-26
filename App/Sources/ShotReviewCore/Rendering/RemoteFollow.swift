@@ -71,9 +71,13 @@ final class RemoteFollow {
     private var recentLogLines: [String] = []
     private var scriptError: String?
     private var stage: String??
-    /// When Flamenco first said `completed`. From then on the follow is bounded: frames the listing hasn't
-    /// shown (it can be a minute stale) are waited for until `executor.missingFramesGrace` has passed.
-    private var completedAt: ContinuousClock.Instant?
+    /// After `completed`, frames the listing hasn't shown yet (it can be a minute stale) are waited for during
+    /// `executor.missingFramesGrace` of usable time: only the time between passes in which the Manager answered
+    /// and the share was mounted and listed counts. Time spent "Reconnecting…" (the Mac asleep or on another
+    /// network, the share away) never uses it up, so a lost network never fails a job.
+    private var usableTimeAfterCompleted: Duration = .zero
+    /// The previous usable pass after `completed`; nil after a pass that was "Reconnecting…".
+    private var lastUsablePass: ContinuousClock.Instant?
     /// The remote job is finished or cancelled and the PC has been tidied.
     private(set) var settled = false
 
@@ -149,7 +153,7 @@ final class RemoteFollow {
             try await endRemotely()
             throw RenderQueueError.remoteCancelled
         case .failure, .timedOut:
-            if graceIsOver { try await failForMissingFrames() }
+            lastUsablePass = nil
             return .reconnect
         }
         // A quit never sends anything, whatever the job is doing.
@@ -164,16 +168,21 @@ final class RemoteFollow {
             try await endRemotely()
             throw RenderQueueError.blenderExited(code: 1, detail: failureDetail())
         case "completed":
-            if completedAt == nil { completedAt = .now }
             let pass = await copyPass(taskDone: true)
             if missingFrameCount() == 0 {
                 await tidy()
                 return .finished
             }
-            // Nothing after "completed" is unbounded: a listing that stays stale, a name that won't open,
-            // a share that stays away all end here once the grace has passed.
-            if graceIsOver { try await failForMissingFrames() }
-            if pass == .unreachable { return .reconnect }
+            if pass == .unreachable {
+                lastUsablePass = nil
+                return .reconnect
+            }
+            // A usable pass: a listing that stays stale or a name that won't open ends here once the grace
+            // of usable time has passed.
+            let now = ContinuousClock.now
+            if let lastUsablePass { usableTimeAfterCompleted += lastUsablePass.duration(to: now) }
+            lastUsablePass = now
+            if usableTimeAfterCompleted >= executor.missingFramesGrace { try await failForMissingFrames() }
             setStage("Copying frames")
             return .wait
         default:
@@ -191,22 +200,19 @@ final class RemoteFollow {
         }
     }
 
-    private var graceIsOver: Bool {
-        guard let completedAt else { return false }
-        return completedAt.duration(to: .now) >= executor.missingFramesGrace
-    }
-
     private func missingFrameCount() -> Int {
         let present = FlamencoRenderExecutor.localFrames(in: localDir)
         return FlamencoRenderExecutor.shotFrames(request.config).filter { !present.contains($0) }.count
     }
 
-    /// Keeps the PC's frames (they are the only copy of what did render) and fails the job.
+    /// Keeps the PC's frames (they are the only copy of what did render), says where they are, and fails the job.
     private func failForMissingFrames() async throws -> Never {
         let missing = missingFrameCount()
         log.append(folderSeen
             ? "[shotreview] \(missing) frames never arrived; the frames folder on the render PC is kept."
             : "[shotreview] The render PC finished without writing any frames.")
+        let folder = FlamencoRenderExecutor.folderName(request: request, attempt: attempt)
+        log.append("[shotreview] Frames on the render PC: \(FlamencoRenderExecutor.rendersRoot(request.settings.renderPC))/shotreview/\(folder)")
         await tidy(removeFrames: false)
         throw RenderQueueError.remoteFramesMissing(missing)
     }

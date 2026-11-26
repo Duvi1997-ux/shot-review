@@ -393,8 +393,13 @@ private final class LaggingShare: RenderPCShareAccess, @unchecked Sendable {
     private var watchedUnlisted = false
     private var onChange: (@Sendable () -> Void)?
 
-    init(refusing: Set<String> = [], listingAt: @escaping @Sendable (Int) -> [String]?) {
+    /// Whether the share is mounted right now (false: listings throw `ShareMissing`, as for an unmounted share).
+    let mounted: @Sendable () -> Bool
+
+    init(refusing: Set<String> = [], mounted: @escaping @Sendable () -> Bool = { true },
+         listingAt: @escaping @Sendable (Int) -> [String]?) {
         self.refused = refusing
+        self.mounted = mounted
         self.listingAt = listingAt
     }
 
@@ -411,6 +416,7 @@ private final class LaggingShare: RenderPCShareAccess, @unchecked Sendable {
     }
 
     func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64]? {
+        guard mounted() else { throw FileShareAccess.ShareMissing() }
         let n = lock.withLock { () -> Int in listings += 1; return listings }
         guard let names = listingAt(n) else {
             lock.withLock { lastListing = [] }
@@ -1113,8 +1119,9 @@ struct RenderPCExecutorTests {
         defer { f.cleanup() }
         let mounter = CountingMounter()
         // The temp "share" is a plain folder, not a mounted volume: like /Volumes/Renders after an unmount.
-        // Within the grace after "completed" an unmounted share is "Reconnecting…", not missing frames.
-        let executor = f.executor(share: FileShareAccess(), mounter: mounter, missingFramesGrace: .seconds(60))
+        // After "completed" an unmounted share is "Reconnecting…", never missing frames: that time doesn't use up
+        // the grace (a tiny one here).
+        let executor = f.executor(share: FileShareAccess(), mounter: mounter, missingFramesGrace: .milliseconds(1))
         f.fake.jobPoll = { n in
             if n == 1 { f.writeRemote(1); f.writeRemote(2) }
             return "completed"
@@ -1746,13 +1753,14 @@ struct RenderPCExecutorTests {
     @Test func aLongUploadThatKeepsTalkingIsNotStopped() async throws {
         let f = try PCFixture()
         defer { f.cleanup() }
-        // Runs about 1.5 s in all, never quiet for more than 0.1 s: longer than the 0.6 s limit.
+        // Runs at least 3 s in all, never quiet for more than about 0.05 s: longer than the 2 s limit, with a wide
+        // margin for a loaded machine (a gap would have to stretch 40 times to look quiet).
         let blender = try fakeBlender(f, """
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo "[shotreview] upload $i/15"; sleep 0.1; done
+        i=0; while [ $i -lt 60 ]; do i=$((i+1)); echo "[shotreview] upload $i/60"; sleep 0.05; done
         echo "[shotreview] checkout shotreview/x"
         echo "[shotreview] blend Film/TestFilm.blend"
         """)
-        let runner = BlenderPackRunner(paths: f.paths, inactivityLimit: .milliseconds(600))
+        let runner = BlenderPackRunner(paths: f.paths, inactivityLimit: .seconds(2))
         let result = try await runner.pack(packRequest(f, blender: blender), onStarted: { _ in }, onProgress: { _, _ in })
         #expect(result.checkoutPath == "shotreview/x")
     }
@@ -2012,17 +2020,57 @@ struct RenderPCExecutorTests {
         #expect(!f.recorder.stages.contains("Reconnecting…"))
         #expect(share.violations.isEmpty)
         #expect(!f.fake.submissions.contains { $0.type == "shotreview-cleanup" })  // its frames stay on the PC
+        // …and the job log says where they are.
+        let log = try String(contentsOf: f.root.appendingPathComponent("job.log"), encoding: .utf8)
+        #expect(log.contains("D:/Flamenco/renders/shotreview/\(f.uuid)-1"))
     }
 
-    @Test func anUnmountedShareAfterCompletedEndsAfterTheGrace() async throws {
-        let f = try PCFixture(frames: 1...2)
+    @Test func unreachableTimeAfterCompletedDoesNotUseUpTheGrace() async throws {
+        let f = try PCFixture(frames: 1...3)
         defer { f.cleanup() }
+        // The Mac wakes: the Manager already says "completed", the share is back only after 8 times the grace.
+        let grace: Duration = .milliseconds(150)
+        let back = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+        let share = LaggingShare(mounted: {
+            back.withLock { until in
+                let now = ContinuousClock.now
+                if until == nil { until = now + .milliseconds(1200) }
+                return now >= until!
+            }
+        }) { _ in frameNames(1...3) }
         f.fake.jobPoll = { _ in "completed" }
-        // The temp "share" is a plain folder, not a mounted volume, for the whole run.
-        let executor = f.executor(share: FileShareAccess(), mounter: CountingMounter(), missingFramesGrace: .seconds(1))
-        #expect(await failure { try await f.run(f.request(.final), executor) }
-            == RenderQueueError.remoteFramesMissing(2).localizedDescription)
+
+        try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: grace))
+
+        #expect((1...3).allSatisfy(f.hasLocal))
         #expect(f.recorder.stages.contains("Reconnecting…"))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+    }
+
+    @Test func managerUnreachableAfterCompletedDoesNotFailTheJob() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        let grace: Duration = .milliseconds(150)
+        // "completed" with the listing still empty, then the Manager is gone for 8 times the grace; when it is back
+        // the listing shows the frames.
+        let managerBack = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+        let share = LaggingShare { n in n < 2 ? nil : frameNames(1...3) }
+        f.fake.jobPoll = { n in
+            if n == 1 { return "completed" }
+            let away: Bool = managerBack.withLock { until in
+                let now = ContinuousClock.now
+                if until == nil { until = now + .milliseconds(1200) }
+                return now < until!
+            }
+            if away { throw FlamencoError.unreachable("Render PC not reachable.") }
+            return "completed"
+        }
+
+        try await f.run(f.request(.final), f.executor(share: share, missingFramesGrace: grace))
+
+        #expect((1...3).allSatisfy(f.hasLocal))
+        #expect(f.recorder.stages.contains("Reconnecting…"))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
     }
 
     @Test func aChangeInTheWatchedFolderStartsAPassAtOnce() async throws {

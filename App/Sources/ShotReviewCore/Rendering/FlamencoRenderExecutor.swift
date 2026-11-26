@@ -25,7 +25,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     let blenderVersion: @Sendable (String) -> String?
     let pendingCancels: PendingCancelStore
     /// How long after `completed` frames are still looked for (macOS's SMB listing can be a minute stale)
-    /// before the job fails.
+    /// before the job fails. Only usable time counts (the Manager answered, the share was listed); time spent
+    /// "Reconnecting…" doesn't.
     let missingFramesGrace: Duration
     /// How long a listed frame that couldn't be opened or read is left alone before it is tried again.
     let failedNameBackoff: Duration
