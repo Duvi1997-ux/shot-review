@@ -20,27 +20,64 @@ beside local renders, and look exactly like a local render. Design approved by D
 - Build task by task with a reviewer after each (`superpowers:subagent-driven-development`), **one commit per task**
   on this branch. Never push or merge without asking.
 
-## Where it stands (2026-11-26)
+## Where it stands (2026-11-26, about 10:40, written because the usage limit was near)
 
-All ten tasks are built, reviewed and live-tested on the real render PC. The whole-branch final review and its fix
-wave are done, the live-run bugs are fixed, and the build from `a9fda08` is installed in `/Applications`
-(the previous app is in the Trash). Not done yet, next step first:
+Everything is committed on branch `claude/shot-review-flamenco-connection-8e6880`, tip `bbb3cd2` plus this note.
+Nothing is pushed or merged. Working tree clean except the earlier chat's untracked files (never commit them).
 
-1. **Smoke-test the last small patch live** (`.superpowers`' task-10e could not run: Little Snitch on this Mac asks
-   the owner to accept each freshly built copy before it may connect to `render-pc`). Duvan clicks
-   "Accept Modification" once per build; then re-run the K1–K6 smoke from the Task 10e brief in the ledger.
-2. Re-send the tightened `Tools/render-pc/shotreview_cleanup.js` to the PC: ask Duvan to delete the four old files in
-   the PC's Downloads first (Taildrop would save a second copy as "… (1).js"), then `tailscale file cp` the four
-   files and have him double-click `Install Shot Review Jobs.cmd` again (copy only, no restart).
-3. Offer to install the repo's `Skill/shot-review/SKILL.md` into `~/.claude/skills/shot-review/` and then the
-   `~/.claude` sync (it is part of his synced setup; ask first).
-4. Duvan's finish checklist when he calls it done (`/simplify`, `/code-review high`, verification, `swiftui-pro`,
-   `macos-app-design`, `/security-review`): report findings first, fix only what he approves. The ledger's
-   "minor (deferred)" lines are the known backlog.
-5. `superpowers:finishing-a-development-branch`: this branch sits on `feature/final-video-review` (itself unmerged).
-   Merge or PR only when Duvan says so; never push without asking.
-6. Ask before a real Gift Ad final on the PC. Consider signing builds with a stable identity so Little Snitch does
-   not prompt after every rebuild.
+**Done**
+- All ten tasks built, reviewed, live-tested on the real render PC (see the ledger below).
+- Whole-branch final review + its fix wave + live-run bug fixes (frame copy is listing-only; see Gotchas).
+- Builds are now signed with Duvan's Developer ID (`Tools/build_app.sh`), so Little Snitch stops asking per build.
+- Finish checklist run (code-review high, security-review, simplify, swiftui-pro + macos-app-design, UX/wording):
+  combined list in `docs/FINISH-REVIEW-render-pc.md`. Duvan approved **A1–A10 and B1–B17**; all fixed in 13 commits
+  `108e1b0..bbb3cd2` (plus B18: the PC installer picks the newest copy of each file). Details:
+  `.superpowers/sdd/2026-11-25-render-pc-flamenco/finish-fix-list.md` and `finish-fix-report.md` (git-ignored
+  workspace in this worktree; if the worktree is gone, the ledger below has the summary).
+- Gates on the signed rebuild of `bbb3cd2`: 372 Swift tests, 29 Python tests, `test_e2e.py`, `test_mcp.py` all pass.
+- Installed in `/Applications` right now: the OLDER build from `a9fda08` (ad-hoc signed, before the finish fixes).
+  The previous app is in the Trash as "Shot Review (before render PC 20261126-080550)".
+
+**In flight when this was written (results may not have been read)**
+1. Scoped re-review of the finish fix wave (range `108e1b0..bbb3cd2`). Its verdict went to the old chat as a
+   message. If you don't have it, run it again: one reviewer on the most capable model, inputs
+   `finish-fix-list.md`, `finish-fix-report.md`, and a fresh
+   `scripts/review-package <plan> 108e1b0 bbb3cd2`; ask for ADDRESSED / NOT ADDRESSED per item A1–A10, B1–B18 and new
+   breakage. The settled rules it must protect are listed under Gotchas.
+2. Visual check + live test of the fixed build on the PC → `task-10g-report.md` in the workspace (screenshots in
+   the old chat's scratchpad `task10g/`). Read its "Findings" table first.
+
+**Next steps, in order (Duvan already said yes to all of these on 2026-11-26)**
+1. Read the two in-flight results. If either has a Critical or Important problem: one small fix dispatch + scoped
+   re-check + rebuild (`./Tools/build_app.sh --release`) + gates. Minor problems go on the list in
+   `docs/FINISH-REVIEW-render-pc.md` under "can wait".
+2. Re-send the changed installer files to the PC: `tailscale file cp` these three from `Tools/render-pc/` to
+   `render-pc:` — `shotreview_render.js`, `install-shotreview-jobs.ps1`, `Install Shot Review Jobs.cmd` (send
+   `shotreview_cleanup.js` too so the set is complete). They land in the PC's Downloads beside the old ones as
+   "name (1)…". Tell Duvan in one sentence: double-click the NEWEST "Install Shot Review Jobs" file there. Then
+   check with `POST /api/v3/jobs/check` that a `shotreview-render` job with a bad `script` path is refused (400) and
+   that a normal app render still works (script_version stays 1; no Manager restart needed).
+3. Install the signed fixed build to `/Applications` (he asked for it): confirm no render is running in his app
+   (`~/Library/Application Support/Shot Review/jobs.json`), quit it with
+   `osascript -e 'tell application "/Applications/Shot Review.app" to quit'`, move the old app to the Trash, `ditto`
+   `build/Shot Review.app` in, `open` it. Tell him open Claude chats keep the old MCP until restarted.
+4. Real Gift Ad final on the PC (he chose: the shortest enabled shot of
+   `/Volumes/WORK DRIVE/Blowzer/03 3D/Blowzer Gift Ad/03 Scenes/Blowzer_Gift_Ad_all_shots.blend`): with the
+   `shot-review` MCP tools — `shot_status`, `shot_open` that .blend, `shot_film` to list shots, `shot_render` for the
+   shortest enabled one (one final only), `shot_job` to follow. Watch `renderedOn`, `stage`, `notice`. Report time,
+   where it ran, and compare one frame by eye. Never open/revert/quit his Blender.
+5. Merge into `feature/final-video-review` (his choice; nothing pushed): that branch is checked out in the MAIN
+   checkout `/Users/duvan/Desktop/Personal/Apps & Plug-ins/Shot Review`, which has uncommitted `TestFilm/TestFilm.blend`
+   and untracked files of other chats. Use `superpowers:finishing-a-development-branch`; a fast-forward is possible
+   (this branch was cut from its tip `48bac73`): `git -C "<main checkout>" merge --ff-only
+   claude/shot-review-flamenco-connection-8e6880`. Check first that no untracked file there would be overwritten
+   (`Tools/render-pc/` has other chats' files with different names; `docs/HANDOFF-render-pc-flamenco.md` and
+   `docs/remote-render-flamenco.md` are untracked there and not in this branch).
+6. Give Duvan the sentence for his Render PC Guide (in `finish-fix-report.md`, item A8): files uploaded to the
+   render PC can be read by everyone who has access to it.
+7. Offer (ask first; it is part of his synced setup): copy `Skill/shot-review/SKILL.md` to
+   `~/.claude/skills/shot-review/SKILL.md`, then `bash ~/.claude/setup/sync.sh`.
+8. Then per his global rules: move this app to "Done" in `~/Desktop/App Ideas.md` if it is listed, and show "Up next".
 
 ## Models that worked
 
@@ -255,4 +292,16 @@ Final patch: minor (deferred): stage-change log lines are not rate-limited (a fl
 Live smoke of the final build (Task 10e, a9fda08): BLOCKED, no test ran — Little Snitch on this Mac showed "claude via Shot Review wants to connect to render-pc … Shot Review has been modified" for the fresh ad-hoc build; not clicked (the owner's security decision). This also explains the earlier "first status says not reachable" observations. Every rebuilt (ad-hoc signed) copy will prompt once.
 Ruling: installed anyway on Duvan's standing instruction ("install the fixed build when it's ready") — the final patch passed its re-review (P1–P9 MET, nothing Important), 355 tests x3, and the commit before it passed the full live re-test; the smoke of the last patch is blocked by his firewall prompt, not by the code; his installed app was broken for local Background finals (taskpolicy) — cost if wrong: a regression in the last small patch reaches his app; the previous app is in the Trash.
 INSTALLED 2026-11-26 08:05: /Applications/Shot Review.app = build from a9fda08 (release, ad-hoc signed). Old app (built Nov 24) moved to ~/.Trash/"Shot Review (before render PC 20261126-080550).app". His app had no running or queued jobs. Relaunched.
+2026-11-26 08:30: Duvan said "go for it" to the open list (smoke test, finish checklist, merging, stable signing identity, a real Gift Ad final on the PC).
+Signing: this Mac already has "Developer ID Application: Duvan Prieto (QGTP7A46YH)"; Tools/build_app.sh now signs with it (override SHOTREVIEW_SIGN_IDENTITY; falls back to ad-hoc). Build from this commit is signed, TeamIdentifier QGTP7A46YH, `codesign --verify --deep --strict` OK.
+Finish checklist: reviewers dispatched in parallel (report-only): simplify, code-review high, security-review, swiftui-pro + macos-app-design, ux-check/ui-polish/asset-check/ux-writing. Controller runs the verification gates. Findings → one combined list for Duvan; fix only what he approves.
+Finish checklist: five reviews done (0 critical; important: code-review 4, security 2, simplify 2, UX 3, SwiftUI/Mac 0). Combined list written to docs/FINISH-REVIEW-render-pc.md (A1–A10 important, B1–B17 worth doing now, C1–C19 can wait). UX reviewer could not load the icons8 skills (told Duvan). Nothing fixed: waiting for Duvan's approval per his finish-checklist rule. Signed build NOT installed yet (install once, after the approved fixes). Smoke test 10f still running.
+2026-11-26 ~09:30: Duvan's answers — fix A1–A10 and B1–B17; A8: tighten the job script and give him a sentence for the Guide (no Tailscale change now); merge into feature/final-video-review after the fixes (no push); real Gift Ad final = shortest enabled shot of 03 Scenes/Blowzer_Gift_Ad_all_shots.blend, after the fixes are installed.
+Finish fix wave: dispatched (BASE 108e1b0, model opus) with finish-fix-list.md (A1–A10, B1–B17, plus B18: installer picks the newest copy of each file so a Taildrop re-send works). Fixer must not run build_app/e2e/mcp while smoke 10f uses build/.
+After the wave: one scoped re-review → controller runs build + e2e + mcp → re-send the four installer files to the PC → install the signed build → Gift Ad final → merge into feature/final-video-review.
+Smoke of the last patch (Task 10f, signed build of a9fda08 + signing): ALL PASS, no bugs. Little Snitch did not block the Developer-ID-signed build (first status check said ready). K1 5/5 fast previews (copy tail after Flamenco completed 5.4–13 s; SMB listing lag, no frames lost); K2 pause/resume/move OK, counter never above files; K3 re-attach 6.8 s; K4 unmount → back in 2.9 s, "Reconnecting…" shown 3.4–6.5 s; K5 7 log lines per fast preview; K6 fallback + Background local render. PC left clean.
+Note for later: copy tail after `completed` varies 3–13 s between runs (macOS SMB listing lag); acceptable; a transport that doesn't depend on SMB listings would remove it.
+Finish fix wave: implementer DONE_WITH_CONCERNS, 13 commits 108e1b0..bbb3cd2 (A1–A10, B1–B18 reported fixed; 372 Swift tests x3; node harness for both job scripts). Not run by the fixer: build/e2e/mcp, UI on screen, the Windows installer. Re-send to PC: shotreview_render.js, install-shotreview-jobs.ps1, Install Shot Review Jobs.cmd. Sent to scoped re-review (opus); controller builds and runs e2e/mcp.
+Finish fix wave gates (controller, signed rebuild of bbb3cd2): release build signed TeamIdentifier QGTP7A46YH, codesign verify OK, test_e2e PASS, test_mcp PASS, 29 Python tests OK, 372 Swift tests PASS. Verified on the real Manager: GET /api/v3/jobs returns settings.blendfile as submitted (`{jobs}/…`), so B4/A8 assumptions hold.
+IN FLIGHT when the hand-off was written (2026-11-26 ~10:40, usage limit near): (1) scoped re-review of the finish fix wave, agent a48332b595e5bbfee (opus), diff review-108e1b0..bbb3cd2.diff — its verdict comes back as a message to the old chat, NOT a file; if lost, re-dispatch it (prompt = "Re-review the finish fixes", inputs listed in finish-fix-list.md / finish-fix-report.md). (2) visual check + live test of the fixed build, agent ad2f3c6ff530382e9 (sonnet) → writes task-10g-report.md in this folder (screenshots under scratchpad/task10g).
 ````
