@@ -24,16 +24,80 @@ public struct RenderPCStatus: Codable, Equatable, Sendable {
 // MARK: - Share mounting
 
 public protocol ShareMounting: Sendable {
-    /// True when `sharePath` is a mounted volume afterwards. Never shows UI.
+    /// True when the share is mounted afterwards (at `sharePath` or wherever `mountPoint` finds it). Never shows UI.
     func ensureMounted(sharePath: String, shareURL: String) async -> Bool
+    /// Where the share is mounted now: `sharePath`, or another mount point of the same server share
+    /// (`/Volumes/Renders-1`); nil when it isn't mounted.
+    func mountPoint(sharePath: String, shareURL: String) -> String?
+}
+
+extension ShareMounting {
+    public func mountPoint(sharePath: String, shareURL: String) -> String? { sharePath }
 }
 
 /// Mounts the frames share with NetFS, without any UI: only a login saved in the keychain is used.
 public struct NetFSShareMounter: ShareMounting {
     public init() {}
 
+    struct Mount: Equatable {
+        /// `f_mntfromname`, for SMB `//user@host/Share`.
+        let source: String
+        let mountPoint: String
+        /// `f_fstypename`, `smbfs` for SMB.
+        let type: String
+    }
+
+    /// Whether an SMB mount's source names the same host and share as `shareURL` (case-insensitive, any user,
+    /// `.local` or not).
+    static func sourceMatches(_ source: String, shareURL: String) -> Bool {
+        guard let url = URL(string: shareURL), url.scheme?.lowercased() == "smb", let host = url.host,
+              let share = url.path.split(separator: "/").first.map(String.init),
+              source.hasPrefix("//") else { return false }
+        let rest = source.dropFirst(2)
+        guard let slash = rest.firstIndex(of: "/") else { return false }
+        let authority = rest[..<slash]
+        let sourceHost = authority.split(separator: "@").last.map(String.init) ?? ""
+        let sourceShare = rest[rest.index(after: slash)...].split(separator: "/").first.map(String.init) ?? ""
+        func plainHost(_ text: String) -> String {
+            var h = text.lowercased()
+            if let colon = h.firstIndex(of: ":") { h = String(h[..<colon]) }
+            while h.hasSuffix(".") { h.removeLast() }
+            if h.hasSuffix(".local") { h.removeLast(6) }
+            return h
+        }
+        let decodedShare = (sourceShare.removingPercentEncoding ?? sourceShare).lowercased()
+        return plainHost(sourceHost) == plainHost(host) && decodedShare == share.lowercased()
+    }
+
+    /// The configured path when the share is mounted there, else any other SMB mount of the same share.
+    static func mountPoint(sharePath: String, shareURL: String, in mounts: [Mount]) -> String? {
+        let wanted = (sharePath as NSString).standardizingPath
+        let ours = mounts.filter { $0.type == "smbfs" && sourceMatches($0.source, shareURL: shareURL) }
+        if ours.contains(where: { $0.mountPoint == wanted }) { return wanted }
+        return ours.first?.mountPoint
+    }
+
+    /// The mounted volumes, from the kernel's table (no network call).
+    static func currentMounts() -> [Mount] {
+        var table: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&table, MNT_NOWAIT)
+        guard count > 0, let table else { return [] }
+        return (0..<Int(count)).map { index in
+            var info = table[index]
+            func text<T>(_ field: inout T) -> String {
+                withUnsafeBytes(of: &field) { raw in String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self) }
+            }
+            return Mount(source: text(&info.f_mntfromname), mountPoint: text(&info.f_mntonname), type: text(&info.f_fstypename))
+        }
+    }
+
+    public func mountPoint(sharePath: String, shareURL: String) -> String? {
+        if let found = Self.mountPoint(sharePath: sharePath, shareURL: shareURL, in: Self.currentMounts()) { return found }
+        return Self.isMountPoint(sharePath) ? sharePath : nil
+    }
+
     public func ensureMounted(sharePath: String, shareURL: String) async -> Bool {
-        if Self.isMountPoint(sharePath) { return true }
+        if mountPoint(sharePath: sharePath, shareURL: shareURL) != nil { return true }
         guard let url = URL(string: shareURL), url.scheme?.lowercased() == "smb" else { return false }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -42,7 +106,7 @@ public struct NetFSShareMounter: ShareMounting {
                 var mountPoints: Unmanaged<CFArray>?
                 let status = NetFSMountURLSync(url as CFURL, nil, nil, nil, openOptions, nil, &mountPoints)
                 mountPoints?.release()
-                continuation.resume(returning: status == 0 && Self.isMountPoint(sharePath))
+                continuation.resume(returning: status == 0 && self.mountPoint(sharePath: sharePath, shareURL: shareURL) != nil)
             }
         }
     }
@@ -63,15 +127,18 @@ public struct RenderPCChecker: Sendable {
     private let makeClient: @Sendable (URL) -> any FlamencoAPI
     let mounter: any ShareMounting
     private let limit: Duration
+    private let retryDelay: Duration
 
     public init(
         makeClient: @escaping @Sendable (URL) -> any FlamencoAPI,
         mounter: any ShareMounting,
-        limit: Duration = .seconds(5)
+        limit: Duration = .seconds(5),
+        retryDelay: Duration = .seconds(1)
     ) {
         self.makeClient = makeClient
         self.mounter = mounter
         self.limit = limit
+        self.retryDelay = retryDelay
     }
 
     func client(for settings: RenderPCSettings) -> (any FlamencoAPI)? {
@@ -85,8 +152,9 @@ public struct RenderPCChecker: Sendable {
     public func status(settings: RenderPCSettings) async -> RenderPCStatus {
         guard let client = client(for: settings) else { return .unreachable }
         let mounter = self.mounter
+        let retryDelay = self.retryDelay
         let outcome = await RenderPCAsync.race(timeout: limit) {
-            try await Self.check(client: client, mounter: mounter, settings: settings)
+            try await Self.check(client: client, mounter: mounter, settings: settings, retryDelay: retryDelay)
         }
         guard case .value(let (status, finishedCleanups)) = outcome else { return .unreachable }
         if !finishedCleanups.isEmpty {
@@ -101,10 +169,20 @@ public struct RenderPCChecker: Sendable {
     private static func check(
         client: any FlamencoAPI,
         mounter: any ShareMounting,
-        settings: RenderPCSettings
+        settings: RenderPCSettings,
+        retryDelay: Duration
     ) async throws -> (RenderPCStatus, [String]) {
         do {
             _ = try await client.version()
+        } catch FlamencoError.unreachable {
+            // The first request after launch often fails (the network or the Local Network permission
+            // isn't ready yet): ask once more before saying "not reachable", inside the same overall limit.
+            try await Task.sleep(for: retryDelay)
+            do {
+                _ = try await client.version()
+            } catch {
+                return (.unreachable, [])
+            }
         } catch {
             return (.unreachable, [])
         }

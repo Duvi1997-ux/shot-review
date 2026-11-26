@@ -25,6 +25,39 @@ private func healthyPC() -> FakeFlamenco {
     return fake
 }
 
+@Suite("Render PC share location")
+struct RenderPCShareLocationTests {
+    @Test func smbSourcesMatchTheShareURLsHostAndShare() {
+        let url = "smb://render-pc/Renders"
+        #expect(NetFSShareMounter.sourceMatches("//duvan.urrea@render-pc/Renders", shareURL: url))
+        #expect(NetFSShareMounter.sourceMatches("//render-pc/Renders", shareURL: url))
+        #expect(NetFSShareMounter.sourceMatches("//GUEST:@RENDER-PC/renders", shareURL: url))
+        #expect(NetFSShareMounter.sourceMatches("//me@render-pc/Renders", shareURL: "smb://someone@Render-PC/Renders/"))
+        #expect(NetFSShareMounter.sourceMatches("//me@render-pc/My%20Renders", shareURL: "smb://render-pc/My%20Renders"))
+        #expect(!NetFSShareMounter.sourceMatches("//me@render-pc/Other", shareURL: url))
+        #expect(!NetFSShareMounter.sourceMatches("//me@other-pc/Renders", shareURL: url))
+        #expect(!NetFSShareMounter.sourceMatches("//me@render-pc/Renders", shareURL: "afp://render-pc/Renders"))
+        #expect(!NetFSShareMounter.sourceMatches("/dev/disk3s1", shareURL: url))
+    }
+
+    @Test func theMatchingSMBMountIsFoundWhereverItIs() {
+        let mounts = [
+            NetFSShareMounter.Mount(source: "/dev/disk3s1", mountPoint: "/", type: "apfs"),
+            NetFSShareMounter.Mount(source: "//me@render-pc/Other", mountPoint: "/Volumes/Other", type: "smbfs"),
+            NetFSShareMounter.Mount(source: "//duvan.urrea@render-pc/Renders", mountPoint: "/Volumes/Renders-1", type: "smbfs"),
+        ]
+        #expect(NetFSShareMounter.mountPoint(sharePath: "/Volumes/Renders", shareURL: "smb://render-pc/Renders", in: mounts)
+            == "/Volumes/Renders-1")
+        // The configured path wins when the share is mounted there.
+        let both = mounts + [NetFSShareMounter.Mount(source: "//render-pc/Renders", mountPoint: "/Volumes/Renders", type: "smbfs")]
+        #expect(NetFSShareMounter.mountPoint(sharePath: "/Volumes/Renders", shareURL: "smb://render-pc/Renders", in: both)
+            == "/Volumes/Renders")
+        // Same source, but not an SMB mount: not ours.
+        let notSMB = [NetFSShareMounter.Mount(source: "//render-pc/Renders", mountPoint: "/Volumes/X", type: "nfs")]
+        #expect(NetFSShareMounter.mountPoint(sharePath: "/Volumes/Renders", shareURL: "smb://render-pc/Renders", in: notSMB) == nil)
+    }
+}
+
 @Suite("Render PC status")
 struct RenderPCStatusTests {
     @Test func unreachableWhenTheManagerDoesNotAnswer() async {
