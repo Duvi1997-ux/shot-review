@@ -51,6 +51,14 @@ public struct RenderExecutionRequest: Sendable {
     public let priority: RenderPriority
     public let config: RenderExecutionConfig
     public let logURL: URL
+    /// The app settings the queue resolved for this run (the render PC executor reads its address from them).
+    public let settings: AppSettings
+    /// Short status for the Renders list ("Sending scene 45%", "Reconnecting…"); nil clears it.
+    public let onStage: (@Sendable (String?) -> Void)?
+    /// The Flamenco job this run is attached to (saved in `jobs.json`); a nil id clears it.
+    public let onRemoteJob: (@Sendable (_ id: String?, _ attempt: Int) -> Void)?
+    /// Something the user should know about this job, shown on its row.
+    public let onNotice: (@Sendable (String) -> Void)?
 
     public init(
         job: RenderJob,
@@ -62,7 +70,11 @@ public struct RenderExecutionRequest: Sendable {
         useFactoryStartup: Bool,
         priority: RenderPriority,
         config: RenderExecutionConfig,
-        logURL: URL
+        logURL: URL,
+        settings: AppSettings = AppSettings(),
+        onStage: (@Sendable (String?) -> Void)? = nil,
+        onRemoteJob: (@Sendable (_ id: String?, _ attempt: Int) -> Void)? = nil,
+        onNotice: (@Sendable (String) -> Void)? = nil
     ) {
         self.job = job
         self.film = film
@@ -74,11 +86,31 @@ public struct RenderExecutionRequest: Sendable {
         self.priority = priority
         self.config = config
         self.logURL = logURL
+        self.settings = settings
+        self.onStage = onStage
+        self.onRemoteJob = onRemoteJob
+        self.onNotice = onNotice
     }
 }
 
 public protocol RenderRunningProcess: Sendable {
     func terminate()
+    /// Lets go of the render without stopping it (app quit with a render PC job running).
+    func detach()
+}
+
+extension RenderRunningProcess {
+    /// A local process can't outlive its owner, so letting go means stopping it.
+    public func detach() {
+        terminate()
+    }
+}
+
+/// Whether an executor can take a job right now.
+public enum RenderAvailability: Sendable, Equatable {
+    case available
+    /// Not usable; the job renders on this Mac and shows `notice` on its row.
+    case unavailable(notice: String)
 }
 
 public protocol RenderExecutor: Sendable {
@@ -87,6 +119,15 @@ public protocol RenderExecutor: Sendable {
         onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
         onOutputLine: @escaping @Sendable (String) -> Void
     ) async throws
+
+    /// Asked right before a render PC job starts (never for a job that already has a remote job id).
+    func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability
+}
+
+extension RenderExecutor {
+    public func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
+        .available
+    }
 }
 
 /// Optional hook for obtaining a live snapshot copy from the Blender Bridge (M5/M6).
@@ -103,6 +144,9 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
     case blendFileNotFound(String)
     case noFramesProduced(String)
     case blenderExited(code: Int32, detail: String)
+    case remoteCancelled
+    case remoteFramesMissing(Int)
+    case uploadInterrupted
 
     public var errorDescription: String? {
         switch self {
@@ -124,6 +168,12 @@ public enum RenderQueueError: Error, LocalizedError, Sendable {
             detail.isEmpty
                 ? "Blender render exited with status \(code)."
                 : "Blender render exited with status \(code): \(detail)"
+        case .remoteCancelled:
+            "This render was cancelled on the render PC."
+        case .remoteFramesMissing(let count):
+            "The render PC finished, but \(count) frames didn't arrive."
+        case .uploadInterrupted:
+            "Lost the render PC while sending the scene. Resume to continue."
         }
     }
 }
@@ -410,38 +460,50 @@ public actor RenderQueue {
     private enum StopIntent: Sendable {
         case pause
         case cancel
+        /// App quit with a render PC job running: let go of it and leave it rendering on the PC.
+        case detach
+    }
+
+    /// What a lane keeps about the one job it is running.
+    private struct Lane {
+        var runningJobId: UUID?
+        var runningProcess: (any RenderRunningProcess)?
+        var stopIntent: StopIntent?
+        var activeParser: BlenderProgressParser?
+        var lastProgressBroadcastAt: Date = .distantPast
+        var isProcessing = false
+        var processingTask: Task<Void, Never>?
     }
 
     public let paths: AppPaths
     private let store: FilmStore
     private let executor: any RenderExecutor
+    private let remoteExecutor: (any RenderExecutor)?
     private let snapshotProvider: (any SnapshotProviding)?
     private let scriptURLOverride: URL?
     private let logger: RotatingLogger
     private var callbacks: RenderQueueCallbacks?
 
     private var jobs: [RenderJob] = []
-    private var runningJobId: UUID?
-    private var runningProcess: (any RenderRunningProcess)?
-    private var stopIntent: StopIntent?
-    private var activeParser: BlenderProgressParser?
-    private var lastProgressBroadcastAt: Date = .distantPast
-
-    private var isProcessing = false
-    private var processingTask: Task<Void, Never>?
+    /// One running job per lane: This Mac and, with a remote executor, Render PC.
+    private var lanes: [RenderTarget: Lane] = [.thisMac: Lane(), .renderPC: Lane()]
     private var isStopped = false
     private var snapshotCache: [String: String] = [:]
+    /// Jobs whose `onShotRendered` is being delivered; they no longer count as pending finals.
+    private var deliveringJobIds: Set<UUID> = []
 
     public init(
         paths: AppPaths = .default,
         executor: any RenderExecutor = BlenderRenderExecutor(),
         snapshotProvider: (any SnapshotProviding)? = nil,
         scriptURLOverride: URL? = nil,
-        callbacks: RenderQueueCallbacks? = nil
+        callbacks: RenderQueueCallbacks? = nil,
+        remoteExecutor: (any RenderExecutor)? = nil
     ) {
         self.paths = paths
         self.store = FilmStore(paths: paths)
         self.executor = executor
+        self.remoteExecutor = remoteExecutor
         self.snapshotProvider = snapshotProvider
         self.scriptURLOverride = scriptURLOverride
         self.logger = RotatingLogger(logsDir: paths.logsDir)
@@ -452,19 +514,39 @@ public actor RenderQueue {
         self.callbacks = callbacks
     }
 
+    public var hasRemoteExecutor: Bool {
+        remoteExecutor != nil
+    }
+
+    private var activeLanes: [RenderTarget] {
+        remoteExecutor == nil ? [.thisMac] : [.thisMac, .renderPC]
+    }
+
     // MARK: - Startup & Shutdown
 
     /// Loads persisted `jobs.json` and resets any `.running` job from a prior crash/quit back to `.queued`
-    /// so it resumes cleanly (skipping already completed PNGs).
+    /// so it resumes cleanly (skipping already completed PNGs). A render PC job keeps its `remoteJobId`
+    /// so it re-attaches to the job still running on the PC.
     @discardableResult
     public func loadPersistedJobs(startProcessing: Bool = true) -> [RenderJob] {
         var loaded = store.loadJobs()
         var mutated = false
-        for i in loaded.indices where loaded[i].status == .running {
-            loaded[i].status = .queued
-            loaded[i].startedAt = nil
-            loaded[i].etaSeconds = nil
-            mutated = true
+        for i in loaded.indices {
+            if loaded[i].status == .running {
+                loaded[i].status = .queued
+                loaded[i].startedAt = nil
+                loaded[i].etaSeconds = nil
+                loaded[i].stage = nil
+                mutated = true
+            }
+            // Without a remote executor there is only the Mac lane.
+            if remoteExecutor == nil,
+               loaded[i].target == .renderPC,
+               loaded[i].status != .completed,
+               loaded[i].status != .cancelled {
+                loaded[i].target = .thisMac
+                mutated = true
+            }
         }
         jobs = loaded
         if mutated {
@@ -473,24 +555,38 @@ public actor RenderQueue {
         isStopped = false
         notifyJobsUpdated()
         if startProcessing {
-            ensureProcessingLoop()
+            ensureProcessingLoops()
         }
         return jobs
     }
 
     public func start() {
         isStopped = false
-        ensureProcessingLoop()
+        ensureProcessingLoops()
     }
 
+    /// App quit: a Mac render pauses (it resumes from its frames on disk); a render PC job is let go
+    /// and stays `.running` in `jobs.json` with its `remoteJobId`, still rendering on the PC.
     public func stop() {
         isStopped = true
-        if runningJobId != nil {
-            stopIntent = .pause
-            runningProcess?.terminate()
+        for lane in [RenderTarget.thisMac, .renderPC] {
+            guard var state = lanes[lane] else { continue }
+            if state.runningJobId != nil {
+                if lane == .renderPC {
+                    // A pause or cancel already under way finishes as asked.
+                    if state.stopIntent == nil {
+                        state.stopIntent = .detach
+                        state.runningProcess?.detach()
+                    }
+                } else {
+                    state.stopIntent = .pause
+                    state.runningProcess?.terminate()
+                }
+            }
+            state.processingTask?.cancel()
+            state.processingTask = nil
+            lanes[lane] = state
         }
-        processingTask?.cancel()
-        processingTask = nil
     }
 
     // MARK: - Queries
@@ -512,19 +608,28 @@ public actor RenderQueue {
         )
     }
 
-    /// Returns a clear user-facing banner message when a preview is queued behind a running final.
+    /// Returns a clear user-facing banner message when a preview is queued behind a running final
+    /// in the same lane.
     public var waitingOnFinalDescription: String? {
-        guard let running = jobs.first(where: { $0.status == .running && $0.kind == .final }),
-              jobs.contains(where: { $0.status == .queued && $0.kind == .preview })
-        else {
-            return nil
-        }
+        for lane in activeLanes {
+            guard let running = jobs.first(where: { $0.status == .running && $0.kind == .final && $0.target == lane }),
+                  jobs.contains(where: { $0.status == .queued && $0.kind == .preview && $0.target == lane })
+            else {
+                continue
+            }
 
-        if let eta = running.etaSeconds, eta > 0 {
-            let formatted = BlenderProgressParser.formatETAProse(eta)
-            return "Preview waits for the final render of \(running.shotName) (\(formatted))"
+            if let eta = running.etaSeconds, eta > 0 {
+                let formatted = BlenderProgressParser.formatETAProse(eta)
+                return "Preview waits for the final render of \(running.shotName) (\(formatted))"
+            }
+            return "Preview waits for the final render of \(running.shotName)"
         }
-        return "Preview waits for the final render of \(running.shotName)"
+        return nil
+    }
+
+    /// The job a lane is running right now (tests use it to know a lane has let go of a job).
+    func runningJobId(in lane: RenderTarget) -> UUID? {
+        lanes[lane]?.runningJobId
     }
 
     // MARK: - Enqueue & Controls
@@ -533,7 +638,12 @@ public actor RenderQueue {
     public func enqueue(_ newJobs: [RenderJob], autoStart: Bool = true) -> [RenderJob] {
         var result: [RenderJob] = []
 
-        for candidate in newJobs {
+        for var candidate in newJobs {
+            // Without a remote executor everything renders on this Mac.
+            if remoteExecutor == nil && candidate.target == .renderPC {
+                candidate.target = .thisMac
+            }
+
             // Avoid duplicate queued jobs for the exact same (filmId, shotId, kind).
             if let existingIdx = jobs.firstIndex(where: {
                 $0.filmId == candidate.filmId &&
@@ -547,6 +657,11 @@ public actor RenderQueue {
                 updated.totalFrames = candidate.totalFrames
                 updated.priority = candidate.priority
                 updated.snapshotPath = candidate.snapshotPath
+                // A job already submitted to the PC stays attached to it.
+                if updated.remoteJobId == nil && updated.target != candidate.target {
+                    updated.target = candidate.target
+                    updated.notice = nil
+                }
                 jobs[existingIdx] = updated
                 result.append(updated)
             } else {
@@ -562,36 +677,29 @@ public actor RenderQueue {
         persistJobs()
         notifyJobsUpdated()
         if autoStart && !isStopped {
-            ensureProcessingLoop()
+            ensureProcessingLoops()
         }
         return result
     }
 
-    /// Terminates the active final render cleanly, sets it to `.paused` (keeping completed PNGs for resume),
-    /// and immediately lets queued previews run.
+    /// Terminates a running final render cleanly (This Mac first, then Render PC), sets it to `.paused`
+    /// (keeping completed PNGs for resume), and immediately lets queued previews in its lane run.
     @discardableResult
     public func pauseRunningFinal() throws -> RenderJob {
-        guard let runId = runningJobId,
-              let idx = jobs.firstIndex(where: { $0.id == runId }),
-              jobs[idx].kind == .final,
-              jobs[idx].status == .running
-        else {
-            throw RenderQueueError.noRunningFinalToPause
+        for lane in activeLanes {
+            guard let runId = lanes[lane]?.runningJobId,
+                  let idx = jobs.firstIndex(where: { $0.id == runId }),
+                  jobs[idx].kind == .final,
+                  jobs[idx].status == .running
+            else {
+                continue
+            }
+            return pauseRunning(idx: idx, lane: lane)
         }
-
-        stopIntent = .pause
-        jobs[idx].status = .paused
-        jobs[idx].etaSeconds = nil
-        let pausedJob = jobs[idx]
-        persistJobs()
-        notifyJobsUpdated()
-
-        runningProcess?.terminate()
-        logger.log("Paused final render \(pausedJob.shotName) (\(pausedJob.id.uuidString))", category: "render")
-        return pausedJob
+        throw RenderQueueError.noRunningFinalToPause
     }
 
-    /// Pauses a specific job (if it is the running final, pauses it cleanly; if queued, marks it paused).
+    /// Pauses a specific job (if it is running, pauses it cleanly in its lane; if queued, marks it paused).
     @discardableResult
     public func pauseJob(id: UUID) throws -> RenderJob {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
@@ -599,18 +707,11 @@ public actor RenderQueue {
         }
 
         if jobs[idx].status == .running {
-            guard jobs[idx].kind == .final else {
-                // Previews are quick; pausing a running preview cancels/pauses it cleanly as well.
-                stopIntent = .pause
-                jobs[idx].status = .paused
-                jobs[idx].etaSeconds = nil
-                let paused = jobs[idx]
-                persistJobs()
-                notifyJobsUpdated()
-                runningProcess?.terminate()
-                return paused
+            guard let lane = lane(runningJobId: id) else {
+                // Let go of at quit; it is re-attached on the next launch.
+                return jobs[idx]
             }
-            return try pauseRunningFinal()
+            return pauseRunning(idx: idx, lane: lane)
         }
 
         if jobs[idx].status == .queued {
@@ -622,6 +723,19 @@ public actor RenderQueue {
         }
 
         return jobs[idx]
+    }
+
+    private func pauseRunning(idx: Int, lane: RenderTarget) -> RenderJob {
+        lanes[lane, default: Lane()].stopIntent = .pause
+        jobs[idx].status = .paused
+        jobs[idx].etaSeconds = nil
+        let pausedJob = jobs[idx]
+        persistJobs()
+        notifyJobsUpdated()
+
+        lanes[lane]?.runningProcess?.terminate()
+        logger.log("Paused \(pausedJob.kind.rawValue) render \(pausedJob.shotName) (\(pausedJob.id.uuidString))", category: "render")
+        return pausedJob
     }
 
     @discardableResult
@@ -643,7 +757,7 @@ public actor RenderQueue {
         notifyJobsUpdated()
 
         if !isStopped {
-            ensureProcessingLoop()
+            ensureProcessingLoops()
         }
         logger.log("Resumed job \(resumed.shotName) (\(resumed.id.uuidString))", category: "render")
         return resumed
@@ -657,14 +771,20 @@ public actor RenderQueue {
 
         switch jobs[idx].status {
         case .running:
-            stopIntent = .cancel
+            let lane = lane(runningJobId: id)
+            if let lane {
+                lanes[lane, default: Lane()].stopIntent = .cancel
+            }
             jobs[idx].status = .cancelled
             jobs[idx].etaSeconds = nil
+            jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
             let cancelled = jobs[idx]
             persistJobs()
             notifyJobsUpdated()
-            runningProcess?.terminate()
+            if let lane {
+                lanes[lane]?.runningProcess?.terminate()
+            }
             logger.log("Cancelled running job \(cancelled.shotName) (\(cancelled.id.uuidString))", category: "render")
             return cancelled
 
@@ -683,48 +803,119 @@ public actor RenderQueue {
         }
     }
 
-    // MARK: - Processing Loop (Strictly 1 Concurrent Render)
+    /// "Render on this Mac instead": a render PC job that is queued, running, paused or failed is
+    /// re-queued on this Mac. A running one is stopped first (the remote job is cancelled). Frames
+    /// already on disk stay, so a final resumes from them.
+    @discardableResult
+    public func moveToThisMac(id: UUID) throws -> RenderJob {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else {
+            throw RenderQueueError.jobNotFound(id)
+        }
+        guard jobs[idx].target == .renderPC else {
+            return jobs[idx]
+        }
+        let status = jobs[idx].status
+        guard status == .queued || status == .running || status == .paused || status == .failed else {
+            throw RenderQueueError.jobCannotResume(id, status)
+        }
 
-    private func ensureProcessingLoop() {
-        guard !isProcessing, !isStopped else { return }
-        guard pickNextQueuedJobId() != nil else { return }
+        let lane = lane(runningJobId: id)
+        if let lane {
+            lanes[lane, default: Lane()].stopIntent = .cancel
+        }
+        jobs[idx].status = .queued
+        jobs[idx].target = .thisMac
+        jobs[idx].remoteJobId = nil
+        jobs[idx].stage = nil
+        jobs[idx].notice = "Moved to this Mac."
+        jobs[idx].errorMessage = nil
+        jobs[idx].startedAt = nil
+        jobs[idx].finishedAt = nil
+        jobs[idx].etaSeconds = nil
+        let moved = jobs[idx]
+        persistJobs()
+        notifyJobsUpdated()
 
-        isProcessing = true
-        processingTask = Task { [weak self] in
-            await self?.runProcessingLoop()
+        if let lane {
+            lanes[lane]?.runningProcess?.terminate()
+        }
+        logger.log("Moved \(moved.shotName) (\(moved.id.uuidString)) to this Mac", category: "render")
+        if !isStopped {
+            // A job still being stopped in the PC lane is picked up once that lane lets go of it.
+            ensureProcessingLoop(.thisMac)
+        }
+        return moved
+    }
+
+    // MARK: - Processing Loops (One Running Job per Lane)
+
+    private func lane(runningJobId id: UUID) -> RenderTarget? {
+        [RenderTarget.thisMac, .renderPC].first { lanes[$0]?.runningJobId == id }
+    }
+
+    private func ensureProcessingLoops() {
+        for lane in activeLanes {
+            ensureProcessingLoop(lane)
         }
     }
 
-    private func runProcessingLoop() async {
+    private func ensureProcessingLoop(_ lane: RenderTarget) {
+        guard !isStopped, lanes[lane]?.isProcessing != true else { return }
+        guard pickNextQueuedJobId(in: lane) != nil else { return }
+
+        lanes[lane, default: Lane()].isProcessing = true
+        lanes[lane, default: Lane()].processingTask = Task { [weak self] in
+            await self?.runProcessingLoop(lane)
+        }
+    }
+
+    private func runProcessingLoop(_ lane: RenderTarget) async {
         while !Task.isCancelled && !isStopped {
-            guard let nextId = pickNextQueuedJobId() else {
+            guard let nextId = pickNextQueuedJobId(in: lane) else {
                 break
             }
-            await executeJob(id: nextId)
+            await executeJob(id: nextId, lane: lane)
+            // A job may have changed lanes meanwhile (fallback, Render on this Mac instead).
+            ensureProcessingLoops()
         }
 
-        isProcessing = false
-        processingTask = nil
+        lanes[lane]?.isProcessing = false
+        lanes[lane]?.processingTask = nil
 
         // Guard against a job being enqueued right as the loop exits.
-        if !isStopped && !Task.isCancelled && pickNextQueuedJobId() != nil {
-            ensureProcessingLoop()
+        if !isStopped && !Task.isCancelled && pickNextQueuedJobId(in: lane) != nil {
+            ensureProcessingLoop(lane)
         }
     }
 
-    /// Scheduling policy (SPEC §9): queued previews always jump ahead of queued finals,
-    /// without interrupting a currently running final.
-    private func pickNextQueuedJobId() -> UUID? {
-        if let preview = jobs.first(where: { $0.status == .queued && $0.kind == .preview }) {
-            return preview.id
-        }
-        if let final = jobs.first(where: { $0.status == .queued && $0.kind == .final }) {
-            return final.id
-        }
-        return nil
+    /// Scheduling policy (SPEC §9), per lane: queued previews always jump ahead of queued finals,
+    /// without interrupting a currently running final. A job another lane is still holding is skipped.
+    private func pickNextQueuedJobId(in lane: RenderTarget) -> UUID? {
+        let held = Set(lanes.values.compactMap(\.runningJobId))
+        let candidates = jobs.filter { $0.status == .queued && $0.target == lane && !held.contains($0.id) }
+        return (candidates.first { $0.kind == .preview } ?? candidates.first { $0.kind == .final })?.id
     }
 
-    private func executeJob(id: UUID) async {
+    /// The render PC can't take the job: it renders on this Mac instead, unless it was cancelled,
+    /// paused or moved while the PC was being checked.
+    private func fallBackToThisMac(id: UUID, notice: String) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .queued,
+              jobs[idx].target == .renderPC,
+              lane(runningJobId: id) == nil
+        else {
+            return
+        }
+        jobs[idx].target = .thisMac
+        jobs[idx].notice = notice
+        jobs[idx].stage = nil
+        persistJobs()
+        notifyJobsUpdated()
+        logger.log("\(jobs[idx].shotName): \(notice)", category: "render")
+        ensureProcessingLoop(.thisMac)
+    }
+
+    private func executeJob(id: UUID, lane: RenderTarget) async {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         guard jobs[idx].status == .queued else { return }
 
@@ -748,6 +939,18 @@ public actor RenderQueue {
         }
 
         let settings = await callbacks.resolveSettings()
+
+        // Is the PC usable? Asked right before a PC job starts; never once it has been submitted.
+        if lane == .renderPC,
+           let remoteExecutor,
+           jobs.first(where: { $0.id == id })?.remoteJobId == nil {
+            let availability = await remoteExecutor.availability(kind: job.kind, settings: settings)
+            if case .unavailable(let notice) = availability {
+                fallBackToThisMac(id: id, notice: notice)
+                return
+            }
+        }
+
         let outputDir = AppPaths.shotFramesDir(
             forMainBlendPath: film.mainBlendPath,
             shotId: shot.id,
@@ -788,6 +991,17 @@ public actor RenderQueue {
             }
         }
 
+        // The awaits above let the user pause, cancel or move the job, or quit: only start it if it
+        // is still queued for this lane and no other lane holds it.
+        guard let currentIdx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[currentIdx].status == .queued,
+              jobs[currentIdx].target == lane,
+              self.lane(runningJobId: id) == nil,
+              !isStopped
+        else {
+            return
+        }
+
         if job.kind == .final {
             let removedPlaceholders = Self.removeZeroBytePlaceholderPNGs(in: outputDir)
             if removedPlaceholders > 0 {
@@ -801,25 +1015,23 @@ public actor RenderQueue {
         let existingPNGCount = job.kind == .final ? Self.completedPNGURLs(in: outputDir).count : 0
         let now = Date()
 
-        runningJobId = id
-        runningProcess = nil
-        stopIntent = nil
-        activeParser = BlenderProgressParser(
+        lanes[lane, default: Lane()].runningJobId = id
+        lanes[lane, default: Lane()].runningProcess = nil
+        lanes[lane, default: Lane()].stopIntent = nil
+        lanes[lane, default: Lane()].activeParser = BlenderProgressParser(
             totalFrames: shot.frameCount,
             initiallyCompletedFrames: existingPNGCount,
             startedAt: now
         )
-        lastProgressBroadcastAt = .distantPast
+        lanes[lane, default: Lane()].lastProgressBroadcastAt = .distantPast
 
-        if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
-            jobs[currentIdx].status = .running
-            jobs[currentIdx].startedAt = now
-            jobs[currentIdx].finishedAt = nil
-            jobs[currentIdx].errorMessage = nil
-            jobs[currentIdx].totalFrames = shot.frameCount
-            jobs[currentIdx].completedFrames = existingPNGCount
-            jobs[currentIdx].logPath = logURL.path
-        }
+        jobs[currentIdx].status = .running
+        jobs[currentIdx].startedAt = now
+        jobs[currentIdx].finishedAt = nil
+        jobs[currentIdx].errorMessage = nil
+        jobs[currentIdx].totalFrames = shot.frameCount
+        jobs[currentIdx].completedFrames = existingPNGCount
+        jobs[currentIdx].logPath = logURL.path
         persistJobs()
         notifyJobsUpdated()
 
@@ -837,7 +1049,7 @@ public actor RenderQueue {
         )
 
         let request = RenderExecutionRequest(
-            job: jobs.first(where: { $0.id == id }) ?? job,
+            job: jobs[currentIdx],
             film: film,
             shot: shot,
             blendPath: effectiveBlendPath,
@@ -846,25 +1058,36 @@ public actor RenderQueue {
             useFactoryStartup: !film.renderWithUserAddons,
             priority: job.priority,
             config: config,
-            logURL: logURL
+            logURL: logURL,
+            settings: settings,
+            onStage: { [weak self] stage in
+                Task { await self?.applyStage(jobId: id, lane: lane, stage: stage) }
+            },
+            onRemoteJob: { [weak self] remoteJobId, attempt in
+                Task { await self?.applyRemoteJob(jobId: id, lane: lane, remoteJobId: remoteJobId, attempt: attempt) }
+            },
+            onNotice: { [weak self] notice in
+                Task { await self?.applyNotice(jobId: id, lane: lane, notice: notice) }
+            }
         )
+        let laneExecutor: any RenderExecutor = lane == .renderPC ? (remoteExecutor ?? executor) : executor
 
-        logger.log("Starting \(job.kind.rawValue) render for \(shot.name) (rev \(job.revision))", category: "render")
+        logger.log("Starting \(job.kind.rawValue) render for \(shot.name) (rev \(job.revision)) on \(lane.displayName)", category: "render")
 
         do {
-            try await executor.execute(
+            try await laneExecutor.execute(
                 request: request,
                 onStarted: { [weak self] proc in
-                    Task { await self?.registerRunningProcess(jobId: id, process: proc) }
+                    Task { await self?.registerRunningProcess(jobId: id, lane: lane, process: proc) }
                 },
                 onOutputLine: { [weak self] line in
-                    Task { await self?.ingestOutputLine(jobId: id, line: line) }
+                    Task { await self?.ingestOutputLine(jobId: id, lane: lane, line: line) }
                 }
             )
 
-            // If user paused or cancelled while executor was finishing, honor that state.
-            if let intent = stopIntent {
-                finishStoppedJob(id: id, intent: intent)
+            // If user paused, cancelled or moved the job, or quit, while the executor was finishing, honor that.
+            if let intent = lanes[lane]?.stopIntent {
+                finishStoppedJob(id: id, lane: lane, intent: intent)
                 return
             }
 
@@ -888,8 +1111,8 @@ public actor RenderQueue {
                 codec: codec
             )
 
-            if let intent = stopIntent {
-                finishStoppedJob(id: id, intent: intent)
+            if let intent = lanes[lane]?.stopIntent {
+                finishStoppedJob(id: id, lane: lane, intent: intent)
                 return
             }
 
@@ -907,10 +1130,14 @@ public actor RenderQueue {
                 logger.log("Delivered final shot \(latestShotName) -> \(deliveryURL.lastPathComponent)", category: "render")
             }
 
+            // With two lanes, two finals of one film can finish together: the one that reports second
+            // must not count the first (still `.running` while it reports) as pending.
+            deliveringJobIds.insert(id)
             let hasOtherPendingFinals = jobs.contains { other in
                 other.id != id &&
                 other.filmId == film.id &&
                 other.kind == .final &&
+                !deliveringJobIds.contains(other.id) &&
                 (other.status == .queued || other.status == .running || other.status == .paused)
             }
 
@@ -926,11 +1153,13 @@ public actor RenderQueue {
                     jobCreatedAt: job.createdAt
                 )
             )
+            deliveringJobIds.remove(id)
 
             if let currentIdx = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[currentIdx].status = .completed
                 jobs[currentIdx].completedFrames = max(jobs[currentIdx].totalFrames, pngURLs.count)
                 jobs[currentIdx].etaSeconds = 0
+                jobs[currentIdx].stage = nil
                 jobs[currentIdx].finishedAt = Date()
                 jobs[currentIdx].outputMovPath = movURL.path
                 if let finalExportPath {
@@ -938,36 +1167,46 @@ public actor RenderQueue {
                 }
             }
 
-            clearRunningState()
+            clearRunningState(lane: lane)
             persistJobs()
             notifyJobsUpdated()
 
             logger.log("Completed \(job.kind.rawValue) render for \(shot.name) -> \(movURL.lastPathComponent)", category: "render")
         } catch {
-            if let intent = stopIntent {
-                finishStoppedJob(id: id, intent: intent)
+            if let intent = lanes[lane]?.stopIntent {
+                finishStoppedJob(id: id, lane: lane, intent: intent)
                 return
             }
-            clearRunningState()
+            clearRunningState(lane: lane)
             markFailed(id: id, message: error.localizedDescription)
         }
     }
 
-    private func registerRunningProcess(jobId: UUID, process: any RenderRunningProcess) {
-        guard runningJobId == jobId else {
-            process.terminate()
+    private func registerRunningProcess(jobId: UUID, lane: RenderTarget, process: any RenderRunningProcess) {
+        guard lanes[lane]?.runningJobId == jobId else {
+            // The lane already let go of this job. After a quit a render PC job keeps rendering.
+            if lane == .renderPC && isStopped {
+                process.detach()
+            } else {
+                process.terminate()
+            }
             return
         }
-        runningProcess = process
-        if stopIntent != nil {
+        lanes[lane]?.runningProcess = process
+        switch lanes[lane]?.stopIntent {
+        case .detach:
+            process.detach()
+        case .pause, .cancel:
             process.terminate()
+        case nil:
+            break
         }
     }
 
-    private func ingestOutputLine(jobId: UUID, line: String) {
-        guard runningJobId == jobId, var parser = activeParser else { return }
+    private func ingestOutputLine(jobId: UUID, lane: RenderTarget, line: String) {
+        guard let state = lanes[lane], state.runningJobId == jobId, var parser = state.activeParser else { return }
         let update = parser.ingest(line: line)
-        activeParser = parser
+        lanes[lane]?.activeParser = parser
 
         guard update.didChangeProgress,
               let idx = jobs.firstIndex(where: { $0.id == jobId }),
@@ -984,13 +1223,49 @@ public actor RenderQueue {
         // that was running when the app quit is resumed from the frames already on disk, so the
         // frame counters don't need to be saved on every tick.
         let now = Date()
-        if update.savedPath != nil || now.timeIntervalSince(lastProgressBroadcastAt) >= 0.25 {
-            lastProgressBroadcastAt = now
+        if update.savedPath != nil || now.timeIntervalSince(state.lastProgressBroadcastAt) >= 0.25 {
+            lanes[lane]?.lastProgressBroadcastAt = now
             notifyJobsUpdated()
         }
     }
 
-    private func finishStoppedJob(id: UUID, intent: StopIntent) {
+    private func applyStage(jobId: UUID, lane: RenderTarget, stage: String?) {
+        guard lanes[lane]?.runningJobId == jobId,
+              let idx = jobs.firstIndex(where: { $0.id == jobId }),
+              jobs[idx].status == .running,
+              jobs[idx].stage != stage
+        else {
+            return
+        }
+        jobs[idx].stage = stage
+        notifyJobsUpdated()
+    }
+
+    /// Saved right away so a job left running on the PC at quit re-attaches on the next launch.
+    private func applyRemoteJob(jobId: UUID, lane: RenderTarget, remoteJobId: String?, attempt: Int) {
+        guard lanes[lane]?.runningJobId == jobId,
+              let idx = jobs.firstIndex(where: { $0.id == jobId }),
+              jobs[idx].target == .renderPC
+        else {
+            return
+        }
+        jobs[idx].remoteJobId = remoteJobId
+        jobs[idx].remoteAttempt = attempt
+        persistJobs()
+        notifyJobsUpdated()
+    }
+
+    private func applyNotice(jobId: UUID, lane: RenderTarget, notice: String) {
+        guard lanes[lane]?.runningJobId == jobId,
+              let idx = jobs.firstIndex(where: { $0.id == jobId })
+        else {
+            return
+        }
+        jobs[idx].notice = notice
+        notifyJobsUpdated()
+    }
+
+    private func finishStoppedJob(id: UUID, lane: RenderTarget, intent: StopIntent) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             switch intent {
             case .pause:
@@ -998,15 +1273,20 @@ public actor RenderQueue {
                     jobs[idx].status = .paused
                 }
                 jobs[idx].etaSeconds = nil
+                jobs[idx].stage = nil
             case .cancel:
                 if jobs[idx].status == .running || jobs[idx].status == .cancelled {
                     jobs[idx].status = .cancelled
                     jobs[idx].finishedAt = jobs[idx].finishedAt ?? Date()
                 }
                 jobs[idx].etaSeconds = nil
+                jobs[idx].stage = nil
+            case .detach:
+                // Stays `.running` with its `remoteJobId`; `loadPersistedJobs` re-queues it to re-attach.
+                break
             }
         }
-        clearRunningState()
+        clearRunningState(lane: lane)
         persistJobs()
         notifyJobsUpdated()
     }
@@ -1015,6 +1295,7 @@ public actor RenderQueue {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             jobs[idx].status = .failed
             jobs[idx].etaSeconds = nil
+            jobs[idx].stage = nil
             jobs[idx].finishedAt = Date()
             jobs[idx].errorMessage = message
             logger.log("Render job \(jobs[idx].shotName) failed: \(message)", category: "render")
@@ -1023,11 +1304,11 @@ public actor RenderQueue {
         notifyJobsUpdated()
     }
 
-    private func clearRunningState() {
-        runningJobId = nil
-        runningProcess = nil
-        stopIntent = nil
-        activeParser = nil
+    private func clearRunningState(lane: RenderTarget) {
+        lanes[lane]?.runningJobId = nil
+        lanes[lane]?.runningProcess = nil
+        lanes[lane]?.stopIntent = nil
+        lanes[lane]?.activeParser = nil
     }
 
     /// How many times `jobs.json` was written (tests check it isn't written on progress ticks).

@@ -1,0 +1,696 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import os
+@testable import ShotReviewCore
+import Testing
+import UniformTypeIdentifiers
+
+// Two render lanes (This Mac, Render PC) in RenderQueue (Task 6 of the render PC plan).
+
+// MARK: - Test Doubles
+
+/// An executor whose renders block until the test releases them, so "both lanes run at once" can be
+/// asserted without timing. A released render writes tiny PNGs (the queue encodes them afterwards).
+private final class GatedExecutor: RenderExecutor, @unchecked Sendable {
+    enum Signal: Sendable {
+        case release
+        case terminate
+        case detach
+    }
+
+    private struct State: Sendable {
+        var gates: [UUID: AsyncStream<Signal>.Continuation] = [:]
+        var started: [UUID] = []
+        var requests: [UUID: RenderExecutionRequest] = [:]
+        var active: Set<UUID> = []
+        var maxConcurrent = 0
+        var terminated: [UUID] = []
+        var detached: [UUID] = []
+        var availabilityCalls = 0
+        var holdAvailabilityCalls: Int
+        var heldAvailability: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+    private let availabilityResult: RenderAvailability
+
+    init(availability: RenderAvailability = .available, holdAvailabilityCalls: Int = 0) {
+        self.availabilityResult = availability
+        self.lock = OSAllocatedUnfairLock(initialState: State(holdAvailabilityCalls: holdAvailabilityCalls))
+    }
+
+    var started: [UUID] { lock.withLock { $0.started } }
+    var maxConcurrent: Int { lock.withLock { $0.maxConcurrent } }
+    var terminated: [UUID] { lock.withLock { $0.terminated } }
+    var detached: [UUID] { lock.withLock { $0.detached } }
+    var availabilityCalls: Int { lock.withLock { $0.availabilityCalls } }
+    var heldAvailabilityCount: Int { lock.withLock { $0.heldAvailability.count } }
+
+    func isActive(_ id: UUID) -> Bool { lock.withLock { $0.active.contains(id) } }
+    func request(_ id: UUID) -> RenderExecutionRequest? { lock.withLock { $0.requests[id] } }
+
+    func release(_ id: UUID) {
+        _ = lock.withLock { $0.gates[id] }?.yield(.release)
+    }
+
+    func releaseAvailability() {
+        let held = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+            let held = state.heldAvailability
+            state.heldAvailability = []
+            return held
+        }
+        held.forEach { $0.resume() }
+    }
+
+    fileprivate func record(_ signal: Signal, for id: UUID) {
+        lock.withLock { state in
+            switch signal {
+            case .terminate: state.terminated.append(id)
+            case .detach: state.detached.append(id)
+            case .release: break
+            }
+        }
+    }
+
+    func availability(kind: RenderJobKind, settings: AppSettings) async -> RenderAvailability {
+        let hold = lock.withLock { state -> Bool in
+            state.availabilityCalls += 1
+            guard state.holdAvailabilityCalls > 0 else { return false }
+            state.holdAvailabilityCalls -= 1
+            return true
+        }
+        if hold {
+            await withCheckedContinuation { continuation in
+                lock.withLock { $0.heldAvailability.append(continuation) }
+            }
+        }
+        return availabilityResult
+    }
+
+    func execute(
+        request: RenderExecutionRequest,
+        onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let id = request.job.id
+        let (stream, gate) = AsyncStream<Signal>.makeStream()
+        lock.withLock { state in
+            state.gates[id] = gate
+            state.started.append(id)
+            state.requests[id] = request
+            state.active.insert(id)
+            state.maxConcurrent = max(state.maxConcurrent, state.active.count)
+        }
+        defer {
+            lock.withLock { state in
+                state.active.remove(id)
+                state.gates[id] = nil
+            }
+        }
+
+        onStarted(GateHandle(id: id, gate: gate, executor: self))
+
+        for await signal in stream {
+            switch signal {
+            case .release:
+                let outDir = URL(fileURLWithPath: request.config.outputDir, isDirectory: true)
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                for frame in request.config.frameStart...request.config.frameEnd {
+                    try writeLanePNG(to: outDir.appendingPathComponent(String(format: "%04d.png", frame)))
+                }
+                return
+            case .terminate:
+                throw RenderQueueError.blenderExited(code: 15, detail: "Terminated by the test")
+            case .detach:
+                return
+            }
+        }
+        throw CancellationError()
+    }
+}
+
+private final class GateHandle: RenderRunningProcess, @unchecked Sendable {
+    private let id: UUID
+    private let gate: AsyncStream<GatedExecutor.Signal>.Continuation
+    private weak var executor: GatedExecutor?
+
+    init(id: UUID, gate: AsyncStream<GatedExecutor.Signal>.Continuation, executor: GatedExecutor) {
+        self.id = id
+        self.gate = gate
+        self.executor = executor
+    }
+
+    func terminate() {
+        executor?.record(.terminate, for: id)
+        gate.yield(.terminate)
+    }
+
+    func detach() {
+        executor?.record(.detach, for: id)
+        gate.yield(.detach)
+    }
+}
+
+private func writeLanePNG(to url: URL) throws {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: 32,
+        height: 18,
+        bitsPerComponent: 8,
+        bytesPerRow: 32 * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw NoteImageCompositorError.graphicsContextFailed
+    }
+    ctx.setFillColor(red: 0.3, green: 0.6, blue: 0.2, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 18))
+    guard let image = ctx.makeImage(),
+          let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+    else {
+        throw NoteImageCompositorError.encodingFailed("test PNG")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw NoteImageCompositorError.encodingFailed("test PNG")
+    }
+}
+
+private actor Broadcasts {
+    private(set) var lastJobs: [RenderJob] = []
+
+    func record(_ jobs: [RenderJob]) {
+        lastJobs = jobs
+    }
+}
+
+// MARK: - Fixture
+
+private struct LaneFixture {
+    let root: URL
+    let paths: AppPaths
+    let film: Film
+    let mac: GatedExecutor
+    let pc: GatedExecutor?
+    let broadcasts: Broadcasts
+    let queue: RenderQueue
+
+    static func make(
+        _ label: String,
+        remote: Bool = true,
+        pcAvailability: RenderAvailability = .available,
+        holdAvailabilityCalls: Int = 0
+    ) throws -> LaneFixture {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("shotreview-lanes-\(label)-\(UUID().uuidString)", isDirectory: true)
+        let filmDir = root.appendingPathComponent("Film", isDirectory: true)
+        try fm.createDirectory(at: filmDir, withIntermediateDirectories: true)
+        let blendURL = filmDir.appendingPathComponent("TestFilm.blend")
+        try Data("BLEND".utf8).write(to: blendURL)
+
+        let shots = (1...4).map { n in
+            Shot(
+                name: "sh0\(n)0",
+                order: n,
+                blendFile: "TestFilm.blend",
+                scene: "Scene",
+                camera: "Cam\(n)",
+                frameStart: n * 10,
+                frameEnd: n * 10 + 1
+            )
+        }
+        let film = Film(
+            name: "TestFilm",
+            mainBlendPath: blendURL.path,
+            folder: filmDir.path,
+            resolution: Resolution(width: 32, height: 18),
+            shots: shots
+        )
+
+        let paths = AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true))
+        let mac = GatedExecutor()
+        let pc = remote ? GatedExecutor(availability: pcAvailability, holdAvailabilityCalls: holdAvailabilityCalls) : nil
+        let broadcasts = Broadcasts()
+        let callbacks = RenderQueueCallbacks(
+            resolveFilm: { id in id == film.id ? film : nil },
+            resolveSettings: { AppSettings() },
+            onJobsUpdated: { jobs, _ in await broadcasts.record(jobs) },
+            onShotRendered: { _ in }
+        )
+        let queue = RenderQueue(
+            paths: paths,
+            executor: mac,
+            scriptURLOverride: root.appendingPathComponent("render_shot.py"),
+            callbacks: callbacks,
+            remoteExecutor: pc
+        )
+        return LaneFixture(root: root, paths: paths, film: film, mac: mac, pc: pc, broadcasts: broadcasts, queue: queue)
+    }
+
+    func job(_ shotName: String, _ kind: RenderJobKind, on target: RenderTarget, remoteJobId: String? = nil) -> RenderJob {
+        let shot = film.shots.first { $0.name == shotName }!
+        return RenderJob(
+            filmId: film.id,
+            shotId: shot.id,
+            shotName: shotName,
+            kind: kind,
+            revision: 1,
+            totalFrames: shot.frameCount,
+            target: target,
+            remoteJobId: remoteJobId
+        )
+    }
+
+    func enqueue(_ jobs: RenderJob...) async -> [RenderJob] {
+        await queue.enqueue(jobs)
+    }
+
+    func status(_ id: UUID) async -> RenderJobStatus? {
+        await queue.getJob(id: id)?.status
+    }
+
+    func all(_ ids: [UUID], are status: RenderJobStatus) async -> Bool {
+        let jobs = await queue.getJobs()
+        return ids.allSatisfy { id in jobs.first { $0.id == id }?.status == status }
+    }
+
+    func framesDir(for job: RenderJob) -> URL {
+        AppPaths.shotFramesDir(forMainBlendPath: film.mainBlendPath, shotId: job.shotId, kind: job.kind, revision: job.revision)
+    }
+
+    func cleanup() async {
+        await queue.stop()
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+/// Polls `condition` until it holds or `timeout` passes; returns whether it held.
+private func waitUntil(timeout: Double = 15, _ condition: @Sendable () async -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
+// MARK: - Tests
+
+@Suite("Render PC lanes in RenderQueue")
+struct RenderPCLanesTests {
+
+    @Test("A render PC final and a Mac preview run at the same time")
+    func pcFinalAndMacPreviewRunTogether() async throws {
+        let fx = try LaneFixture.make("together")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .preview, on: .thisMac))
+        let final = jobs[0], preview = jobs[1]
+        #expect(final.target == .renderPC)
+
+        let bothRunning = await waitUntil { pc.isActive(final.id) && fx.mac.isActive(preview.id) }
+        #expect(bothRunning)
+        #expect(await fx.status(final.id) == .running)
+        #expect(await fx.status(preview.id) == .running)
+        #expect(fx.mac.started == [preview.id])
+        #expect(pc.started == [final.id])
+
+        // The remote request carries the settings and still has the Blender path (the packer needs it).
+        let request = try #require(pc.request(final.id))
+        #expect(request.settings == AppSettings())
+        #expect(request.blenderPath == AppSettings().blenderPath)
+
+        pc.release(final.id)
+        fx.mac.release(preview.id)
+        let done = await waitUntil { await fx.all([final.id, preview.id], are: .completed) }
+        #expect(done)
+        #expect(await fx.queue.getJob(id: final.id)?.target == .renderPC)
+    }
+
+    @Test("Two Mac jobs still run one at a time")
+    func twoMacJobsStillRunOneAtATime() async throws {
+        let fx = try LaneFixture.make("mac-serial")
+        defer { Task { await fx.cleanup() } }
+
+        let jobs = await fx.enqueue(fx.job("sh010", .preview, on: .thisMac), fx.job("sh020", .preview, on: .thisMac))
+        let first = jobs[0], second = jobs[1]
+
+        #expect(await waitUntil { fx.mac.isActive(first.id) })
+        #expect(await fx.status(second.id) == .queued)
+        #expect(fx.pc?.started.isEmpty == true)
+
+        fx.mac.release(first.id)
+        #expect(await waitUntil { fx.mac.isActive(second.id) })
+        #expect(await fx.status(first.id) == .completed)
+        fx.mac.release(second.id)
+        #expect(await waitUntil { await fx.status(second.id) == .completed })
+        #expect(fx.mac.maxConcurrent == 1)
+    }
+
+    @Test("Inside each lane, previews go before finals")
+    func previewsGoFirstInEachLane() async throws {
+        let fx = try LaneFixture.make("order")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let busy = await fx.enqueue(fx.job("sh010", .final, on: .thisMac), fx.job("sh020", .final, on: .renderPC))
+        let macBusy = busy[0], pcBusy = busy[1]
+        #expect(await waitUntil { fx.mac.isActive(macBusy.id) && pc.isActive(pcBusy.id) })
+
+        let waiting = await fx.enqueue(
+            fx.job("sh030", .final, on: .thisMac),
+            fx.job("sh040", .preview, on: .thisMac),
+            fx.job("sh040", .final, on: .renderPC),
+            fx.job("sh030", .preview, on: .renderPC)
+        )
+        let macFinal = waiting[0], macPreview = waiting[1], pcFinal = waiting[2], pcPreview = waiting[3]
+
+        fx.mac.release(macBusy.id)
+        pc.release(pcBusy.id)
+        #expect(await waitUntil { fx.mac.isActive(macPreview.id) && pc.isActive(pcPreview.id) })
+        fx.mac.release(macPreview.id)
+        pc.release(pcPreview.id)
+        #expect(await waitUntil { fx.mac.isActive(macFinal.id) && pc.isActive(pcFinal.id) })
+        fx.mac.release(macFinal.id)
+        pc.release(pcFinal.id)
+        #expect(await waitUntil { await fx.all([macFinal.id, pcFinal.id], are: .completed) })
+
+        #expect(fx.mac.started == [macBusy.id, macPreview.id, macFinal.id])
+        #expect(pc.started == [pcBusy.id, pcPreview.id, pcFinal.id])
+        #expect(fx.mac.maxConcurrent == 1)
+        #expect(pc.maxConcurrent == 1)
+    }
+
+    @Test("An unusable render PC sends the job to this Mac with a notice; a job cancelled during the check stays cancelled")
+    func unavailablePCFallsBackWithNotice() async throws {
+        let notice = "Render PC not reachable. Rendering on this Mac."
+        let fx = try LaneFixture.make("fallback", pcAvailability: .unavailable(notice: notice), holdAvailabilityCalls: 1)
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        // 1. Cancelled while the check is in flight: the answer must not revive it.
+        let cancelled = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.heldAvailabilityCount == 1 })
+        #expect(await fx.status(cancelled.id) == .queued)
+        _ = try await fx.queue.cancelJob(id: cancelled.id)
+        pc.releaseAvailability()
+
+        // 2. The next PC job falls back to this Mac and runs there.
+        let fallsBack = await fx.enqueue(fx.job("sh020", .final, on: .renderPC))[0]
+        #expect(await waitUntil { fx.mac.isActive(fallsBack.id) })
+        let moved = try #require(await fx.queue.getJob(id: fallsBack.id))
+        #expect(moved.target == .thisMac)
+        #expect(moved.notice == notice)
+        #expect(moved.status == .running)
+
+        let stillCancelled = try #require(await fx.queue.getJob(id: cancelled.id))
+        #expect(stillCancelled.status == .cancelled)
+        #expect(stillCancelled.target == .renderPC)
+        #expect(stillCancelled.notice == nil)
+        #expect(pc.started.isEmpty)
+        #expect(pc.availabilityCalls == 2)
+        #expect(!fx.mac.started.contains(cancelled.id))
+
+        fx.mac.release(fallsBack.id)
+        #expect(await waitUntil { await fx.status(fallsBack.id) == .completed })
+        #expect(await fx.queue.getJob(id: fallsBack.id)?.notice == notice)
+    }
+
+    @Test("A job already on the render PC never falls back")
+    func jobWithRemoteIdNeverFallsBack() async throws {
+        let fx = try LaneFixture.make(
+            "remote-id",
+            pcAvailability: .unavailable(notice: "Render PC not reachable. Rendering on this Mac.")
+        )
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let job = await fx.enqueue(fx.job("sh010", .final, on: .renderPC, remoteJobId: "flamenco-1"))[0]
+        #expect(await waitUntil { pc.isActive(job.id) })
+        #expect(pc.availabilityCalls == 0)
+        #expect(pc.request(job.id)?.job.remoteJobId == "flamenco-1")
+        let running = try #require(await fx.queue.getJob(id: job.id))
+        #expect(running.target == .renderPC)
+        #expect(running.notice == nil)
+        #expect(fx.mac.started.isEmpty)
+
+        pc.release(job.id)
+        #expect(await waitUntil { await fx.status(job.id) == .completed })
+    }
+
+    @Test("Without a remote executor the queue has one lane, as before")
+    func noRemoteExecutorMeansSingleLane() async throws {
+        let fx = try LaneFixture.make("single", remote: false)
+        defer { Task { await fx.cleanup() } }
+        #expect(await fx.queue.hasRemoteExecutor == false)
+
+        // A job saved for the render PC is loaded onto this Mac.
+        let saved = fx.job("sh030", .final, on: .renderPC)
+        try FilmStore(paths: fx.paths).saveJobs([saved])
+        let loaded = await fx.queue.loadPersistedJobs(startProcessing: false)
+        #expect(loaded.first?.target == .thisMac)
+
+        let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .preview, on: .thisMac))
+        let final = jobs[0], preview = jobs[1]
+        #expect(final.target == .thisMac)
+        #expect(final.notice == nil)
+
+        // Preview first, then the finals, one at a time.
+        #expect(await waitUntil { fx.mac.isActive(preview.id) })
+        #expect(await fx.status(final.id) == .queued)
+        fx.mac.release(preview.id)
+        #expect(await waitUntil { fx.mac.isActive(saved.id) })
+        fx.mac.release(saved.id)
+        #expect(await waitUntil { fx.mac.isActive(final.id) })
+        fx.mac.release(final.id)
+        #expect(await waitUntil { await fx.status(final.id) == .completed })
+        #expect(fx.mac.started == [preview.id, saved.id, final.id])
+        #expect(fx.mac.maxConcurrent == 1)
+    }
+
+    @Test("The preview-waits banner shows only when the preview waits in the final's lane")
+    func waitingBannerOnlyWithinALane() async throws {
+        let fx = try LaneFixture.make("banner")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let first = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .preview, on: .thisMac))
+        let pcFinal = first[0], macPreview = first[1]
+        #expect(await waitUntil { pc.isActive(pcFinal.id) && fx.mac.isActive(macPreview.id) })
+
+        // A preview waiting on this Mac is not waiting for the PC's final.
+        let macWaiting = await fx.enqueue(fx.job("sh030", .preview, on: .thisMac))[0]
+        #expect(await fx.status(macWaiting.id) == .queued)
+        #expect(await fx.queue.waitingOnFinalDescription == nil)
+
+        // A preview waiting in the PC lane is.
+        let pcWaiting = await fx.enqueue(fx.job("sh040", .preview, on: .renderPC))[0]
+        #expect(await fx.status(pcWaiting.id) == .queued)
+        let banner = await fx.queue.waitingOnFinalDescription
+        #expect(banner?.contains("sh010") == true)
+
+        pc.release(pcFinal.id)
+        fx.mac.release(macPreview.id)
+        #expect(await waitUntil { pc.isActive(pcWaiting.id) && fx.mac.isActive(macWaiting.id) })
+        pc.release(pcWaiting.id)
+        fx.mac.release(macWaiting.id)
+        #expect(await waitUntil { await fx.all([pcWaiting.id, macWaiting.id], are: .completed) })
+    }
+
+    @Test("Render on this Mac instead: works while checking, running and paused; frames on disk are kept")
+    func moveToThisMacCancelsRemoteAndRequeues() async throws {
+        let fx = try LaneFixture.make("move", holdAvailabilityCalls: 1)
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        // a) While the render PC check is in flight.
+        let checking = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.heldAvailabilityCount == 1 })
+        let movedWhileChecking = try await fx.queue.moveToThisMac(id: checking.id)
+        #expect(movedWhileChecking.status == .queued)
+        #expect(movedWhileChecking.target == .thisMac)
+        #expect(movedWhileChecking.notice == "Moved to this Mac.")
+        #expect(await waitUntil { fx.mac.isActive(checking.id) })
+        pc.releaseAvailability()
+
+        // b) While running on the render PC, with a remote job id and a frame already copied back.
+        let running = await fx.enqueue(fx.job("sh020", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(running.id) })
+        #expect(!pc.started.contains(checking.id))
+        pc.request(running.id)?.onRemoteJob?("flamenco-2", 1)
+        pc.request(running.id)?.onStage?("Waiting for the render PC")
+        #expect(await waitUntil { await fx.queue.getJob(id: running.id)?.stage == "Waiting for the render PC" })
+        #expect(await waitUntil { await fx.queue.getJob(id: running.id)?.remoteJobId == "flamenco-2" })
+        let framesDir = fx.framesDir(for: running)
+        try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
+        let keptFrame = framesDir.appendingPathComponent("0020.png")
+        try writeLanePNG(to: keptFrame)
+
+        let movedWhileRunning = try await fx.queue.moveToThisMac(id: running.id)
+        #expect(movedWhileRunning.status == .queued)
+        #expect(movedWhileRunning.target == .thisMac)
+        #expect(movedWhileRunning.remoteJobId == nil)
+        #expect(movedWhileRunning.stage == nil)
+        #expect(movedWhileRunning.notice == "Moved to this Mac.")
+        #expect(await waitUntil { pc.terminated.contains(running.id) })
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+        let afterStop = try #require(await fx.queue.getJob(id: running.id))
+        #expect(afterStop.status == .queued)
+        #expect(afterStop.remoteJobId == nil)
+
+        // c) While paused.
+        let paused = await fx.enqueue(fx.job("sh030", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(paused.id) })
+        _ = try await fx.queue.pauseJob(id: paused.id)
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+        #expect(await fx.status(paused.id) == .paused)
+        let movedWhilePaused = try await fx.queue.moveToThisMac(id: paused.id)
+        #expect(movedWhilePaused.status == .queued)
+        #expect(movedWhilePaused.target == .thisMac)
+
+        // The Mac lane renders all three, one at a time; the moved running job resumes from the kept frame.
+        fx.mac.release(checking.id)
+        #expect(await waitUntil { fx.mac.isActive(running.id) })
+        #expect(FileManager.default.fileExists(atPath: keptFrame.path))
+        #expect(fx.mac.request(running.id)?.job.completedFrames == 1)
+        fx.mac.release(running.id)
+        #expect(await waitUntil { fx.mac.isActive(paused.id) })
+        fx.mac.release(paused.id)
+        #expect(await waitUntil { await fx.status(paused.id) == .completed })
+        #expect(await fx.status(running.id) == .completed)
+        #expect(fx.mac.started == [checking.id, running.id, paused.id])
+        #expect(pc.started == [running.id, paused.id])
+
+        // A job that finished on the render PC can't be moved; one already on this Mac is left as it is.
+        let finishedOnPC = await fx.enqueue(fx.job("sh040", .preview, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(finishedOnPC.id) })
+        pc.release(finishedOnPC.id)
+        #expect(await waitUntil { await fx.status(finishedOnPC.id) == .completed })
+        await #expect(throws: RenderQueueError.self) {
+            _ = try await fx.queue.moveToThisMac(id: finishedOnPC.id)
+        }
+        let alreadyHere = try await fx.queue.moveToThisMac(id: running.id)
+        #expect(alreadyHere.status == .completed)
+        #expect(alreadyHere.notice == "Moved to this Mac.")
+    }
+
+    @Test("Quitting lets go of the render PC job and keeps its remote id; Mac jobs pause as before")
+    func quitDetachesPCJobAndKeepsRemoteId() async throws {
+        let fx = try LaneFixture.make("quit")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+        let store = FilmStore(paths: fx.paths)
+
+        let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .final, on: .thisMac))
+        let pcJob = jobs[0], macJob = jobs[1]
+        #expect(await waitUntil { pc.isActive(pcJob.id) && fx.mac.isActive(macJob.id) })
+        pc.request(pcJob.id)?.onRemoteJob?("flamenco-7", 1)
+        #expect(await waitUntil { store.loadJobs().first { $0.id == pcJob.id }?.remoteJobId == "flamenco-7" })
+
+        await fx.queue.stop()
+        #expect(await waitUntil {
+            let pcLane = await fx.queue.runningJobId(in: .renderPC)
+            let macLane = await fx.queue.runningJobId(in: .thisMac)
+            return pcLane == nil && macLane == nil
+        })
+        #expect(await waitUntil { pc.detached == [pcJob.id] })
+        #expect(await waitUntil { fx.mac.terminated == [macJob.id] })
+        #expect(pc.terminated.isEmpty)
+
+        let inMemory = try #require(await fx.queue.getJob(id: pcJob.id))
+        #expect(inMemory.status == .running)
+        let onDisk = store.loadJobs()
+        let savedPC = try #require(onDisk.first { $0.id == pcJob.id })
+        #expect(savedPC.status == .running)
+        #expect(savedPC.remoteJobId == "flamenco-7")
+        #expect(onDisk.first { $0.id == macJob.id }?.status == .paused)
+
+        // Next launch: back to queued, still holding the remote id so it can re-attach.
+        let relaunched = RenderQueue(paths: fx.paths, executor: GatedExecutor(), remoteExecutor: GatedExecutor())
+        let reloaded = await relaunched.loadPersistedJobs(startProcessing: false)
+        let reloadedPC = try #require(reloaded.first { $0.id == pcJob.id })
+        #expect(reloadedPC.status == .queued)
+        #expect(reloadedPC.remoteJobId == "flamenco-7")
+        #expect(reloadedPC.target == .renderPC)
+    }
+
+    @Test("Stage, remote job id and notice from the executor reach the job")
+    func stageAndRemoteIdReachTheJob() async throws {
+        let fx = try LaneFixture.make("stage")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+        let store = FilmStore(paths: fx.paths)
+
+        let job = await fx.enqueue(fx.job("sh010", .final, on: .renderPC))[0]
+        #expect(await waitUntil { pc.isActive(job.id) })
+        let request = try #require(pc.request(job.id))
+
+        request.onStage?("Sending scene 45%")
+        request.onRemoteJob?("flamenco-9", 2)
+        request.onNotice?("Render PC is busy with another render.")
+        #expect(await waitUntil {
+            let current = await fx.queue.getJob(id: job.id)
+            return current?.stage == "Sending scene 45%" && current?.remoteJobId == "flamenco-9" &&
+                current?.remoteAttempt == 2 && current?.notice == "Render PC is busy with another render."
+        })
+        // Broadcast to the app, and the remote id is saved in jobs.json.
+        #expect(await waitUntil { await fx.broadcasts.lastJobs.first { $0.id == job.id }?.stage == "Sending scene 45%" })
+        let saved = try #require(store.loadJobs().first { $0.id == job.id })
+        #expect(saved.remoteJobId == "flamenco-9")
+        #expect(saved.remoteAttempt == 2)
+
+        // nil clears.
+        request.onRemoteJob?(nil, 3)
+        request.onStage?(nil)
+        #expect(await waitUntil {
+            let current = await fx.queue.getJob(id: job.id)
+            return current?.remoteJobId == nil && current?.remoteAttempt == 3 && current?.stage == nil
+        })
+
+        pc.release(job.id)
+        #expect(await waitUntil { await fx.status(job.id) == .completed })
+    }
+
+    @Test("Pause and cancel act on their own lane only")
+    func pauseAndCancelWorkPerLane() async throws {
+        let fx = try LaneFixture.make("pause-cancel")
+        defer { Task { await fx.cleanup() } }
+        let pc = try #require(fx.pc)
+
+        let jobs = await fx.enqueue(fx.job("sh010", .final, on: .renderPC), fx.job("sh020", .final, on: .thisMac))
+        let pcJob = jobs[0], macJob = jobs[1]
+        #expect(await waitUntil { pc.isActive(pcJob.id) && fx.mac.isActive(macJob.id) })
+
+        let paused = try await fx.queue.pauseJob(id: pcJob.id)
+        #expect(paused.status == .paused)
+        #expect(await waitUntil { pc.terminated == [pcJob.id] })
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+        #expect(await fx.status(pcJob.id) == .paused)
+        #expect(fx.mac.terminated.isEmpty)
+        #expect(fx.mac.isActive(macJob.id))
+        #expect(await fx.status(macJob.id) == .running)
+
+        let cancelled = try await fx.queue.cancelJob(id: macJob.id)
+        #expect(cancelled.status == .cancelled)
+        #expect(await waitUntil { fx.mac.terminated == [macJob.id] })
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .thisMac) == nil })
+        #expect(await fx.status(macJob.id) == .cancelled)
+        #expect(await fx.status(pcJob.id) == .paused)
+
+        // pauseRunningFinal finds the running final in whichever lane holds it.
+        _ = try await fx.queue.resumeJob(id: pcJob.id)
+        #expect(await waitUntil { pc.started.filter { $0 == pcJob.id }.count == 2 && pc.isActive(pcJob.id) })
+        let pausedAgain = try await fx.queue.pauseRunningFinal()
+        #expect(pausedAgain.id == pcJob.id)
+        #expect(await waitUntil { await fx.queue.runningJobId(in: .renderPC) == nil })
+
+        _ = try await fx.queue.resumeJob(id: pcJob.id)
+        #expect(await waitUntil { pc.started.filter { $0 == pcJob.id }.count == 3 && pc.isActive(pcJob.id) })
+        pc.release(pcJob.id)
+        #expect(await waitUntil { await fx.status(pcJob.id) == .completed })
+        #expect(fx.mac.started == [macJob.id])
+    }
+}
