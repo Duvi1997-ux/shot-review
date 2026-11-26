@@ -39,11 +39,9 @@ Nothing is pushed or merged. Working tree clean except the earlier chat's untrac
   The previous app is in the Trash as "Shot Review (before render PC 20261126-080550)".
 
 **In flight when this was written (results may not have been read)**
-1. Scoped re-review of the finish fix wave (range `108e1b0..bbb3cd2`). Its verdict went to the old chat as a
-   message. If you don't have it, run it again: one reviewer on the most capable model, inputs
-   `finish-fix-list.md`, `finish-fix-report.md`, and a fresh
-   `scripts/review-package <plan> 108e1b0 bbb3cd2`; ask for ADDRESSED / NOT ADDRESSED per item A1–A10, B1–B18 and new
-   breakage. The settled rules it must protect are listed under Gotchas.
+1. Scoped re-review of the finish fix wave (range `108e1b0..bbb3cd2`): **arrived, clean.** All 28 items
+   addressed, nothing Critical or Important, settled rules intact. Its four minor notes are in the ledger
+   ("Finish fix wave re-review"); nothing to re-run.
 2. Visual check + live test of the fixed build on the PC → `task-10g-report.md` in the workspace (screenshots in
    the old chat's scratchpad `task10g/`). Read its "Findings" table first.
 
@@ -318,4 +316,8 @@ Note for later: copy tail after `completed` varies 3–13 s between runs (macOS 
 Finish fix wave: implementer DONE_WITH_CONCERNS, 13 commits 108e1b0..bbb3cd2 (A1–A10, B1–B18 reported fixed; 372 Swift tests x3; node harness for both job scripts). Not run by the fixer: build/e2e/mcp, UI on screen, the Windows installer. Re-send to PC: shotreview_render.js, install-shotreview-jobs.ps1, Install Shot Review Jobs.cmd. Sent to scoped re-review (opus); controller builds and runs e2e/mcp.
 Finish fix wave gates (controller, signed rebuild of bbb3cd2): release build signed TeamIdentifier QGTP7A46YH, codesign verify OK, test_e2e PASS, test_mcp PASS, 29 Python tests OK, 372 Swift tests PASS. Verified on the real Manager: GET /api/v3/jobs returns settings.blendfile as submitted (`{jobs}/…`), so B4/A8 assumptions hold.
 IN FLIGHT when the hand-off was written (2026-11-26 ~10:40, usage limit near): (1) scoped re-review of the finish fix wave, agent a48332b595e5bbfee (opus), diff review-108e1b0..bbb3cd2.diff — its verdict comes back as a message to the old chat, NOT a file; if lost, re-dispatch it (prompt = "Re-review the finish fixes", inputs listed in finish-fix-list.md / finish-fix-report.md). (2) visual check + live test of the fixed build, agent ad2f3c6ff530382e9 (sonnet) → writes task-10g-report.md in this folder (screenshots under scratchpad/task10g).
+Finish fix wave re-review (opus, head bbb3cd2) ARRIVED after the hand-off was written: A1–A10 and B1–B18 all ADDRESSED; no Critical, no Important; tests re-pinned, not weakened; settled rules intact. Minor (can wait): (1) pack helper error "Render PC asked for files that aren't part of this scene: <paths from the Manager>" still reaches errorMessage (Tools/pack_for_render_pc.py:573 → RenderPCPacker.swift:126) — print paths to the log, raise a fixed sentence; (2) "Can't reach the render PC." as a job error has no next step, and an unreadable answer shows "The render PC sent an error (200)."; (3) a job of ours whose id was never saved and whose blendfile isn't listed is left alone — the PC renders it in full ahead of the new attempt and its job/checkout/folder stay; (4) visual: status dot baseline in Settings; the stacked button row may overflow at narrow widths (see task-10g-report.md).
+To verify on the first real render after the PC gets the tightened script: Flamenco hands the job script `{jobs}` UNEXPANDED (expected; if a two-way variable is ever added on the PC, the script would refuse every render with a 4xx).
+Note: the installed ~/.claude/skills/shot-review/SKILL.md comes from another branch (voice notes, no render-PC section); the new guardrail reaches Claude only once the skill copies are merged and reinstalled.
+STILL IN FLIGHT: visual check + live test (agent ad2f3c6ff530382e9) → task-10g-report.md.
 ````
