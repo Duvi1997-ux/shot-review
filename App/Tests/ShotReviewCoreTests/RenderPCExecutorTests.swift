@@ -267,7 +267,6 @@ private struct PCFixture {
     ) -> FlamencoRenderExecutor {
         let fake = self.fake
         return FlamencoRenderExecutor(
-            makeClient: { _ in fake },
             packer: packer,
             checker: RenderPCChecker(makeClient: { _ in fake }, mounter: mounter),
             pollInterval: pollInterval,
@@ -2386,5 +2385,28 @@ struct RenderPCExecutorTests {
         g.fake.jobPoll = { _ in throw FlamencoError.notFound }
         #expect(await failure { try await g.run(g.request(.final, remoteJobId: "job-5", remoteAttempt: 1)) }
             == RenderQueueError.remoteCancelled.localizedDescription)
+    }
+
+    // A9: one sequence for "cancel if live, delete, clean the folder".
+    @Test func retireCancelsDeletesAndCleansOrSaysWhatStoppedIt() async throws {
+        let cleanup = FlamencoRenderExecutor.RetireCleanup(folder: "x-1", rendersRoot: "D:/Flamenco/renders", metadata: [:])
+        let fake = FakeFlamenco()
+        #expect(await FlamencoRenderExecutor.retire(
+            jobs: [("a", true), ("b", false)], cleanup: cleanup, client: fake, timeout: .seconds(2)) == .done)
+        #expect(fake.statusChanges.map(\.jobId) == ["a"])
+        #expect(fake.deleted == ["a", "b"])
+        #expect(fake.submissions.map { $0.settings["folder"] } == [.string("x-1")])
+
+        let offline = FakeFlamenco()
+        offline.setStatusError = FlamencoError.unreachable("Render PC not reachable.")
+        #expect(await FlamencoRenderExecutor.retire(
+            jobs: [("a", true)], cleanup: cleanup, client: offline, timeout: .seconds(2)) == .unreachable)
+        #expect(offline.deleted.isEmpty && offline.submissions.isEmpty)
+
+        let badRoot = FakeFlamenco()
+        let unusable = FlamencoRenderExecutor.RetireCleanup(folder: "x-1", rendersRoot: "D:/a;b", metadata: [:])
+        #expect(await FlamencoRenderExecutor.retire(
+            jobs: [("a", false)], cleanup: unusable, client: badRoot, timeout: .seconds(2)) == .unusableRoot)
+        #expect(badRoot.deleted == ["a"] && badRoot.submissions.isEmpty)
     }
 }

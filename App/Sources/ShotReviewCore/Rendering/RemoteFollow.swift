@@ -355,31 +355,22 @@ final class RemoteFollow {
             }
         }
         let remoteId = self.remoteId
-        // Nothing may be left on the shared PC for good: what got no answer is saved and sent later.
-        var unanswered = false
-        let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: remoteId) }
-        if case .value = delete {} else {
-            log.append("[shotreview] Couldn't delete render PC job \(remoteId): \(delete)")
-            unanswered = FlamencoRenderExecutor.isUnreachable(delete)
-        }
-
         let folder = FlamencoRenderExecutor.folderName(request: request, attempt: attempt)
         let rendersRoot = FlamencoRenderExecutor.rendersRoot(request.settings.renderPC)
-        if removeFrames, let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-            folder: folder,
-            rendersRoot: rendersRoot,
-            metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt)
-        ) {
-            let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
-            if case .value = submit {} else {
-                log.append("[shotreview] Couldn't clean up \(folder) on the render PC: \(submit)")
-                unanswered = unanswered || FlamencoRenderExecutor.isUnreachable(submit)
-            }
-        }
-        if removeFrames, !RenderPCSettings.isValidRendersRoot(rendersRoot) {
+        let log = self.log
+        let result = await FlamencoRenderExecutor.retire(
+            jobs: [(remoteId, false)],
+            cleanup: removeFrames
+                ? .init(folder: folder, rendersRoot: rendersRoot, metadata: FlamencoRenderExecutor.metadata(request, attempt: attempt))
+                : nil,
+            client: client, timeout: timeout,
+            problem: { log.append("[shotreview] \($0)") }
+        )
+        if result == .unusableRoot {
             log.append("[shotreview] The renders folder setting isn't a plain drive path, so \(folder) wasn't removed from the render PC.")
         }
-        if unanswered {
+        // Nothing may be left on the shared PC for good: what got no answer is saved and sent later.
+        if result == .unreachable {
             executor.pendingCancels.add(PendingCancel(
                 jobId: remoteId, shotreviewJob: FlamencoRenderExecutor.jobUUID(request), attempt: attempt,
                 rendersRoot: rendersRoot, cleanFolder: removeFrames

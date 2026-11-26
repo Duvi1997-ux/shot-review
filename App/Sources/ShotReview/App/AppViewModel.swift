@@ -100,7 +100,6 @@ final class AppViewModel {
         let makeClient: @Sendable (URL) -> any FlamencoAPI = { FlamencoClient(baseURL: $0) }
         let checker = RenderPCChecker(makeClient: makeClient, mounter: NetFSShareMounter())
         let remote = FlamencoRenderExecutor(
-            makeClient: makeClient,
             packer: BlenderPackRunner(),
             checker: checker
         )

@@ -34,8 +34,8 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     let truncatedNameBackoff: Duration
     private let logger: RotatingLogger
 
+    /// Clients come from `checker.client(for:)`, so the check and the render use the same address rules.
     public init(
-        makeClient: @escaping @Sendable (URL) -> any FlamencoAPI,
         packer: any RenderPCPacking,
         checker: RenderPCChecker,
         pollInterval: Duration = .seconds(2),
@@ -49,8 +49,6 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         failedNameBackoff: Duration = .seconds(30),
         truncatedNameBackoff: Duration = .seconds(5)
     ) {
-        // `makeClient` stays in the pinned initializer, but clients come from `checker.client(for:)` so the
-        // check and the render use the same address rules; callers pass the same factory to both.
         self.packer = packer
         self.checker = checker
         self.pollInterval = pollInterval
@@ -147,31 +145,16 @@ public struct FlamencoRenderExecutor: RenderExecutor {
         }
         var gone = false
         if case .failure(FlamencoError.notFound) = read { gone = true }
-        if !gone {
-            let cancel = await RenderPCAsync.race(timeout: listTimeout) {
-                try await client.setStatus(jobId: id, status: "cancel-requested", reason: Self.stopReason)
-            }
-            if Self.isUnreachable(cancel) {
-                saveForLater()
-                return
-            }
-            if case .value = cancel {} else { logger.log("Couldn't cancel render PC job \(id): \(cancel)", category: "render") }
-            let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: id) }
-            if Self.isUnreachable(delete) {
-                saveForLater()
-                return
-            }
-            if case .value = delete {} else { logger.log("Couldn't delete render PC job \(id): \(delete)", category: "render") }
-        }
-        guard let owner,
-              let cleanup = Self.cleanupSubmission(
-                  folder: "\(owner.job)-\(owner.attempt)",
-                  rendersRoot: root,
-                  metadata: ["submitter": Self.submitter, "shotreview_job": owner.job, "attempt": String(owner.attempt)]
-              )
-        else { return }
-        let submit = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
-        if Self.isUnreachable(submit) { saveForLater() }
+        let result = await Self.retire(
+            jobs: gone ? [] : [(id, true)],
+            cleanup: owner.map {
+                RetireCleanup(folder: "\($0.job)-\($0.attempt)", rendersRoot: root,
+                              metadata: Self.cleanupMetadata(shotreviewJob: $0.job, attempt: $0.attempt))
+            },
+            client: client, timeout: listTimeout,
+            problem: { logger.log($0, category: "render") }
+        )
+        if result == .unreachable { saveForLater() }
     }
 
     public func execute(
@@ -455,22 +438,16 @@ public struct FlamencoRenderExecutor: RenderExecutor {
     private func removeEarlier(
         _ job: FlamencoJob, attempt: Int?, request: RenderExecutionRequest, client: any FlamencoAPI, log: JobLogFile
     ) async -> Bool {
-        if Self.liveStatuses.contains(job.status) {
-            let cancel = await RenderPCAsync.race(timeout: listTimeout) {
-                try await client.setStatus(jobId: job.id, status: "cancel-requested", reason: Self.stopReason)
-            }
-            if Self.isUnreachable(cancel) { return false }
-        }
-        let delete = await RenderPCAsync.race(timeout: listTimeout) { try await client.deleteJob(id: job.id) }
-        if Self.isUnreachable(delete) { return false }
-        if let attempt,
-           let cleanup = Self.cleanupSubmission(
-               folder: Self.folderName(request: request, attempt: attempt),
-               rendersRoot: Self.rendersRoot(request.settings.renderPC),
-               metadata: Self.metadata(request, attempt: attempt)
-           ) {
-            _ = await RenderPCAsync.race(timeout: listTimeout) { try await client.submit(cleanup) }
-        }
+        let result = await Self.retire(
+            jobs: [(job.id, Self.liveStatuses.contains(job.status))],
+            cleanup: attempt.map {
+                RetireCleanup(folder: Self.folderName(request: request, attempt: $0),
+                              rendersRoot: Self.rendersRoot(request.settings.renderPC),
+                              metadata: Self.metadata(request, attempt: $0))
+            },
+            client: client, timeout: listTimeout
+        )
+        if result == .unreachable { return false }
         log.append("[shotreview] Removed earlier render PC job \(job.id) (\(job.status)).")
         return true
     }
@@ -547,6 +524,62 @@ public struct FlamencoRenderExecutor: RenderExecutor {
             metadata: metadata,
             shamanCheckoutId: nil
         )
+    }
+
+    /// The metadata of a cleanup job named only by its Shot Review job and attempt.
+    static func cleanupMetadata(shotreviewJob: String, attempt: Int) -> [String: String] {
+        ["submitter": submitter, "shotreview_job": shotreviewJob, "attempt": String(attempt)]
+    }
+
+    /// What `retire` got done on the PC.
+    enum RetireResult: Equatable, Sendable {
+        /// Every job was cancelled (when live) and deleted, and the folder cleanup was sent (or not asked for).
+        case done
+        /// A step got no answer (a timeout, or no connection): the caller keeps the stop and sends it later.
+        case unreachable
+        /// The jobs are settled, but the frames folder can't be cleaned: the renders root isn't a plain drive path.
+        case unusableRoot
+    }
+
+    /// The frames folder `retire` asks the PC to delete.
+    struct RetireCleanup: Sendable {
+        let folder: String
+        let rendersRoot: String
+        let metadata: [String: String]
+    }
+
+    /// The one "nothing may be left on the shared PC" sequence: for each job, ask to cancel it when it is
+    /// live, then delete it; then send the frames-folder cleanup (when `cleanup` is given). It stops at the
+    /// first step that gets no answer. Any other outcome (a 404, a refusal) is an answer; it goes to `problem`
+    /// for the log.
+    static func retire(
+        jobs: [(id: String, live: Bool)],
+        cleanup: RetireCleanup?,
+        client: any FlamencoAPI,
+        timeout: Duration,
+        problem: (String) -> Void = { _ in }
+    ) async -> RetireResult {
+        for job in jobs {
+            let id = job.id
+            if job.live {
+                let cancel = await RenderPCAsync.race(timeout: timeout) {
+                    try await client.setStatus(jobId: id, status: "cancel-requested", reason: stopReason)
+                }
+                if isUnreachable(cancel) { return .unreachable }
+                if case .value = cancel {} else { problem("Couldn't cancel render PC job \(id): \(cancel)") }
+            }
+            let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: id) }
+            if isUnreachable(delete) { return .unreachable }
+            if case .value = delete {} else { problem("Couldn't delete render PC job \(id): \(delete)") }
+        }
+        guard let cleanup else { return .done }
+        guard let submission = cleanupSubmission(
+            folder: cleanup.folder, rendersRoot: cleanup.rendersRoot, metadata: cleanup.metadata
+        ) else { return .unusableRoot }
+        let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(submission) }
+        if isUnreachable(submit) { return .unreachable }
+        if case .value = submit {} else { problem("Couldn't clean up \(cleanup.folder) on the render PC: \(submit)") }
+        return .done
     }
 
     static func isFinishedCleanupOfOurs(_ job: FlamencoJob) -> Bool {

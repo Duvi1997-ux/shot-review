@@ -228,25 +228,20 @@ struct PendingCancelStore: Sendable {
                 return Date().timeIntervalSince(entry.recordedAt) > watchLifetime ? .expired : .keep
             }
         }
-        for job in jobs {
-            if job.live {
-                let cancel = await RenderPCAsync.race(timeout: timeout) {
-                    try await client.setStatus(jobId: job.id, status: "cancel-requested", reason: FlamencoRenderExecutor.stopReason)
-                }
-                if FlamencoRenderExecutor.isUnreachable(cancel) { return .keep }  // a 404 or a refusal is an answer
-            }
-            let delete = await RenderPCAsync.race(timeout: timeout) { try await client.deleteJob(id: job.id) }
-            if FlamencoRenderExecutor.isUnreachable(delete) { return .keep }
+        // A 404 or a refusal is an answer. The folder is kept when it holds the only copy of frames that
+        // never reached the Mac.
+        let result = await FlamencoRenderExecutor.retire(
+            jobs: jobs,
+            cleanup: entry.cleanFolder
+                ? .init(folder: entry.folder, rendersRoot: entry.rendersRoot,
+                        metadata: FlamencoRenderExecutor.cleanupMetadata(shotreviewJob: entry.shotreviewJob, attempt: entry.attempt))
+                : nil,
+            client: client, timeout: timeout
+        )
+        switch result {
+        case .done: return .done
+        case .unreachable: return .keep
+        case .unusableRoot: return .unusableRoot
         }
-        // The folder holds the only copy of frames that never reached the Mac: keep it.
-        guard entry.cleanFolder else { return .done }
-        guard let cleanup = FlamencoRenderExecutor.cleanupSubmission(
-            folder: entry.folder,
-            rendersRoot: entry.rendersRoot,
-            metadata: ["submitter": FlamencoRenderExecutor.submitter, "shotreview_job": entry.shotreviewJob,
-                       "attempt": String(entry.attempt)]
-        ) else { return .unusableRoot }
-        let submit = await RenderPCAsync.race(timeout: timeout) { try await client.submit(cleanup) }
-        return FlamencoRenderExecutor.isUnreachable(submit) ? .keep : .done
     }
 }

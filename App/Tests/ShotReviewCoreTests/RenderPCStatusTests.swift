@@ -134,14 +134,14 @@ struct RenderPCStatusTests {
     @Test func busyBlocksPreviewsNotFinals() async {
         let fake = healthyPC()
         fake.jobList = [FlamencoJob(id: "theirs", name: "y", status: "active", type: "simple-blender-render")]
-        let executor = FlamencoRenderExecutor(makeClient: { _ in fake }, packer: FakePacker(), checker: checker(fake))
+        let executor = FlamencoRenderExecutor(packer: FakePacker(), checker: checker(fake))
         #expect(await executor.availability(kind: .final, settings: AppSettings()) == .available)
         #expect(await executor.availability(kind: .preview, settings: AppSettings())
             == .unavailable(notice: "Render PC is busy with another render. Rendering on this Mac."))
 
         let asleep = healthyPC()
         asleep.workerList = []
-        let sleepy = FlamencoRenderExecutor(makeClient: { _ in asleep }, packer: FakePacker(), checker: checker(asleep))
+        let sleepy = FlamencoRenderExecutor(packer: FakePacker(), checker: checker(asleep))
         #expect(await sleepy.availability(kind: .final, settings: AppSettings())
             == .unavailable(notice: "The render PC's worker isn't running. Rendering on this Mac."))
     }
