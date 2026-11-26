@@ -163,17 +163,32 @@ public struct PatchSettingsRequest: Codable, Equatable, Sendable {
     public var defaultPreviewSettings: PreviewSettings?
     public var previewPriority: RenderPriority?
     public var finalPriority: RenderPriority?
+    public var previewTarget: RenderTarget?
+    public var finalTarget: RenderTarget?
+    public var renderPCAddress: String?
+    public var renderPCSharePath: String?
+    public var renderPCRendersRoot: String?
 
     public init(
         blenderPath: String? = nil,
         defaultPreviewSettings: PreviewSettings? = nil,
         previewPriority: RenderPriority? = nil,
-        finalPriority: RenderPriority? = nil
+        finalPriority: RenderPriority? = nil,
+        previewTarget: RenderTarget? = nil,
+        finalTarget: RenderTarget? = nil,
+        renderPCAddress: String? = nil,
+        renderPCSharePath: String? = nil,
+        renderPCRendersRoot: String? = nil
     ) {
         self.blenderPath = blenderPath
         self.defaultPreviewSettings = defaultPreviewSettings
         self.previewPriority = previewPriority
         self.finalPriority = finalPriority
+        self.previewTarget = previewTarget
+        self.finalTarget = finalTarget
+        self.renderPCAddress = renderPCAddress
+        self.renderPCSharePath = renderPCSharePath
+        self.renderPCRendersRoot = renderPCRendersRoot
     }
 }
 
@@ -242,6 +257,7 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
     case invalidBlendPath(String)
     case invalidSplitFrame(Int, Int, Int)
     case validationError(String)
+    case invalidSettings(String)
     case bridgeUnavailable(String)
 
     public var errorDescription: String? {
@@ -263,6 +279,8 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
         case .invalidSplitFrame(let frame, let start, let end):
             "Split frame \(frame) must be strictly greater than \(start) and less than or equal to \(end)."
         case .validationError(let message):
+            message
+        case .invalidSettings(let message):
             message
         case .bridgeUnavailable(let message):
             message
@@ -2762,6 +2780,14 @@ public actor HubService {
     }
 
     public func updateSettings(_ patch: PatchSettingsRequest) throws -> AppSettings {
+        // Validate first so a bad address leaves every other field in the patch unapplied.
+        var renderPCAddress: String?
+        if let raw = patch.renderPCAddress {
+            guard let address = RenderPCSettings.normalizedAddress(raw) else {
+                throw HubServiceError.invalidSettings("Enter the render PC's address like http://render-pc:8080.")
+            }
+            renderPCAddress = address
+        }
         if let blenderPath = patch.blenderPath, !blenderPath.isEmpty {
             settings.blenderPath = blenderPath
         }
@@ -2773,6 +2799,21 @@ public actor HubService {
         }
         if let finalPriority = patch.finalPriority {
             settings.finalPriority = finalPriority
+        }
+        if let previewTarget = patch.previewTarget {
+            settings.previewTarget = previewTarget
+        }
+        if let finalTarget = patch.finalTarget {
+            settings.finalTarget = finalTarget
+        }
+        if let renderPCAddress {
+            settings.renderPC.address = renderPCAddress
+        }
+        if let sharePath = patch.renderPCSharePath {
+            settings.renderPC.sharePath = sharePath
+        }
+        if let rendersRoot = patch.renderPCRendersRoot {
+            settings.renderPC.rendersRoot = rendersRoot
         }
         try store.saveSettings(settings)
         broadcast(.settingsChanged(settings))
@@ -3901,7 +3942,7 @@ public actor HubService {
             switch error {
             case .filmNotFound, .filmIdentifierNotFound, .shotNotFound, .shotIdentifierNotFound, .noteNotFound, .questionNotFound:
                 return .error(status: 404, message: error.localizedDescription)
-            case .invalidBlendPath, .invalidSplitFrame, .validationError:
+            case .invalidBlendPath, .invalidSplitFrame, .validationError, .invalidSettings:
                 return .error(status: 400, message: error.localizedDescription)
             case .bridgeUnavailable:
                 return .error(status: 503, message: error.localizedDescription)

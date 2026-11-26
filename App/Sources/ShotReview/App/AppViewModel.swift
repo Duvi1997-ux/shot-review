@@ -1135,6 +1135,21 @@ final class AppViewModel {
         if let finalPriority = patch.finalPriority {
             updated.finalPriority = finalPriority
         }
+        if let previewTarget = patch.previewTarget {
+            updated.previewTarget = previewTarget
+        }
+        if let finalTarget = patch.finalTarget {
+            updated.finalTarget = finalTarget
+        }
+        if let address = patch.renderPCAddress.flatMap(RenderPCSettings.normalizedAddress) {
+            updated.renderPC.address = address
+        }
+        if let sharePath = patch.renderPCSharePath {
+            updated.renderPC.sharePath = sharePath
+        }
+        if let rendersRoot = patch.renderPCRendersRoot {
+            updated.renderPC.rendersRoot = rendersRoot
+        }
         return updated
     }
 
