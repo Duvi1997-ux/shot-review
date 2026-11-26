@@ -1,0 +1,735 @@
+import Foundation
+import os
+@testable import ShotReviewCore
+import Testing
+
+// The render PC executor: pack, submit, copy frames back, stop, re-attach, reconnect (Task 7).
+
+// MARK: - Test doubles
+
+/// A Flamenco Manager with scripted answers and a call log. Configure it before handing it out.
+final class FakeFlamenco: FlamencoAPI, @unchecked Sendable {
+    struct StatusChange: Equatable { let jobId, status, reason: String }
+
+    // Checker answers.
+    var versionError: (any Error)?
+    var hangVersion = false
+    var workerList: [FlamencoWorker] = []
+    var types: [FlamencoJobType] = []
+    var shaman = true
+    var jobList: [FlamencoJob] = []
+    // Executor answers; `jobPoll` gets the 1-based number of the `job(id:)` call.
+    var jobPoll: @Sendable (Int) throws -> String = { _ in "completed" }
+    var taskList: @Sendable (Int) -> [FlamencoTask] = { _ in [FlamencoTask(id: "t1", name: "render", status: "active")] }
+    var logText: @Sendable (Int) -> String = { _ in "" }
+    var setStatusError: (any Error)?
+
+    private let lock = NSLock()
+    private var log: [String] = []
+    private var submitted: [FlamencoSubmission] = []
+    private var changes: [StatusChange] = []
+    private var deletedIds: [String] = []
+    private var polls = 0
+
+    var calls: [String] { lock.withLock { log } }
+    var submissions: [FlamencoSubmission] { lock.withLock { submitted } }
+    var statusChanges: [StatusChange] { lock.withLock { changes } }
+    var deleted: [String] { lock.withLock { deletedIds } }
+    var jobPolls: Int { lock.withLock { polls } }
+
+    private func record(_ call: String) { lock.withLock { log.append(call) } }
+
+    func version() async throws -> String {
+        record("version")
+        if hangVersion { try await Task.sleep(for: .seconds(3600)) }
+        if let versionError { throw versionError }
+        return "3.9.3"
+    }
+    func workers() async throws -> [FlamencoWorker] { record("workers"); return workerList }
+    func jobTypes() async throws -> [FlamencoJobType] { record("jobTypes"); return types }
+    func shamanEnabled() async throws -> Bool { record("shamanEnabled"); return shaman }
+    func jobs() async throws -> [FlamencoJob] { record("jobs"); return jobList }
+
+    func submit(_ job: FlamencoSubmission) async throws -> FlamencoJob {
+        let id: String = lock.withLock {
+            log.append("submit \(job.type)")
+            submitted.append(job)
+            return job.type == "shotreview-cleanup" ? "cleanup-\(submitted.count)" : "job-\(submitted.count)"
+        }
+        return FlamencoJob(id: id, name: job.name, status: "queued", type: job.type, metadata: job.metadata)
+    }
+
+    func job(id: String) async throws -> FlamencoJob {
+        let n: Int = lock.withLock {
+            log.append("job \(id)")
+            polls += 1
+            return polls
+        }
+        return FlamencoJob(id: id, name: "x", status: try jobPoll(n), type: "shotreview-render")
+    }
+
+    func tasks(jobId: String) async throws -> [FlamencoTask] {
+        record("tasks \(jobId)")
+        return taskList(jobPolls)
+    }
+
+    func logTail(taskId: String) async throws -> String {
+        record("logTail \(taskId)")
+        return logText(jobPolls)
+    }
+
+    func setStatus(jobId: String, status: String, reason: String) async throws {
+        lock.withLock {
+            log.append("setStatus \(jobId) \(status)")
+            changes.append(StatusChange(jobId: jobId, status: status, reason: reason))
+        }
+        if let setStatusError { throw setStatusError }
+    }
+
+    func deleteJob(id: String) async throws {
+        lock.withLock {
+            log.append("delete \(id)")
+            deletedIds.append(id)
+        }
+    }
+}
+
+private final class FakePackProcess: RenderRunningProcess, @unchecked Sendable {
+    private let stopped = AsyncStream<Void>.makeStream()
+    func terminate() { stopped.continuation.yield(); stopped.continuation.finish() }
+    func waitUntilTerminated() async { for await _ in stopped.stream { return } }
+}
+
+/// Packs instantly (or waits to be terminated), reporting scripted progress.
+final class FakePacker: RenderPCPacking, @unchecked Sendable {
+    var result = PackResult(checkoutPath: "shotreview/abc-x1", blendInCheckout: "Film/TestFilm.blend", missingFiles: [])
+    var error: (any Error)?
+    var waitForTerminate = false
+    private let lock = NSLock()
+    private var seen: [PackRequest] = []
+    private var configText: String?
+
+    var requests: [PackRequest] { lock.withLock { seen } }
+    var sentConfig: String? { lock.withLock { configText } }
+
+    func pack(
+        _ request: PackRequest,
+        onStarted: @escaping @Sendable (any RenderRunningProcess) -> Void,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> PackResult {
+        let config = request.extras.first { $0.inCheckout == "_shotreview/config.json" }
+            .flatMap { try? String(contentsOf: $0.local, encoding: .utf8) }
+        lock.withLock {
+            seen.append(request)
+            configText = config
+        }
+        let process = FakePackProcess()
+        onStarted(process)
+        if waitForTerminate {
+            await process.waitUntilTerminated()
+            throw RenderQueueError.uploadInterrupted
+        }
+        for done: Int64 in [0, 50, 100] { onProgress(done, 100) }
+        if let error { throw error }
+        return result
+    }
+}
+
+/// A share whose listing hangs until the test lets it go (the network dropped mid-listing).
+private final class HangingShare: RenderPCShareAccess, @unchecked Sendable {
+    private let gate = DispatchSemaphore(value: 0)
+    func listPNGs(in folder: URL, shareRoot: URL) throws -> [String: Int64] {
+        gate.wait()
+        return [:]
+    }
+    func copy(_ source: URL, to destination: URL) throws {}
+    func release() { for _ in 0..<16 { gate.signal() } }
+}
+
+private final class Recorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _stages: [String?] = []
+    private var _notices: [String] = []
+    private var _remoteJobs: [String] = []
+    private var _lines: [String] = []
+    private var _handle: (any RenderRunningProcess)?
+
+    var stages: [String?] { lock.withLock { _stages } }
+    var notices: [String] { lock.withLock { _notices } }
+    var remoteJobs: [String] { lock.withLock { _remoteJobs } }
+    var lines: [String] { lock.withLock { _lines } }
+    var handle: (any RenderRunningProcess)? { lock.withLock { _handle } }
+
+    func stage(_ s: String?) { lock.withLock { _stages.append(s) } }
+    func notice(_ s: String) { lock.withLock { _notices.append(s) } }
+    func remoteJob(_ id: String?, _ attempt: Int) { lock.withLock { _remoteJobs.append("\(id ?? "nil")@\(attempt)") } }
+    func line(_ s: String) { lock.withLock { _lines.append(s) } }
+    func started(_ p: any RenderRunningProcess) { lock.withLock { _handle = p } }
+
+    var savedLines: [String] { lines.filter { $0.hasPrefix("Saved:") } }
+}
+
+// MARK: - Fixture
+
+private struct PCFixture {
+    let root: URL
+    let share: URL
+    let localDir: URL
+    let film: Film
+    let shot: Shot
+    let jobId = UUID()
+    let fake = FakeFlamenco()
+    let packer = FakePacker()
+    let recorder = Recorder()
+
+    init(frames: ClosedRange<Int> = 1...3, addons: Bool = false) throws {
+        let fm = FileManager.default
+        root = fm.temporaryDirectory.appendingPathComponent("shotreview-pc-\(UUID().uuidString)", isDirectory: true)
+        share = root.appendingPathComponent("Share", isDirectory: true)
+        localDir = root.appendingPathComponent("Frames", isDirectory: true)
+        let filmDir = root.appendingPathComponent("Film", isDirectory: true)
+        try fm.createDirectory(at: share, withIntermediateDirectories: true)
+        try fm.createDirectory(at: filmDir, withIntermediateDirectories: true)
+        shot = Shot(name: "sh010", order: 1, blendFile: "TestFilm.blend", scene: "Scene", camera: "Cam",
+                    frameStart: frames.lowerBound, frameEnd: frames.upperBound)
+        var film = Film(name: "TestFilm", mainBlendPath: filmDir.appendingPathComponent("TestFilm.blend").path,
+                        folder: filmDir.path, resolution: Resolution(width: 32, height: 18), shots: [shot])
+        film.renderWithUserAddons = addons
+        self.film = film
+    }
+
+    var uuid: String { jobId.uuidString.lowercased() }
+
+    func executor(
+        listTimeout: Duration = .seconds(3),
+        share access: any RenderPCShareAccess = FileShareAccess()
+    ) -> FlamencoRenderExecutor {
+        let fake = self.fake
+        return FlamencoRenderExecutor(
+            makeClient: { _ in fake },
+            packer: packer,
+            checker: RenderPCChecker(makeClient: { _ in fake }, mounter: AlwaysMounted()),
+            pollInterval: .milliseconds(2),
+            listTimeout: listTimeout,
+            reconnectDelay: .milliseconds(5),
+            maxReconnectDelay: .milliseconds(20),
+            share: access,
+            blenderVersion: { _ in "5.3.0" },
+            paths: AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true))
+        )
+    }
+
+    func request(_ kind: RenderJobKind = .final, remoteJobId: String? = nil, remoteAttempt: Int = 0) -> RenderExecutionRequest {
+        let job = RenderJob(id: jobId, filmId: film.id, shotId: shot.id, shotName: shot.name, kind: kind, revision: 2,
+                            totalFrames: shot.frameCount, target: .renderPC, remoteJobId: remoteJobId, remoteAttempt: remoteAttempt)
+        let config = RenderExecutionConfig(mode: kind, scene: "Scene", camera: "Cam", frameStart: shot.frameStart,
+                                           frameEnd: shot.frameEnd, outputDir: localDir.path, engine: .eevee,
+                                           percent: 50, samples: 16)
+        var settings = AppSettings()
+        settings.renderPC.sharePath = share.path
+        let recorder = self.recorder
+        return RenderExecutionRequest(
+            job: job, film: film, shot: shot, blendPath: film.mainBlendPath, blenderPath: "/Blender",
+            scriptURL: root.appendingPathComponent("render_shot.py"), useFactoryStartup: !film.renderWithUserAddons,
+            priority: .background, config: config, logURL: root.appendingPathComponent("job.log"), settings: settings,
+            onStage: { recorder.stage($0) },
+            onRemoteJob: { recorder.remoteJob($0, $1) },
+            onNotice: { recorder.notice($0) }
+        )
+    }
+
+    func run(_ request: RenderExecutionRequest, _ executor: FlamencoRenderExecutor? = nil) async throws {
+        let recorder = self.recorder
+        try await (executor ?? self.executor()).execute(
+            request: request,
+            onStarted: { recorder.started($0) },
+            onOutputLine: { recorder.line($0) }
+        )
+    }
+
+    func remoteFolder(attempt: Int) -> URL {
+        share.appendingPathComponent("shotreview/\(uuid)-\(attempt)", isDirectory: true)
+    }
+
+    func writeRemote(_ frame: Int, attempt: Int = 1, bytes: Int = 10) {
+        let folder = remoteFolder(attempt: attempt)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Data(repeating: 7, count: bytes).write(to: folder.appendingPathComponent(String(format: "%04d.png", frame)))
+    }
+
+    func writeLocal(_ frame: Int, bytes: Int = 10) {
+        try? FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try? Data(repeating: 1, count: bytes).write(to: localDir.appendingPathComponent(String(format: "%04d.png", frame)))
+    }
+
+    func hasLocal(_ frame: Int) -> Bool {
+        let url = localDir.appendingPathComponent(String(format: "%04d.png", frame))
+        return ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: root) }
+}
+
+private struct AlwaysMounted: ShareMounting {
+    func ensureMounted(sharePath: String, shareURL: String) async -> Bool { true }
+}
+
+/// Waits for a condition (never a fixed sleep); false when it didn't happen in time.
+private func eventually(_ timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return condition()
+}
+
+/// The description of the error `body` threw (nil when it didn't throw).
+private func failure(_ body: () async throws -> Void) async -> String? {
+    do {
+        try await body()
+        return nil
+    } catch {
+        return error.localizedDescription
+    }
+}
+
+private func expectTidied(_ f: PCFixture, remoteId: String, attempt: Int) {
+    #expect(f.fake.deleted.contains(remoteId))
+    let cleanup = f.fake.submissions.last
+    #expect(cleanup?.type == "shotreview-cleanup")
+    #expect(cleanup?.priority == 80)
+    #expect(cleanup?.settings == ["renders_root": .string("D:/Flamenco/renders"), "folder": .string("\(f.uuid)-\(attempt)")])
+    #expect(cleanup?.metadata["submitter"] == "shot-review")
+    let calls = f.fake.calls
+    if let delete = calls.firstIndex(of: "delete \(remoteId)"), let submit = calls.lastIndex(of: "submit shotreview-cleanup") {
+        #expect(delete < submit)
+    }
+}
+
+// MARK: - Tests
+
+@Suite("Render PC executor")
+struct RenderPCExecutorTests {
+    @Test func freshFinalPacksSubmitsCopiesAndTidies() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 { for frame in 1...3 { f.writeRemote(frame) } }
+            return n < 3 ? "active" : "completed"
+        }
+
+        try await f.run(f.request(.final))
+
+        let pack = try #require(f.packer.requests.first)
+        #expect(pack.checkoutName == "shotreview/\(f.uuid)")
+        #expect(pack.managerURL == "http://render-pc:8080")
+        #expect(pack.blendPath == f.film.mainBlendPath)
+        #expect(pack.projectFolder == f.film.folder)
+        #expect(pack.extras.map(\.inCheckout) == ["_shotreview/render_shot.py", "_shotreview/config.json"])
+        #expect(pack.extras.first?.local == f.root.appendingPathComponent("render_shot.py"))
+        let sent = try JSONDecoder().decode(RenderExecutionConfig.self, from: Data(try #require(f.packer.sentConfig).utf8))
+        #expect(sent.expectBlender == "5.3.0")
+        #expect(sent.frameStart == 1 && sent.frameEnd == 3)
+
+        let job = try #require(f.fake.submissions.first)
+        #expect(job.name == "Shot Review · TestFilm · sh010 · final r2")
+        #expect(job.type == "shotreview-render")
+        #expect(job.priority == 80)
+        #expect(job.shamanCheckoutId == "shotreview/abc-x1")
+        #expect(job.settings == [
+            "blendfile": .string("{jobs}/shotreview/abc-x1/Film/TestFilm.blend"),
+            "script": .string("{jobs}/shotreview/abc-x1/_shotreview/render_shot.py"),
+            "config": .string("{jobs}/shotreview/abc-x1/_shotreview/config.json"),
+            "output_dir": .string("D:/Flamenco/renders/shotreview/\(f.uuid)-1"),
+            "frames": .string("1-3"),
+            "factory_startup": .bool(true),
+            "script_version": .int(1),
+        ])
+        #expect(job.metadata == [
+            "submitter": "shot-review", "film": "TestFilm", "shot": "sh010", "kind": "final",
+            "revision": "2", "shotreview_job": f.uuid,
+        ])
+        #expect(f.recorder.remoteJobs == ["job-1@1"])
+        #expect(f.recorder.stages.first == "Sending scene 0%")
+        #expect(f.recorder.stages.contains("Sending scene 50%"))
+        #expect(f.recorder.stages.contains("Sending scene 100%"))
+
+        #expect((1...3).allSatisfy(f.hasLocal))
+        #expect(f.recorder.savedLines == (1...3).map {
+            "Saved: '\(f.localDir.appendingPathComponent(String(format: "%04d.png", $0)).path)'"
+        })
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: f.localDir.path).filter { $0.hasSuffix(".part") }
+        #expect(leftovers.isEmpty)
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+        #expect(f.fake.statusChanges.isEmpty)
+    }
+
+    @Test func progressCountsFramesThatReachedTheMac() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let midway = OSAllocatedUnfairLock<Int?>(initialState: nil)
+        let recorder = f.recorder
+        f.fake.logText = { _ in "pid=42 > Fra:1 Mem:1M\npid=42 > Saved: 'D:/x/0001.png'\npid=42 > Fra:2 Mem:1M\n" }
+        f.fake.jobPoll = { n in
+            switch n {
+            case 1: f.writeRemote(1)
+            case 3:
+                var parser = BlenderProgressParser(totalFrames: 2)
+                for line in recorder.lines { parser.ingest(line: line) }
+                let completed = parser.snapshot.completedFrames
+                midway.withLock { $0 = completed }
+                f.writeRemote(2)
+            default: break
+            }
+            return n < 4 ? "active" : "completed"
+        }
+
+        try await f.run(f.request(.preview))
+
+        // The PC rendered (and logged) frame 1 before poll 3, but only one frame was on the Mac then.
+        #expect(midway.withLock { $0 } == 1)
+        var parser = BlenderProgressParser(totalFrames: 2)
+        f.recorder.lines.forEach { parser.ingest(line: $0) }
+        #expect(parser.snapshot.completedFrames == 2)
+        #expect(f.recorder.lines.filter { $0 == "Fra:1 Mem:1M" }.count == 1)
+        #expect(!f.recorder.lines.contains { $0.contains("D:/x") })
+        #expect(f.recorder.savedLines.allSatisfy { $0.contains(f.localDir.path) })
+    }
+
+    @Test func halfWrittenFrameIsNotCopiedUntilStable() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        let checks = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        f.fake.jobPoll = { n in
+            switch n {
+            case 1: f.writeRemote(1, bytes: 10)
+            case 2:
+                checks.withLock { $0.append(f.hasLocal(1)) }
+                f.writeRemote(1, bytes: 20)  // still growing
+            case 3: checks.withLock { $0.append(f.hasLocal(1)) }  // same size as at poll 2 now
+            case 4: checks.withLock { $0.append(f.hasLocal(1)) }
+            default: break
+            }
+            return n < 5 ? "active" : "completed"
+        }
+
+        try await f.run(f.request(.final))
+
+        #expect(checks.withLock { $0 } == [false, false, true])
+        let copied = try Data(contentsOf: f.localDir.appendingPathComponent("0001.png"))
+        #expect(copied.count == 20)
+    }
+
+    @Test func resumeRequestsOnlyMissingFrames() async throws {
+        let f = try PCFixture(frames: 1...6)
+        defer { f.cleanup() }
+        for frame in [1, 2, 4] { f.writeLocal(frame) }
+        f.writeLocal(5, bytes: 0)  // a placeholder counts as missing
+        f.fake.jobPoll = { n in
+            if n == 1 { for frame in [3, 5, 6] { f.writeRemote(frame, attempt: 3) } }
+            return n < 2 ? "active" : "completed"
+        }
+
+        try await f.run(f.request(.final, remoteAttempt: 2))
+
+        let job = try #require(f.fake.submissions.first)
+        #expect(job.settings["frames"] == .string("3,5-6"))
+        #expect(job.settings["output_dir"] == .string("D:/Flamenco/renders/shotreview/\(f.uuid)-3"))
+        #expect(f.recorder.remoteJobs == ["job-1@3"])
+        #expect((1...6).allSatisfy(f.hasLocal))
+        #expect(f.recorder.savedLines.count == 3)
+        expectTidied(f, remoteId: "job-1", attempt: 3)
+    }
+
+    @Test func nothingMissingSkipsThePC() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.writeLocal(1)
+        f.writeLocal(2)
+
+        try await f.run(f.request(.final))
+
+        #expect(f.packer.requests.isEmpty)
+        #expect(f.fake.calls.isEmpty)
+        #expect(f.recorder.remoteJobs.isEmpty)
+    }
+
+    @Test func reattachSkipsPackAndSubmit() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.writeRemote(1, attempt: 2)
+        f.writeRemote(2, attempt: 2)
+        f.fake.jobPoll = { _ in "completed" }
+
+        try await f.run(f.request(.final, remoteJobId: "job-7", remoteAttempt: 2))
+
+        #expect(f.packer.requests.isEmpty)
+        #expect(f.fake.submissions.map(\.type) == ["shotreview-cleanup"])
+        #expect(f.recorder.remoteJobs.isEmpty)
+        #expect(f.recorder.handle != nil)
+        #expect(f.hasLocal(1) && f.hasLocal(2))
+        expectTidied(f, remoteId: "job-7", attempt: 2)
+    }
+
+    @Test func remoteCancelElsewhereThrowsRemoteCancelled() async throws {
+        // Cancelled by someone on the PC while rendering.
+        let cancelled = try PCFixture(frames: 1...2)
+        defer { cancelled.cleanup() }
+        cancelled.fake.jobPoll = { n in n < 2 ? "active" : "canceled" }
+        #expect(await failure { try await cancelled.run(cancelled.request(.final)) } == RenderQueueError.remoteCancelled.localizedDescription)
+        #expect(cancelled.fake.statusChanges.isEmpty)
+        expectTidied(cancelled, remoteId: "job-1", attempt: 1)
+
+        // Gone (deleted) when re-attaching.
+        let gone = try PCFixture(frames: 1...2)
+        defer { gone.cleanup() }
+        gone.fake.jobPoll = { _ in throw FlamencoError.notFound }
+        #expect(await failure { try await gone.run(gone.request(.final, remoteJobId: "job-5", remoteAttempt: 1)) }
+            == RenderQueueError.remoteCancelled.localizedDescription)
+        #expect(gone.fake.submissions.map(\.type) == ["shotreview-cleanup"])
+    }
+
+    @Test func completedRemoteJobWithMissingFramesFails() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1); f.writeRemote(2) }
+            return "completed"
+        }
+
+        #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.remoteFramesMissing(1).localizedDescription)
+        #expect(f.hasLocal(1) && f.hasLocal(2) && !f.hasLocal(3))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+    }
+
+    @Test func uploadFailureIsResumable() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.packer.error = RenderQueueError.uploadInterrupted
+        #expect(await failure { try await f.run(f.request(.final)) } == RenderQueueError.uploadInterrupted.localizedDescription)
+        #expect(f.fake.submissions.isEmpty)
+        #expect(f.recorder.remoteJobs.isEmpty)
+
+        // Resume: the same job packs again (Shaman keeps what arrived) and submits.
+        f.packer.error = nil
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1); f.writeRemote(2) }
+            return "completed"
+        }
+        try await f.run(f.request(.final))
+        #expect(f.packer.requests.count == 2)
+        #expect(f.recorder.remoteJobs == ["job-1@1"])
+    }
+
+    @Test func packHelperOutputIsParsed() async throws {
+        let lines = [
+            "Blender 5.3.0 (hash abc)",
+            "[shotreview] trace 12 4096",
+            "[shotreview] missing /Users/me/tex/wood.png",
+            "[shotreview] upload 1024/4096",
+            "[shotreview] checkout shotreview/abc-x1",
+            "[shotreview] blend Film/TestFilm.blend",
+        ]
+        #expect(PackLine.parse(lines[0]) == nil)
+        #expect(PackLine.parse(lines[1]) == .trace(files: 12, bytes: 4096))
+        #expect(PackLine.parse(lines[3]) == .upload(done: 1024, total: 4096))
+        var ok = PackOutcome()
+        lines.forEach { ok.ingest($0) }
+        #expect(try ok.result(exitCode: 0, stopped: false) == PackResult(
+            checkoutPath: "shotreview/abc-x1", blendInCheckout: "Film/TestFilm.blend",
+            missingFiles: ["/Users/me/tex/wood.png"]))
+
+        var offline = PackOutcome()
+        offline.ingest("[shotreview] error: Can't reach the render PC (timed out)")
+        #expect(await failure { _ = try offline.result(exitCode: 1, stopped: false) }
+            == RenderQueueError.uploadInterrupted.localizedDescription)
+
+        var broken = PackOutcome()
+        broken.ingest("[shotreview] error: Can't find the scene file /x.blend")
+        #expect(await failure { _ = try broken.result(exitCode: 1, stopped: false) }
+            == RenderQueueError.blenderExited(code: 1, detail: "Can't find the scene file /x.blend").localizedDescription)
+
+        // A stopped helper never counts as packed, even after printing its checkout.
+        #expect(await failure { _ = try ok.result(exitCode: 15, stopped: true) }
+            == RenderQueueError.uploadInterrupted.localizedDescription)
+
+        let request = PackRequest(
+            blendPath: "/Films/My Film/shot.blend", projectFolder: "/Films/My Film", managerURL: "http://render-pc:8080",
+            checkoutName: "shotreview/abc", extras: [(local: URL(fileURLWithPath: "/tmp/c.json"), inCheckout: "_shotreview/config.json")],
+            blenderPath: "/Blender"
+        )
+        let args = BlenderPackRunner.arguments(
+            for: request, script: URL(fileURLWithPath: "/Tools/pack_for_render_pc.py"),
+            wheel: URL(fileURLWithPath: "/Tools/vendor/bat.whl"), hashCache: URL(fileURLWithPath: "/AS/cache.json")
+        )
+        #expect(args == [
+            "-b", "--factory-startup", "--python", "/Tools/pack_for_render_pc.py", "--",
+            "--blend", "/Films/My Film/shot.blend", "--project", "/Films/My Film",
+            "--manager", "http://render-pc:8080", "--checkout", "shotreview/abc",
+            "--bat-wheel", "/Tools/vendor/bat.whl", "--hash-cache", "/AS/cache.json",
+            "--extra", "/tmp/c.json=_shotreview/config.json",
+        ])
+        #expect(AppPaths.scriptURL(named: BlenderPackRunner.wheelName) != nil)
+        #expect(AppPaths.scriptURL(named: "pack_for_render_pc.py") != nil)
+    }
+
+    @Test func hungShareListingDoesNotBlockQueueAndShowsReconnecting() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let share = HangingShare()
+        defer { share.release() }
+        f.fake.jobPoll = { _ in "active" }
+        let executor = f.executor(listTimeout: .milliseconds(100), share: share)
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let request = f.request(.final)
+        let runner = Task {
+            defer { finished.withLock { $0 = true } }
+            try await f.run(request, executor)
+        }
+
+        #expect(await eventually { f.recorder.stages.contains("Reconnecting…") })
+        // Still polling the Manager while the share hangs.
+        let polls = f.fake.jobPolls
+        #expect(await eventually { f.fake.jobPolls > polls + 1 })
+
+        f.recorder.handle?.detach()
+        #expect(await eventually(.seconds(2)) { finished.withLock { $0 } })
+        _ = await runner.result
+        #expect(f.fake.statusChanges.isEmpty)
+        #expect(f.fake.deleted.isEmpty)
+    }
+
+    @Test func terminateCancelsRemoteJob() async throws {
+        let f = try PCFixture(frames: 1...3)
+        defer { f.cleanup() }
+        let recorder = f.recorder
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            if n == 2 { recorder.handle?.terminate() }  // the user pauses: frame 1 is stable by now
+            return "active"
+        }
+        await #expect(throws: (any Error).self) { try await f.run(f.request(.final)) }
+
+        #expect(f.fake.statusChanges == [.init(jobId: "job-1", status: "cancel-requested", reason: "Stopped in Shot Review")])
+        #expect(f.hasLocal(1))
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+
+        // While packing, terminate stops the helper and nothing is submitted.
+        let packing = try PCFixture(frames: 1...2)
+        defer { packing.cleanup() }
+        packing.packer.waitForTerminate = true
+        let request = packing.request(.final)
+        let runner = Task { try await packing.run(request) }
+        #expect(await eventually { packing.recorder.handle != nil && !packing.packer.requests.isEmpty })
+        packing.recorder.handle?.terminate()
+        _ = await runner.result
+        #expect(packing.fake.calls.isEmpty)
+    }
+
+    @Test func detachLeavesRemoteJobAlone() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        let recorder = f.recorder
+        f.fake.jobPoll = { n in
+            if n == 1 { recorder.handle?.detach() }
+            return "active"
+        }
+        await #expect(throws: (any Error).self) { try await f.run(f.request(.final)) }
+        #expect(f.fake.submissions.count == 1)
+        #expect(f.fake.statusChanges.isEmpty)
+        #expect(f.fake.deleted.isEmpty)
+        #expect(f.recorder.remoteJobs == ["job-1@1"])
+
+        // An app quit also cancels the task running `execute`: same as detach.
+        let quit = try PCFixture(frames: 1...2)
+        defer { quit.cleanup() }
+        quit.fake.jobPoll = { _ in "active" }
+        let request = quit.request(.final, remoteJobId: "job-3", remoteAttempt: 1)
+        let runner = Task { try await quit.run(request) }
+        #expect(await eventually { quit.fake.jobPolls >= 2 })
+        runner.cancel()
+        _ = await runner.result
+        #expect(quit.fake.statusChanges.isEmpty)
+        #expect(quit.fake.deleted.isEmpty)
+        #expect(quit.fake.submissions.isEmpty)
+    }
+
+    @Test func remoteJobCarriesMissingFilesNotice() async throws {
+        let f = try PCFixture(frames: 1...1, addons: true)
+        defer { f.cleanup() }
+        f.packer.result = PackResult(
+            checkoutPath: "shotreview/abc-x1", blendInCheckout: "Film/TestFilm.blend",
+            missingFiles: ["/Users/me/tex/wood.png", "/Users/me/tex/metal.png", "/Volumes/Old/hdri.exr"]
+        )
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            return "completed"
+        }
+
+        try await f.run(f.request(.final))
+
+        #expect(f.recorder.notices.first == "Uses your add-ons: the render PC needs the same ones.")
+        #expect(f.recorder.notices.last ==
+            "Uses your add-ons: the render PC needs the same ones. 3 files are missing on this Mac: wood.png, metal.png…")
+        #expect(f.fake.submissions.first?.settings["factory_startup"] == .bool(false))
+    }
+
+    @Test func scriptErrorLineBecomesTheFailureReason() async throws {
+        let f = try PCFixture(frames: 1...2)
+        defer { f.cleanup() }
+        f.fake.jobPoll = { n in n < 2 ? "active" : "failed" }
+        f.fake.taskList = { n in [FlamencoTask(id: "t1", name: "render", status: n < 2 ? "active" : "failed")] }
+        f.fake.logText = { n in
+            n < 2 ? "pid=9 > Read blend: D:/x.blend\n"
+                : "pid=9 > Read blend: D:/x.blend\npid=9 > [shotreview] error: Render PC has Blender 5.2, this Mac has 5.3.\n"
+        }
+
+        #expect(await failure { try await f.run(f.request(.final)) }
+            == RenderQueueError.blenderExited(code: 1, detail: "Render PC has Blender 5.2, this Mac has 5.3.").localizedDescription)
+        #expect(f.fake.statusChanges.isEmpty)  // it already failed: nothing to cancel
+        expectTidied(f, remoteId: "job-1", attempt: 1)
+
+        // Without an error line, the last log lines are the reason.
+        let plain = try PCFixture(frames: 1...1)
+        defer { plain.cleanup() }
+        plain.fake.jobPoll = { _ in "failed" }
+        plain.fake.taskList = { _ in [FlamencoTask(id: "t1", name: "render", status: "failed")] }
+        plain.fake.logText = { _ in "pid=9 > Fra:1\npid=9 > Error: Out of GPU memory\n" }
+        #expect(await failure { try await plain.run(plain.request(.final)) }
+            == RenderQueueError.blenderExited(code: 1, detail: "Fra:1 | Error: Out of GPU memory").localizedDescription)
+    }
+
+    @Test func tidyNeverTouchesForeignJobs() async throws {
+        let f = try PCFixture(frames: 1...1)
+        defer { f.cleanup() }
+        f.fake.jobList = [
+            FlamencoJob(id: "c-ours", name: "c", status: "completed", type: "shotreview-cleanup", metadata: ["submitter": "shot-review"]),
+            FlamencoJob(id: "c-running", name: "c", status: "active", type: "shotreview-cleanup", metadata: ["submitter": "shot-review"]),
+            FlamencoJob(id: "c-theirs", name: "c", status: "completed", type: "shotreview-cleanup", metadata: ["submitter": "someone"]),
+            FlamencoJob(id: "r-theirs", name: "r", status: "completed", type: "simple-blender-render", metadata: nil),
+            FlamencoJob(id: "r-active", name: "r", status: "active", type: "simple-blender-render", metadata: nil),
+        ]
+        f.fake.jobPoll = { n in
+            if n == 1 { f.writeRemote(1) }
+            return "completed"
+        }
+
+        try await f.run(f.request(.final))
+
+        #expect(f.fake.deleted == ["c-ours", "job-1"])
+        #expect(f.fake.statusChanges.isEmpty)
+    }
+
+    @Test func cancelRemoteJobAsksToCancelThenDeletes() async throws {
+        let f = try PCFixture()
+        defer { f.cleanup() }
+        f.fake.setStatusError = FlamencoError.server(status: 409, message: "already finished")
+
+        await f.executor().cancelRemoteJob(id: "job-9", settings: AppSettings())
+
+        #expect(f.fake.statusChanges == [.init(jobId: "job-9", status: "cancel-requested", reason: "Stopped in Shot Review")])
+        #expect(f.fake.deleted == ["job-9"])
+        #expect(f.fake.submissions.isEmpty)
+    }
+}

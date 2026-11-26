@@ -14,6 +14,9 @@ public struct RenderExecutionConfig: Codable, Equatable, Sendable {
     public let percent: Int
     public let samples: Int
     public let overrideSamples: Int?
+    /// The Mac's Blender version (`5.3.0`), sent to the render PC so it refuses a different major.minor.
+    /// Only the render PC executor sets it; omitted from the JSON when nil.
+    public var expectBlender: String?
 
     public init(
         mode: RenderJobKind,
@@ -25,7 +28,8 @@ public struct RenderExecutionConfig: Codable, Equatable, Sendable {
         engine: PreviewEngine,
         percent: Int,
         samples: Int,
-        overrideSamples: Int? = nil
+        overrideSamples: Int? = nil,
+        expectBlender: String? = nil
     ) {
         self.mode = mode.rawValue
         self.scene = scene
@@ -37,6 +41,7 @@ public struct RenderExecutionConfig: Codable, Equatable, Sendable {
         self.percent = percent
         self.samples = samples
         self.overrideSamples = overrideSamples
+        self.expectBlender = expectBlender
     }
 }
 
