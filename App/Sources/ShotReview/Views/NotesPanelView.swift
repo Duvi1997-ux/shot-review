@@ -317,11 +317,11 @@ struct NotesPanelView: View {
         }
         .brandPanel(fill: Brand.Colors.surface)
         .confirmationDialog(
-            "Archive \(archiveAllCount) finished notes?",
+            archiveAllCount == 1 ? "Archive 1 finished note?" : "Archive \(archiveAllCount) finished notes?",
             isPresented: $confirmingArchiveAll,
             titleVisibility: .visible
         ) {
-            Button("Archive Notes", action: onArchiveAllDone)
+            Button(archiveAllCount == 1 ? "Archive Note" : "Archive Notes", action: onArchiveAllDone)
         } message: {
             Text("They leave the Notes panel and the timeline and stay with the film. Undo with ⌘Z.")
         }

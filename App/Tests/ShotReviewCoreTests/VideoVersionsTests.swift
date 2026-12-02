@@ -110,6 +110,18 @@ private func frameShown(_ image: CGImage) -> Int {
 
 @Suite("Video versions")
 struct VideoVersionsTests {
+    /// The "from vN" badge: the last `_v<N>` of the stem, even with a `_half` or `_phone` suffix after it.
+    @Test func labelFindsVersionBeforeSuffix() {
+        func film(_ stem: String) -> Film {
+            Film(name: stem, mainBlendPath: "/f/\(stem).mp4", folder: "/f", kind: .video)
+        }
+        #expect(VideoVersions.label(of: film("Voltik_test_v2")) == "v2")
+        #expect(VideoVersions.label(of: film("Voltik_ori_notes_prefinal_v005_half")) == "v005")
+        #expect(VideoVersions.label(of: film("Voltik_ori_notes_prefinal_v005_phone")) == "v005")
+        #expect(VideoVersions.label(of: film("Voltik_v1_cut_v3")) == "v3")
+        #expect(VideoVersions.label(of: film("Voltik_final")) == "Voltik_final")
+    }
+
     @Test func testPreviousLinksVersions() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()

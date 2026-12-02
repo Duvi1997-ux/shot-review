@@ -39,9 +39,16 @@ public enum VideoVersions {
         URL(fileURLWithPath: film.mainBlendPath).deletingPathExtension().lastPathComponent
     }
 
-    /// "v2" for `Voltik_test_v2.mp4`, else the film's name.
+    /// "v2" for `Voltik_test_v2.mp4` and "v005" for `Voltik_v005_half.mp4` (the last `_v<N>` part of the
+    /// stem, even with a `_half` or `_phone` suffix after it), else the film's name.
     public static func label(of film: Film) -> String {
-        versionSplit(stem(of: film))?.label ?? film.name
+        let stem = stem(of: film)
+        if let split = versionSplit(stem) { return split.label }
+        let matches = stem.ranges(of: /_v\d+(?=_|$)/)
+        if let last = matches.last {
+            return String(stem[stem.index(after: last.lowerBound)..<last.upperBound])
+        }
+        return film.name
     }
 
     /// Videos linked by `previousFilmId` form one group, oldest first. Other films and unlinked videos
