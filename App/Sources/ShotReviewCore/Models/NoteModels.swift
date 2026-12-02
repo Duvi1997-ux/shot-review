@@ -111,6 +111,8 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// `true` for a note Shot Review wrote down from what Duvan said while the film played. Its text
     /// came from speech recognition, so a word may be misheard; he reviews it before sending.
     public var madeByVoice: Bool?
+    /// When the note moved to the archive file. Only set on notes in `notes-archive.json`.
+    public var archivedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -134,7 +136,8 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         mapNotice: String? = nil,
         shownOnFilmId: UUID? = nil,
         shownOnVideoFrame: Int? = nil,
-        madeByVoice: Bool? = nil
+        madeByVoice: Bool? = nil,
+        archivedAt: Date? = nil
     ) {
         self.id = id
         self.shotId = shotId
@@ -158,6 +161,7 @@ public struct Note: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.shownOnFilmId = shownOnFilmId
         self.shownOnVideoFrame = shownOnVideoFrame
         self.madeByVoice = madeByVoice
+        self.archivedAt = archivedAt
     }
 }
 
@@ -192,6 +196,28 @@ extension NoteStatus {
     }
 }
 
+extension NoteStatus {
+    /// Finished: Claude fixed it, Duvan approved it, or it needed no change or won't be done.
+    public var isDone: Bool {
+        switch self {
+        case .fixed, .approved, .noted, .wontfix:
+            true
+        default:
+            false
+        }
+    }
+
+    /// Sent to Claude but unanswered; stuck if Claude isn't actually holding it.
+    public var isStuckCandidate: Bool {
+        switch self {
+        case .sent, .working, .question:
+            true
+        default:
+            false
+        }
+    }
+}
+
 extension Note {
     /// `true` for an imported note Duvan hasn't confirmed yet (S1).
     public var isUnconfirmedImport: Bool {
@@ -217,5 +243,15 @@ extension Note {
     /// Whether Duvan can reopen this note from the app (B18).
     public var canBeReopened: Bool {
         status.canBeReopened && !isUnconfirmedImport
+    }
+
+    /// Whether this note can move to the archive. A sent note Claude is still holding stays.
+    public func canBeArchived(heldByClaude: Bool) -> Bool {
+        !isUnconfirmedImport && (status.isDone || (status.isStuckCandidate && !heldByClaude))
+    }
+
+    /// Reopen also covers a stuck note Claude isn't holding.
+    public func canBeReopened(heldByClaude: Bool) -> Bool {
+        canBeReopened || (status.isStuckCandidate && !heldByClaude && !isUnconfirmedImport)
     }
 }

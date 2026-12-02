@@ -85,6 +85,10 @@ public struct AppPaths: Sendable {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("notes.json")
     }
 
+    public static func notesArchiveJSONURL(forMainBlendPath mainBlendPath: String) -> URL {
+        filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("notes-archive.json")
+    }
+
     public static func channelJSONURL(forMainBlendPath mainBlendPath: String) -> URL {
         filmDataDir(forMainBlendPath: mainBlendPath).appendingPathComponent("channel.json")
     }
