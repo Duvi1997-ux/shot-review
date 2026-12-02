@@ -32,7 +32,9 @@ The pencil button works on any draft, typed or spoken: it puts the note back in 
 
 ### Archiving old notes
 
-Finished notes (fixed, noted or approved) pile up. Archive them to clear the Notes panel and the timeline without losing them: use the ⋯ button beside the note count, the archive button on a finished note, or **Notes → Archive Done Notes…** (`⌥⌘⌫`), which asks first. Archived notes are kept with the film in `notes-archive.json` (next to the film's notes file), so nothing is deleted. **Show Archived Notes** (Notes menu or ⋯) switches the panel to the archive, where each note can be **Restored** to the live list or **Deleted** for good. Archiving, restoring and deleting can all be undone with `⌘Z`.
+Finished notes (fixed, noted or approved) pile up. Archive them to clear the Notes panel and the timeline without losing them: use the ⋯ button beside the note count, the archive button on a finished note, or **Notes → Archive Done Notes…** (`⌥⌘⌫`), which asks first. Archived notes are kept with the film in `notes-archive.json` (next to the film's notes file), so nothing is deleted.
+
+**Show Archived Notes** (Notes menu or ⋯) switches the panel to the archive, where each note can be **Restored** to the live list or **Deleted** for good. On the newest version of a video, the archive also lists the archived notes of its older versions, marked "from vN". Archiving and restoring can be undone with `⌘Z`; deleting an archived note asks first and is final.
 
 ## Render on the render PC
 
