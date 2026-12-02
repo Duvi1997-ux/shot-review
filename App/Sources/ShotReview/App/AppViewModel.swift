@@ -37,7 +37,10 @@ final class AppViewModel {
     var waitingOnFinalDescription: String?
     var selection: SidebarDestination? = .library {
         didSet {
-            if selection != oldValue { showingArchivedNotes = false }
+            if selection != oldValue {
+                showingArchivedNotes = false
+                confirmArchiveAllRequested = false
+            }
         }
     }
     /// Archived notes by film (the owner film of each note), loaded with the film's notes.
@@ -46,6 +49,8 @@ final class AppViewModel {
     var heldNoteIdsByFilm: [UUID: Set<UUID>] = [:]
     /// The Notes panel shows the archive instead of the live notes.
     var showingArchivedNotes = false
+    /// The Notes menu asked for "Archive Done Notes…"; the Notes panel opens its confirmation and resets this.
+    var confirmArchiveAllRequested = false
     var settings: AppSettings = AppSettings()
     var hubDiscovery: HubDiscovery?
     /// The render PC's last known state; nil until checked, or when this hub has no render PC lane.

@@ -72,6 +72,9 @@ struct NotesPanelView: View {
     var canReopenNote: (Note) -> Bool = { $0.canBeReopened }
     /// How many finished notes "Archive All Done Notes…" would archive.
     var archiveAllCount: Int = 0
+    /// The Notes menu asked to archive the finished notes: open the same confirmation as the ⋯ item.
+    var archiveAllRequested: Bool = false
+    var onArchiveAllRequestHandled: () -> Void = {}
     var onArchiveNote: (Note) -> Void = { _ in }
     var onArchiveAllDone: () -> Void = {}
     var onToggleArchived: () -> Void = {}
@@ -321,6 +324,11 @@ struct NotesPanelView: View {
             Button("Archive Notes", action: onArchiveAllDone)
         } message: {
             Text("They leave the Notes panel and the timeline and stay with the film. Undo with ⌘Z.")
+        }
+        .onChange(of: archiveAllRequested) { _, requested in
+            guard requested else { return }
+            if archiveAllCount > 0 { confirmingArchiveAll = true }
+            onArchiveAllRequestHandled()
         }
     }
 

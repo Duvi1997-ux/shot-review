@@ -30,6 +30,10 @@ Turn on the mic button beside Play (or press `V`), press Play and talk. Each thi
 
 The pencil button works on any draft, typed or spoken: it puts the note back in the note field on its own frame; Return saves the changes and Esc leaves the note as it was.
 
+### Archiving old notes
+
+Finished notes (fixed, noted or approved) pile up. Archive them to clear the Notes panel and the timeline without losing them: use the ⋯ button beside the note count, the archive button on a finished note, or **Notes → Archive Done Notes…** (`⌥⌘⌫`), which asks first. Archived notes are kept with the film in `notes-archive.json` (next to the film's notes file), so nothing is deleted. **Show Archived Notes** (Notes menu or ⋯) switches the panel to the archive, where each note can be **Restored** to the live list or **Deleted** for good. Archiving, restoring and deleting can all be undone with `⌘Z`.
+
 ## Render on the render PC
 
 Shot Review can send renders to the office render PC (a Windows machine running Flamenco) instead of this Mac. You watch them in the Renders list like any other render: progress bar, frames, time left, Pause and Stop. Use it for finals, or for previews too.
@@ -74,6 +78,7 @@ There is one render at a time per machine, so a final on the PC never holds up a
 | `⌘R` | Re-render preview of current shot (`.blend` films only) |
 | `⌘⇧R` | Render Final… (`.blend` films only) |
 | `⌘⌥F` | Check Fixes (Before / After) |
+| `⌥⌘⌫` | Archive all finished notes |
 
 The plain keys (Space, arrows, N, V, Return, 1–5, I, O, Esc) pause while you type in a text field; click outside the field, press Return or Esc to get them back.
 

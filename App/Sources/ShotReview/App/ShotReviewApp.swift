@@ -494,6 +494,10 @@ private struct FilmDetailView: View {
                         viewModel.canReopenNote(note, filmId: film.id)
                     },
                     archiveAllCount: viewModel.doneNotesShown(for: film.id).count,
+                    archiveAllRequested: viewModel.confirmArchiveAllRequested,
+                    onArchiveAllRequestHandled: {
+                        viewModel.confirmArchiveAllRequested = false
+                    },
                     onArchiveNote: { note in
                         viewModel.archiveNote(filmId: film.id, noteId: note.id)
                     },
