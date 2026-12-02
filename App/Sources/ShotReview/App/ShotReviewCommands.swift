@@ -208,6 +208,8 @@ struct ShotReviewCommands: Commands {
             // Same confirmation as the ⋯ item in the Notes panel: the panel opens it.
             Button("Archive Done Notes…") {
                 openWindow(id: ShotReviewWindowID.main)
+                // False first, so a stale true still counts as a change.
+                viewModel.confirmArchiveAllRequested = false
                 viewModel.confirmArchiveAllRequested = true
             }
             .keyboardShortcut(.delete, modifiers: [.command, .option])
@@ -217,6 +219,7 @@ struct ShotReviewCommands: Commands {
             )
 
             Button(viewModel.showingArchivedNotes ? "Show Notes" : "Show Archived Notes") {
+                openWindow(id: ShotReviewWindowID.main)
                 viewModel.showingArchivedNotes.toggle()
             }
             .disabled(noFilm)

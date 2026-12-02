@@ -325,7 +325,7 @@ struct NotesPanelView: View {
         } message: {
             Text("They leave the Notes panel and the timeline and stay with the film. Undo with ⌘Z.")
         }
-        .onChange(of: archiveAllRequested) { _, requested in
+        .onChange(of: archiveAllRequested, initial: true) { _, requested in
             guard requested else { return }
             if archiveAllCount > 0 { confirmingArchiveAll = true }
             onArchiveAllRequestHandled()
