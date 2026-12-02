@@ -484,6 +484,30 @@ private struct FilmDetailView: View {
                     },
                     onCheckFixes: {
                         viewModel.showingCheckFixesSheet = true
+                    },
+                    archivedNotes: viewModel.archivedNotes(for: film.id),
+                    isShowingArchived: viewModel.showingArchivedNotes,
+                    canArchiveNote: { note in
+                        viewModel.canArchiveNote(note, filmId: film.id)
+                    },
+                    canReopenNote: { note in
+                        viewModel.canReopenNote(note, filmId: film.id)
+                    },
+                    archiveAllCount: viewModel.doneNotesShown(for: film.id).count,
+                    onArchiveNote: { note in
+                        viewModel.archiveNote(filmId: film.id, noteId: note.id)
+                    },
+                    onArchiveAllDone: {
+                        viewModel.archiveAllDone(filmId: film.id)
+                    },
+                    onToggleArchived: {
+                        viewModel.showingArchivedNotes.toggle()
+                    },
+                    onRestoreNote: { note in
+                        viewModel.restoreArchivedNotes(filmId: film.id, noteIds: [note.id])
+                    },
+                    onDeleteArchivedNote: { note in
+                        viewModel.deleteArchivedNote(filmId: film.id, noteId: note.id)
                     }
                 )
                 .frame(width: MainWindowLayout.notesPanelWidth)

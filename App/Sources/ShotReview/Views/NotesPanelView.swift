@@ -62,8 +62,24 @@ struct NotesPanelView: View {
     let onSendToClaude: () -> Void
     let onCopyAsMessage: () -> Void
     let onCheckFixes: () -> Void
+    /// This film's archived notes, shown in the Archived view.
+    var archivedNotes: [Note] = []
+    /// The panel shows the archive instead of the notes.
+    var isShowingArchived: Bool = false
+    /// Whether a note is finished and can go to the archive.
+    var canArchiveNote: (Note) -> Bool = { _ in false }
+    /// Whether a note shows Reopen (Claude may be holding a stuck note).
+    var canReopenNote: (Note) -> Bool = { $0.canBeReopened }
+    /// How many finished notes "Archive All Done Notes…" would archive.
+    var archiveAllCount: Int = 0
+    var onArchiveNote: (Note) -> Void = { _ in }
+    var onArchiveAllDone: () -> Void = {}
+    var onToggleArchived: () -> Void = {}
+    var onRestoreNote: (Note) -> Void = { _ in }
+    var onDeleteArchivedNote: (Note) -> Void = { _ in }
 
     @State private var filterTab: NoteFilterTab = .open
+    @State private var confirmingArchiveAll = false
     @State private var reopeningNoteId: UUID?
     @State private var reopenReplyText: String = ""
 
@@ -90,9 +106,10 @@ struct NotesPanelView: View {
         let notes: [Note]
     }
 
-    private var groupedNotes: [ShotNoteGroup] {
+    /// `notes` grouped by shot in film order, orphaned notes (their shot was removed) last.
+    private func grouped(_ notes: [Note]) -> [ShotNoteGroup] {
         let shotsById = Dictionary(uniqueKeysWithValues: film.shots.map { ($0.id, $0) })
-        let byShot = Dictionary(grouping: filteredNotes, by: \.shotId)
+        let byShot = Dictionary(grouping: notes, by: \.shotId)
 
         var orderedGroups: [ShotNoteGroup] = []
         var visited = Set<UUID>()
@@ -125,7 +142,7 @@ struct NotesPanelView: View {
 
     var body: some View {
         // Worked out once per redraw (P1); it was built twice before.
-        let groups = groupedNotes
+        let groups = isShowingArchived ? grouped(archivedNotes) : grouped(filteredNotes)
         VStack(spacing: 0) {
             // Header + Segmented Filter
             VStack(alignment: .leading, spacing: Brand.Space.s12) {
@@ -142,15 +159,35 @@ struct NotesPanelView: View {
                             .padding(.vertical, 2)
                             .brandBadge()
                     }
+                    archiveMenu
                 }
 
-                Picker("Filter notes", selection: $filterTab) {
-                    ForEach(NoteFilterTab.allCases) { tab in
-                        Text(tabLabel(for: tab)).tag(tab)
+                if isShowingArchived {
+                    HStack(spacing: Brand.Space.s8) {
+                        Button(action: onToggleArchived) {
+                            Label("Notes", systemImage: "chevron.left")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+                        .controlSize(.small)
+                        .help("Back to the notes")
+
+                        Text("Archived (\(archivedNotes.count))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Brand.Colors.text)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 0)
                     }
+                } else {
+                    Picker("Filter notes", selection: $filterTab) {
+                        ForEach(NoteFilterTab.allCases) { tab in
+                            Text(tabLabel(for: tab)).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
             }
             .padding(Brand.Space.s16)
 
@@ -160,7 +197,7 @@ struct NotesPanelView: View {
             // Scrollable Questions + Grouped Notes
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Brand.Space.s12) {
-                    if importedCount > 0 {
+                    if importedCount > 0 && !isShowingArchived {
                         ImportedNotesBanner(
                             count: importedCount,
                             onConfirmAll: { onConfirmImported(nil) }
@@ -219,7 +256,10 @@ struct NotesPanelView: View {
                                         carried: carried[note.id],
                                         isSelected: note.id == selectedNoteId,
                                         isEditing: note.id == editingNoteId,
-                                        canEdit: canEditNote(note),
+                                        canEdit: !isShowingArchived && canEditNote(note),
+                                        canArchive: !isShowingArchived && canArchiveNote(note),
+                                        canReopen: !isShowingArchived && canReopenNote(note),
+                                        archivedMode: isShowingArchived,
                                         isReopening: reopeningNoteId == note.id,
                                         reopenReplyText: $reopenReplyText,
                                         onSelect: { onSelectNote(note) },
@@ -240,7 +280,10 @@ struct NotesPanelView: View {
                                             reopeningNoteId = nil
                                             reopenReplyText = ""
                                             onReopenNote(note, reply)
-                                        }
+                                        },
+                                        onArchive: { onArchiveNote(note) },
+                                        onRestore: { onRestoreNote(note) },
+                                        onDeleteArchived: { onDeleteArchivedNote(note) }
                                     )
                                 }
                             }
@@ -250,24 +293,60 @@ struct NotesPanelView: View {
                 .padding(Brand.Space.s16)
             }
 
-            Divider()
-                .overlay(Brand.Colors.line)
+            if !isShowingArchived {
+                Divider()
+                    .overlay(Brand.Colors.line)
 
-            // Footer Bar: Check fixes + Send to Claude (ONE primary button in Film view) + Chevron Copy menu.
-            // The panel is 320 pt wide: with the count beside "Check Fixes" the full "Send to Claude"
-            // doesn't fit and used to wrap onto two lines, so the row falls back to a shorter title.
-            NotesFooterBar(
-                fixedCount: fixedCount,
-                pendingSendCount: pendingSendCount,
-                importedCount: importedCount,
-                copiedFeedback: copiedFeedback,
-                onCheckFixes: onCheckFixes,
-                onSendToClaude: onSendToClaude,
-                onCopyAsMessage: onCopyAsMessage
-            )
-            .padding(Brand.Space.s12)
+                // Footer Bar: Check fixes + Send to Claude (ONE primary button in Film view) + Chevron Copy menu.
+                // The panel is 320 pt wide: with the count beside "Check Fixes" the full "Send to Claude"
+                // doesn't fit and used to wrap onto two lines, so the row falls back to a shorter title.
+                NotesFooterBar(
+                    fixedCount: fixedCount,
+                    pendingSendCount: pendingSendCount,
+                    importedCount: importedCount,
+                    copiedFeedback: copiedFeedback,
+                    onCheckFixes: onCheckFixes,
+                    onSendToClaude: onSendToClaude,
+                    onCopyAsMessage: onCopyAsMessage
+                )
+                .padding(Brand.Space.s12)
+            }
         }
         .brandPanel(fill: Brand.Colors.surface)
+        .confirmationDialog(
+            "Archive \(archiveAllCount) finished notes?",
+            isPresented: $confirmingArchiveAll,
+            titleVisibility: .visible
+        ) {
+            Button("Archive Notes", action: onArchiveAllDone)
+        } message: {
+            Text("They leave the Notes panel and the timeline and stay with the film. Undo with ⌘Z.")
+        }
+    }
+
+    /// ⋯ beside the count: archive every finished note, or switch between the notes and the archive.
+    private var archiveMenu: some View {
+        Menu {
+            Button("Archive All Done Notes… (\(archiveAllCount))") {
+                confirmingArchiveAll = true
+            }
+            .disabled(archiveAllCount == 0)
+
+            Button(isShowingArchived ? "Show Notes" : "Show Archived (\(archivedNotes.count))") {
+                onToggleArchived()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 28, height: 28)
+        }
+        .menuStyle(.borderlessButton)
+        // The label is the ellipsis; the system's own menu arrow beside it would make two.
+        .menuIndicator(.hidden)
+        .frame(width: 30, height: 30)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .help("Archive and show archived notes")
+        .accessibilityLabel("Archive and show archived notes")
     }
 
     private func tabLabel(for tab: NoteFilterTab) -> String {
@@ -284,7 +363,8 @@ struct NotesPanelView: View {
     }
 
     private var emptyIconName: String {
-        switch filterTab {
+        if isShowingArchived { return "archivebox" }
+        return switch filterTab {
         case .open: "pencil.and.outline"
         case .fixed: "checkmark.circle"
         case .all: "note.text"
@@ -292,9 +372,14 @@ struct NotesPanelView: View {
     }
 
     private var emptyMessage: String {
-        switch filterTab {
+        if isShowingArchived {
+            return "No archived notes. Finished notes you archive from the Notes list show up here."
+        }
+        return switch filterTab {
         case .open:
             "Pause on a frame, draw, and press Return to add a note."
+        case .fixed where !archivedNotes.isEmpty:
+            "Nothing to check. Archived notes are under ⋯ → Show Archived."
         case .fixed:
             "Notes Claude has fixed show up here. Use Check Fixes to compare them before and after."
         case .all:
@@ -512,6 +597,12 @@ private struct NoteCardView: View {
     /// This draft is in the composer being changed.
     let isEditing: Bool
     let canEdit: Bool
+    /// A finished note: the card shows the archive button.
+    let canArchive: Bool
+    /// The card shows Reopen (and Approve on a fixed note).
+    let canReopen: Bool
+    /// The card is in the Archived view: Restore and Delete… instead of the note's own actions.
+    let archivedMode: Bool
     let isReopening: Bool
     @Binding var reopenReplyText: String
     let onSelect: () -> Void
@@ -522,6 +613,11 @@ private struct NoteCardView: View {
     let onBeginReopen: () -> Void
     let onCancelReopen: () -> Void
     let onCommitReopen: () -> Void
+    let onArchive: () -> Void
+    let onRestore: () -> Void
+    let onDeleteArchived: () -> Void
+
+    @State private var confirmingDelete = false
 
     /// Thumbnail files in order of preference: the annotated frame, the exact preview frame, then
     /// the shot thumbnail. `AsyncThumbnailImage` checks which exists off the main thread (P1).
@@ -562,7 +658,11 @@ private struct NoteCardView: View {
         } else {
             framePart = "f \(note.blendFrame)"
         }
-        return "\(shotName) · \(framePart) · \(timecode)"
+        let line = "\(shotName) · \(framePart) · \(timecode)"
+        if archivedMode, let archivedAt = note.archivedAt {
+            return line + " · archived \(archivedAt.formatted(Date.RelativeFormatStyle(presentation: .named)))"
+        }
+        return line
     }
 
     private var latestClaudeReply: NoteReply? {
@@ -586,8 +686,8 @@ private struct NoteCardView: View {
                         .font(Brand.Font.mono(10.5, weight: .medium))
                         .foregroundStyle(Brand.Colors.text2)
                         .lineLimit(1)
-                        // Room for the delete button that sits over the card's top-right corner.
-                        .padding(.trailing, (showsDeleteButton ? 20 : 0) + (canEdit ? 22 : 0))
+                        // Room for the buttons that sit over the card's top-right corner.
+                        .padding(.trailing, cornerButtonsWidth)
 
                     HStack(spacing: Brand.Space.s4) {
                         NoteStatusBadge(status: note.status)
@@ -706,7 +806,17 @@ private struct NoteCardView: View {
     }
 
     private var showsDeleteButton: Bool {
-        note.status == .draft && !note.isUnconfirmedImport
+        !archivedMode && note.status == .draft && !note.isUnconfirmedImport
+    }
+
+    private var showsArchiveButton: Bool {
+        canArchive && !archivedMode
+    }
+
+    /// Width of the edit, archive and delete buttons over the top-right corner (20 pt each, 2 apart).
+    private var cornerButtonsWidth: CGFloat {
+        let count = [canEdit, showsArchiveButton, showsDeleteButton].filter { $0 }.count
+        return count == 0 ? 0 : CGFloat(count * 20 + (count - 1) * 2)
     }
 
     /// What VoiceOver reads for the card's select button (A1).
@@ -759,12 +869,16 @@ private struct NoteCardView: View {
                 }
             }
 
-            if note.isUnconfirmedImport {
+            if note.isUnconfirmedImport && !archivedMode {
                 ImportedNoteControls(onConfirm: onConfirmImported, onRemove: onDelete)
             }
 
+            if archivedMode {
+                archivedActions
+            }
+
             // Inline Approve (fixed notes) / Reopen (fixed, noted and won't-fix notes, B18)
-            if note.canBeReopened {
+            if canReopen && !archivedMode {
                 if isReopening {
                     VStack(alignment: .leading, spacing: Brand.Space.s8) {
                         TextField("What still needs fixing?", text: $reopenReplyText)
@@ -831,6 +945,18 @@ private struct NoteCardView: View {
                     .help("Edit this draft: change its words, draw on its frame or set a range, then press Return")
                     .accessibilityLabel("Edit draft note")
                 }
+                if showsArchiveButton {
+                    Button(action: onArchive) {
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Brand.Colors.text2)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Archive this note. It stays with the film under ⋯ → Show Archived (undo with ⌘Z)")
+                    .accessibilityLabel("Archive note")
+                }
                 if showsDeleteButton {
                     Button(action: onDelete) {
                         Image(systemName: "trash")
@@ -849,6 +975,43 @@ private struct NoteCardView: View {
         }
         .contentShape(BrandChrome.rowShape())
         .onTapGesture(perform: onSelect)
+    }
+
+    /// Restore and Delete… on a card in the Archived view.
+    private var archivedActions: some View {
+        HStack(spacing: Brand.Space.s8) {
+            Button(action: onRestore) {
+                Label("Restore", systemImage: "arrow.uturn.backward")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+            .help("Put this note back in the Notes list (undo with ⌘Z)")
+
+            Button(role: .destructive) {
+                confirmingDelete = true
+            } label: {
+                Label("Delete…", systemImage: "trash")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(BrandChrome.Status.destructive)
+                    .lineLimit(1)
+            }
+            .buttonStyle(BrandCapsuleSecondaryButtonStyle())
+            .controlSize(.small)
+            .help("Delete this archived note for good")
+
+            Spacer()
+        }
+        .confirmationDialog(
+            "Delete this archived note?",
+            isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Note", role: .destructive, action: onDeleteArchived)
+        } message: {
+            Text("Its pictures go to the Trash. This can't be undone.")
+        }
     }
 }
 
