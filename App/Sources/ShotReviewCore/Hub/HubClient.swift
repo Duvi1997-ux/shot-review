@@ -187,6 +187,41 @@ public struct HubClient: Sendable {
         )
     }
 
+    public func archiveNotes(filmId: UUID, noteIds: [UUID]) async throws -> [Note] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/notes/archive",
+            body: ArchiveNotesRequest(noteIds: noteIds)
+        )
+    }
+
+    public func archiveDoneNotes(filmId: UUID) async throws -> [Note] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/notes/archive",
+            body: ArchiveNotesRequest(allDone: true)
+        )
+    }
+
+    public func unarchiveNotes(filmId: UUID, noteIds: [UUID]) async throws -> [Note] {
+        try await send(
+            method: "POST",
+            path: "/api/films/\(filmId.uuidString)/notes/unarchive",
+            body: UnarchiveNotesRequest(noteIds: noteIds)
+        )
+    }
+
+    public func archivedNotes(filmId: UUID) async throws -> [Note] {
+        try await send(method: "GET", path: "/api/films/\(filmId.uuidString)/notes/archived")
+    }
+
+    public func deleteArchivedNote(filmId: UUID, noteId: UUID) async throws {
+        _ = try await rawRequest(
+            method: "DELETE",
+            path: "/api/films/\(filmId.uuidString)/notes/archived/\(noteId.uuidString)"
+        )
+    }
+
     public func sendNotes(filmId: UUID) async throws -> SendNotesResponse {
         try await send(method: "POST", path: "/api/films/\(filmId.uuidString)/send")
     }

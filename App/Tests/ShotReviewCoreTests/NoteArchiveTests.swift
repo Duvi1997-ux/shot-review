@@ -287,6 +287,33 @@ struct NoteArchiveTests {
         try await f.hub.removeFilm(filmId: f.film.id)
         #expect(await f.hub.archivedNotes(for: f.film.id).isEmpty)
     }
+
+    @Test func restRoutesRoundTrip() async throws {
+        let f = try await ArchiveFixture.make()
+        defer { f.cleanup() }
+        let a = try await f.note("a", status: .fixed)
+        _ = try await f.hub.start()
+        let client = HubClient(paths: f.hub.paths)
+
+        let archived = try await client.archiveNotes(filmId: f.film.id, noteIds: [a.id])
+        #expect(archived.map(\.id) == [a.id])
+        #expect(try await client.archivedNotes(filmId: f.film.id).map(\.id) == [a.id])
+        #expect(try await client.getFilm(id: f.film.id).noteCounts["archived"] == 1)
+        await #expect(throws: HubClientError.self) {
+            try await client.updateNote(noteId: a.id, request: UpdateNoteRequest(status: .fixed, reply: "x"))
+        }
+
+        let restored = try await client.unarchiveNotes(filmId: f.film.id, noteIds: [a.id])
+        #expect(restored.map(\.id) == [a.id])
+        #expect(try await client.archivedNotes(filmId: f.film.id).isEmpty)
+        #expect(try await client.getFilm(id: f.film.id).noteCounts["archived"] == 0)
+
+        let again = try await client.archiveDoneNotes(filmId: f.film.id)
+        #expect(again.map(\.id) == [a.id])
+        try await client.deleteArchivedNote(filmId: f.film.id, noteId: a.id)
+        #expect(try await client.archivedNotes(filmId: f.film.id).isEmpty)
+        await f.hub.stop()
+    }
 }
 
 // MARK: - Fixtures

@@ -3880,6 +3880,7 @@ public actor HubService {
         for note in notes {
             counts[note.status.rawValue, default: 0] += 1
         }
+        counts["archived"] = archivedNotesByFilm[filmId]?.count ?? 0
         return counts
     }
 
@@ -4170,6 +4171,47 @@ public actor HubService {
                     : try decodeBody(ConfirmImportedNotesRequest.self, from: request.body)
                 let confirmed = try confirmImportedNotes(filmId: filmId, noteIds: body.noteIds)
                 return .json(value: confirmed)
+            }
+
+            if request.method == "POST", segments.count == 5, segments[0] == "api", segments[1] == "films",
+               segments[3] == "notes", segments[4] == "archive" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = try decodeBody(ArchiveNotesRequest.self, from: request.body)
+                let archived: [Note]
+                if body.allDone == true {
+                    archived = try archiveDoneNotes(filmId: filmId)
+                } else {
+                    archived = try archiveNotes(filmId: filmId, noteIds: body.noteIds ?? [])
+                }
+                return .json(value: archived)
+            }
+
+            if request.method == "POST", segments.count == 5, segments[0] == "api", segments[1] == "films",
+               segments[3] == "notes", segments[4] == "unarchive" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                let body = try decodeBody(UnarchiveNotesRequest.self, from: request.body)
+                return .json(value: try unarchiveNotes(filmId: filmId, noteIds: body.noteIds))
+            }
+
+            if request.method == "GET", segments.count == 5, segments[0] == "api", segments[1] == "films",
+               segments[3] == "notes", segments[4] == "archived" {
+                guard let filmId = UUID(uuidString: segments[2]) else {
+                    return .error(status: 400, message: "Invalid film UUID")
+                }
+                return .json(value: archivedNotes(for: filmId))
+            }
+
+            if request.method == "DELETE", segments.count == 6, segments[0] == "api", segments[1] == "films",
+               segments[3] == "notes", segments[4] == "archived" {
+                guard let filmId = UUID(uuidString: segments[2]), let noteId = UUID(uuidString: segments[5]) else {
+                    return .error(status: 400, message: "Invalid film or note UUID")
+                }
+                try deleteArchivedNote(filmId: filmId, noteId: noteId)
+                return .empty(status: 204)
             }
 
             if request.method == "PATCH", segments.count == 3, segments[0] == "api", segments[1] == "notes" {

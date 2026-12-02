@@ -45,6 +45,7 @@ When `shot_wait` delivers notes (or when reading notes with `shot_notes`):
    - Call `blender_save` to save Duvan's open `.blend` file.
    - Call `shot_preview` for the touched shots.
    - Call `shot_wait` again to wait for Duvan's next notes, answers, or approvals.
+8. Archived notes are Duvan's finished history. They never appear in `shot_notes` or `shot_wait`; `shot_film` only counts them (`archived`). Never try to update one: `shot_note_update` answers that the note is archived.
 
 ## Reviewing an exported film
 
