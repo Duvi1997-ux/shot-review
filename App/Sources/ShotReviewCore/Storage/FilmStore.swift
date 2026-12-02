@@ -84,12 +84,29 @@ public struct FilmStore: Sendable {
         try AtomicStore.encodeAndWriteAtomic(notes, to: url)
     }
 
-    public func loadArchivedNotes(mainBlendPath: String) -> [Note] {
+    public enum ArchivedNotesLoad: Sendable {
+        /// The archive's notes; empty when the file doesn't exist.
+        case notes([Note])
+        /// The file exists but can't be decoded.
+        case unreadable
+    }
+
+    public func loadArchivedNotesResult(mainBlendPath: String) -> ArchivedNotesLoad {
         let url = AppPaths.notesArchiveJSONURL(forMainBlendPath: mainBlendPath)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return []
+            return .notes([])
         }
-        return (try? AtomicStore.readJSON([Note].self, from: url)) ?? []
+        guard let notes = try? AtomicStore.readJSON([Note].self, from: url) else {
+            return .unreadable
+        }
+        return .notes(notes)
+    }
+
+    public func loadArchivedNotes(mainBlendPath: String) -> [Note] {
+        if case .notes(let notes) = loadArchivedNotesResult(mainBlendPath: mainBlendPath) {
+            return notes
+        }
+        return []
     }
 
     public func saveArchivedNotes(_ notes: [Note], mainBlendPath: String) throws {

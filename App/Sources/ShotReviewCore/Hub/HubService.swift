@@ -277,6 +277,7 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
     case shotNotFound(UUID)
     case shotIdentifierNotFound(String)
     case noteNotFound(UUID)
+    case noteArchived(UUID)
     case questionNotFound(UUID)
     case invalidBlendPath(String)
     case invalidSplitFrame(Int, Int, Int)
@@ -296,6 +297,8 @@ public enum HubServiceError: Error, LocalizedError, Sendable {
             "Shot not found: \(identifier)"
         case .noteNotFound(let id):
             "Note not found: \(id.uuidString)"
+        case .noteArchived:
+            "This note is archived; Duvan put it away."
         case .questionNotFound(let id):
             "Question not found: \(id.uuidString)"
         case .invalidBlendPath(let path):
@@ -338,6 +341,9 @@ public actor HubService {
     /// How long a delivery can still be put back in the inbox.
     static let requeueWindow: TimeInterval = 15 * 60
 
+    /// How long after a delivery Claude is assumed to still be holding its notes (they can't be archived).
+    static let heldByClaudeWindow: TimeInterval = 10 * 60
+
     nonisolated public let paths: AppPaths
     public let renderQueue: RenderQueue
     let store: FilmStore
@@ -367,6 +373,8 @@ public actor HubService {
     // These two are not private: `HubService+Versions.swift` reads and updates them.
     var films: [Film] = []
     var notesByFilm: [UUID: [Note]] = [:]
+    /// Notes Duvan put away, per film (`notes-archive.json`). Claude never sees them.
+    var archivedNotesByFilm: [UUID: [Note]] = [:]
     private var channelsByFilm: [UUID: ChannelState] = [:]
     private var settings: AppSettings = AppSettings()
     private var jobs: [RenderJob] = []
@@ -940,6 +948,118 @@ public actor HubService {
         notes.remove(at: index)
         notesByFilm[filmId] = notes
         try persistNotes(notes, film: film)
+        broadcast(.notesChanged(filmId: filmId))
+    }
+
+    // MARK: - Note archive
+
+    public func archivedNotes(for filmId: UUID) -> [Note] {
+        archivedNotesByFilm[filmId] ?? []
+    }
+
+    /// Ids of notes Claude was given recently (a delivery within `heldByClaudeWindow`), which he may still be working on.
+    public func heldNoteIds(for filmId: UUID) -> Set<UUID> {
+        let now = Date()
+        var held: Set<UUID> = []
+        for delivery in recentDeliveries.values where now.timeIntervalSince(delivery.deliveredAt) <= Self.heldByClaudeWindow {
+            held.formUnion(delivery.workingNoteIds)
+            held.formUnion(delivery.events.flatMap(\.noteIds))
+            held.formUnion(delivery.carriedWorking[filmId] ?? [])
+        }
+        return held
+    }
+
+    @discardableResult
+    public func archiveNotes(filmId: UUID, noteIds: [UUID]) throws -> [Note] {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let held = heldNoteIds(for: filmId)
+        let wanted = Set(noteIds)
+        var notes = notesByFilm[filmId] ?? []
+        let toArchive = notes.filter { wanted.contains($0.id) }
+        for note in toArchive where !note.canBeArchived(heldByClaude: held.contains(note.id)) {
+            throw HubServiceError.validationError("Only finished notes, or notes Claude isn't working on, can be archived.")
+        }
+        guard !toArchive.isEmpty else { return [] }
+
+        let now = Date()
+        let archivedIds = Set(toArchive.map(\.id))
+        let moved = toArchive.map { note -> Note in
+            var copy = note
+            copy.archivedAt = now
+            return copy
+        }
+        notes.removeAll { archivedIds.contains($0.id) }
+        var archive = archivedNotesByFilm[filmId] ?? []
+        archive.append(contentsOf: moved)
+        notesByFilm[filmId] = notes
+        archivedNotesByFilm[filmId] = archive
+        try persistNotes(notes, film: film)
+        try persistArchivedNotes(archive, film: film)
+        broadcast(.notesChanged(filmId: filmId))
+        return moved
+    }
+
+    @discardableResult
+    public func archiveDoneNotes(filmId: UUID) throws -> [Note] {
+        let ids = (notesByFilm[filmId] ?? []).filter { $0.status.isDone && !$0.isUnconfirmedImport }.map(\.id)
+        return try archiveNotes(filmId: filmId, noteIds: ids)
+    }
+
+    @discardableResult
+    public func unarchiveNotes(filmId: UUID, noteIds: [UUID]) throws -> [Note] {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        let wanted = Set(noteIds)
+        var archive = archivedNotesByFilm[filmId] ?? []
+        let found = archive.filter { wanted.contains($0.id) }
+        guard !found.isEmpty else { return [] }
+
+        let restored = found.map { note -> Note in
+            var copy = note
+            copy.archivedAt = nil
+            if copy.status.isStuckCandidate {
+                copy.status = .reopened
+                copy.shownOnFilmId = nil
+                copy.shownOnVideoFrame = nil
+            }
+            return copy
+        }
+        let restoredIds = Set(restored.map(\.id))
+        archive.removeAll { restoredIds.contains($0.id) }
+        var notes = notesByFilm[filmId] ?? []
+        notes.append(contentsOf: restored)
+        notes.sort { $0.createdAt < $1.createdAt }
+        notesByFilm[filmId] = notes
+        archivedNotesByFilm[filmId] = archive
+        try persistNotes(notes, film: film)
+        try persistArchivedNotes(archive, film: film)
+        broadcast(.notesChanged(filmId: filmId))
+        return restored
+    }
+
+    public func deleteArchivedNote(filmId: UUID, noteId: UUID) throws {
+        guard let film = films.first(where: { $0.id == filmId }) else {
+            throw HubServiceError.filmNotFound(filmId)
+        }
+        var archive = archivedNotesByFilm[filmId] ?? []
+        guard let index = archive.firstIndex(where: { $0.id == noteId }) else {
+            throw HubServiceError.noteNotFound(noteId)
+        }
+        archive.remove(at: index)
+        archivedNotesByFilm[filmId] = archive
+        try persistArchivedNotes(archive, film: film)
+
+        for url in [
+            AppPaths.noteCompositedPNGURL(forMainBlendPath: film.mainBlendPath, noteId: noteId),
+            AppPaths.noteCleanPNGURL(forMainBlendPath: film.mainBlendPath, noteId: noteId),
+        ] where FileManager.default.fileExists(atPath: url.path) {
+            do { try trashItem(url) } catch {
+                logger.log("Could not move \(url.lastPathComponent) to the Trash: \(error)", category: "hub")
+            }
+        }
         broadcast(.notesChanged(filmId: filmId))
     }
 
@@ -1537,7 +1657,7 @@ public actor HubService {
             }
             let notes = notesByFilm[filmId] ?? []
             guard let noteIndex = notes.firstIndex(where: { $0.id == noteId }) else {
-                throw HubServiceError.noteNotFound(noteId)
+                throw noteMissingError(noteId)
             }
             return (filmIndex, noteIndex)
         }
@@ -1548,7 +1668,14 @@ public actor HubService {
                 return (filmIndex, noteIndex)
             }
         }
-        throw HubServiceError.noteNotFound(noteId)
+        throw noteMissingError(noteId)
+    }
+
+    /// `.noteArchived` when the note is in some film's archive, else `.noteNotFound`.
+    private func noteMissingError(_ noteId: UUID) -> HubServiceError {
+        archivedNotesByFilm.values.contains { $0.contains { $0.id == noteId } }
+            ? .noteArchived(noteId)
+            : .noteNotFound(noteId)
     }
 
     private func resolveTouchedShotIds(
@@ -2752,6 +2879,7 @@ public actor HubService {
 
         films.remove(at: index)
         notesByFilm.removeValue(forKey: filmId)
+        archivedNotesByFilm.removeValue(forKey: filmId)
         channelsByFilm.removeValue(forKey: filmId)
         recentDeliveries = recentDeliveries.filter { $0.value.filmId != filmId }
         graceExpiryTasks.removeValue(forKey: filmId.uuidString)?.cancel()
@@ -3548,6 +3676,18 @@ public actor HubService {
         }
     }
 
+    /// Saves `notes-archive.json` and records its notes as saved on this Mac, like `persistNotes`.
+    func persistArchivedNotes(_ notes: [Note], film: Film) throws {
+        try store.saveArchivedNotes(notes, mainBlendPath: film.mainBlendPath)
+        var changed = false
+        for note in notes where trust.record(note) {
+            changed = true
+        }
+        if changed {
+            saveTrustQuietly()
+        }
+    }
+
     /// Makes a `film.json` read from disk safe to use (S1):
     /// - the film always lives where it was opened (`mainBlendPath`, `folder`), so a planted path
     ///   can't redirect where Shot Review saves;
@@ -3593,10 +3733,8 @@ public actor HubService {
     /// Loads a film's notes (flagging the ones not saved on this Mac as imported, and fixing
     /// fix revisions written by older builds) and its channel (empty for a foreign film).
     private func loadNotesAndChannel(for film: Film, foreign: Bool) {
-        var notes = store.loadNotes(mainBlendPath: film.mainBlendPath)
-        for idx in notes.indices {
-            notes[idx].imported = trust.trusts(notes[idx]) ? nil : true
-        }
+        let notes = flagImports(store.loadNotes(mainBlendPath: film.mainBlendPath))
+        archivedNotesByFilm[film.id] = flagImports(loadArchiveKeepingUnreadable(for: film))
         let migrated = migrateLegacyFixRevisions(notes, filmId: film.id)
         notesByFilm[film.id] = migrated
         if migrated != notes {
@@ -3610,6 +3748,36 @@ public actor HubService {
             try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
         } else {
             channelsByFilm[film.id] = store.loadChannel(mainBlendPath: film.mainBlendPath)
+        }
+    }
+
+    /// Marks notes this Mac didn't save as imported.
+    private func flagImports(_ notes: [Note]) -> [Note] {
+        var result = notes
+        for idx in result.indices {
+            result[idx].imported = trust.trusts(result[idx]) ? nil : true
+        }
+        return result
+    }
+
+    /// Reads the archive. A file that exists but can't be read is moved to `notes-archive.unreadable.json`
+    /// (so a later save can't overwrite it) and the archive starts empty.
+    private func loadArchiveKeepingUnreadable(for film: Film) -> [Note] {
+        switch store.loadArchivedNotesResult(mainBlendPath: film.mainBlendPath) {
+        case .notes(let notes):
+            return notes
+        case .unreadable:
+            let url = AppPaths.notesArchiveJSONURL(forMainBlendPath: film.mainBlendPath)
+            let aside = url.deletingLastPathComponent().appendingPathComponent("notes-archive.unreadable.json")
+            let fm = FileManager.default
+            try? fm.removeItem(at: aside)
+            do {
+                try fm.moveItem(at: url, to: aside)
+                logger.log("Could not read the note archive of '\(film.name)'; kept it as \(aside.lastPathComponent) and started an empty archive", category: "hub")
+            } catch {
+                logger.log("Could not read the note archive of '\(film.name)' and could not move it aside: \(error)", category: "hub")
+            }
+            return []
         }
     }
 
@@ -4121,7 +4289,7 @@ public actor HubService {
             return .error(status: 404, message: "Not found: \(request.method) \(request.path)")
         } catch let error as HubServiceError {
             switch error {
-            case .filmNotFound, .filmIdentifierNotFound, .shotNotFound, .shotIdentifierNotFound, .noteNotFound, .questionNotFound:
+            case .filmNotFound, .filmIdentifierNotFound, .shotNotFound, .shotIdentifierNotFound, .noteNotFound, .noteArchived, .questionNotFound:
                 return .error(status: 404, message: error.localizedDescription)
             case .invalidBlendPath, .invalidSplitFrame, .validationError, .invalidSettings:
                 return .error(status: 400, message: error.localizedDescription)
