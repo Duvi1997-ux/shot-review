@@ -28,6 +28,10 @@ enum AppFailure {
     case confirmImportedNotes
     case approveNote
     case reopenNote
+    case archiveNote
+    case archiveNotes
+    case restoreArchivedNote
+    case deleteArchivedNote
     case sendNotes
     case answerQuestion
     case changeShot
@@ -82,6 +86,14 @@ enum AppFailure {
             "The note wasn't approved. It's still marked Fixed, so you can try again."
         case .reopenNote:
             "The note wasn't reopened. It keeps its current status, and your reply wasn't sent."
+        case .archiveNote:
+            "The note wasn't archived. It's still in the list."
+        case .archiveNotes:
+            "The notes weren't all archived. Any that weren't are still in the list."
+        case .restoreArchivedNote:
+            "The note couldn't be restored. It's still in the archive."
+        case .deleteArchivedNote:
+            "The note wasn't deleted. It's still in the archive."
         case .sendNotes:
             "The notes weren't sent to Claude. They're still here, so you can send them again."
         case .answerQuestion:

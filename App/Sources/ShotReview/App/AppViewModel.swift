@@ -35,7 +35,17 @@ final class AppViewModel {
     var connectedBridges: [BridgeRegistration] = []
     var storageReports: [FilmStorageReport] = []
     var waitingOnFinalDescription: String?
-    var selection: SidebarDestination? = .library
+    var selection: SidebarDestination? = .library {
+        didSet {
+            if selection != oldValue { showingArchivedNotes = false }
+        }
+    }
+    /// Archived notes by film (the owner film of each note), loaded with the film's notes.
+    var archivedNotesByFilm: [UUID: [Note]] = [:]
+    /// Ids of notes Claude is working on right now, by film (they can't be archived or reopened).
+    var heldNoteIdsByFilm: [UUID: Set<UUID>] = [:]
+    /// The Notes panel shows the archive instead of the live notes.
+    var showingArchivedNotes = false
     var settings: AppSettings = AppSettings()
     var hubDiscovery: HubDiscovery?
     /// The render PC's last known state; nil until checked, or when this hub has no render PC lane.
@@ -201,6 +211,35 @@ final class AppViewModel {
         return note
     }
 
+    func archivedNotes(for filmId: UUID) -> [Note] {
+        archivedNotesByFilm[filmId] ?? []
+    }
+
+    /// The film a note lives on: its own version, or the older one a carried note was made on.
+    private func ownerFilmId(of noteId: UUID, shownOn filmId: UUID) -> UUID {
+        carriedNotesById(for: filmId)[noteId]?.ownerFilmId ?? filmId
+    }
+
+    /// Claude is working on this note right now, so it can't be archived or reopened.
+    func isHeldByClaude(_ note: Note, filmId: UUID) -> Bool {
+        heldNoteIdsByFilm[ownerFilmId(of: note.id, shownOn: filmId)]?.contains(note.id) ?? false
+    }
+
+    func canArchiveNote(_ note: Note, filmId: UUID) -> Bool {
+        note.canBeArchived(heldByClaude: isHeldByClaude(note, filmId: filmId))
+    }
+
+    func canReopenNote(_ note: Note, filmId: UUID) -> Bool {
+        note.canBeReopened(heldByClaude: isHeldByClaude(note, filmId: filmId))
+    }
+
+    /// Done notes in this film's Notes panel (its own plus carried ones), with the film each lives on.
+    func doneNotesShown(for filmId: UUID) -> [(ownerFilmId: UUID, noteId: UUID)] {
+        displayNotes(for: filmId)
+            .filter { $0.status.isDone && !$0.isUnconfirmedImport }
+            .map { (ownerFilmId(of: $0.id, shownOn: filmId), $0.id) }
+    }
+
     func channel(for filmId: UUID) -> ChannelState {
         channelsByFilm[filmId] ?? ChannelState()
     }
@@ -329,6 +368,8 @@ final class AppViewModel {
             let loadedNotes = await hub.getNotes(filmId: film.id)
             let loadedChannel = await hub.getChannel(filmId: film.id)
             notesByFilm[film.id] = loadedNotes
+            archivedNotesByFilm[film.id] = await hub.archivedNotes(for: film.id)
+            heldNoteIdsByFilm[film.id] = await hub.heldNoteIds(for: film.id)
             channelsByFilm[film.id] = loadedChannel
             carriedByFilm[film.id] = film.isVideo ? await hub.carriedNotes(for: film.id) : nil
             claudeStateByFilm[film.id] = await hub.claudeConnectionState(for: film.id)
@@ -426,6 +467,8 @@ final class AppViewModel {
                 guard let self else { return }
                 let updatedNotes = await self.hub.getNotes(filmId: filmId)
                 self.notesByFilm[filmId] = updatedNotes
+                self.archivedNotesByFilm[filmId] = await self.hub.archivedNotes(for: filmId)
+                self.heldNoteIdsByFilm[filmId] = await self.hub.heldNoteIds(for: filmId)
                 // The newest version of a chain shows this film's notes too ("from v1"): refresh what
                 // every video carries, since the newest one may be several versions away.
                 for film in self.films where film.isVideo {
@@ -452,6 +495,8 @@ final class AppViewModel {
                 guard let self else { return }
                 let updatedChannel = await self.hub.getChannel(filmId: filmId)
                 self.channelsByFilm[filmId] = updatedChannel
+                // A delivery just happened: which notes Claude holds may have changed.
+                self.heldNoteIdsByFilm[filmId] = await self.hub.heldNoteIds(for: filmId)
                 self.claudeStateByFilm[filmId] = await self.hub.claudeConnectionState(for: filmId)
 
                 let allQuestionIds = Set(updatedChannel.questions.map(\.id))
@@ -847,6 +892,144 @@ final class AppViewModel {
                 noteId: noteId,
                 request: UpdateNoteRequest(status: .approved)
             )
+        }
+    }
+
+    /// Approves each note in turn on the film it lives on. Stops at the first failure and says how
+    /// many went through.
+    func approveNotes(filmId: UUID, noteIds: [UUID]) {
+        let targets = noteIds.map { (ownerFilmId(of: $0, shownOn: filmId), $0) }
+        Task {
+            var approved = 0
+            for (ownerId, noteId) in targets {
+                do {
+                    _ = try await hub.updateNote(
+                        filmId: ownerId,
+                        noteId: noteId,
+                        request: UpdateNoteRequest(status: .approved)
+                    )
+                    approved += 1
+                } catch {
+                    let banner = AppFailure.approveNote.banner(error)
+                    self.errorBanner = AppErrorBanner(
+                        message: "Approved \(approved) of \(targets.count). \(banner.message)",
+                        detail: banner.detail
+                    )
+                    return
+                }
+            }
+        }
+    }
+
+    func archiveNote(filmId: UUID, noteId: UUID) {
+        let ownerId = ownerFilmId(of: noteId, shownOn: filmId)
+        if selectedNoteId == noteId { selectedNoteId = nil }
+        perform(.archiveNote) { [self] in
+            _ = try await hub.archiveNotes(filmId: ownerId, noteIds: [noteId])
+            registerUndoArchive([(ownerId, [noteId])], actionName: "Archive Note")
+        }
+    }
+
+    /// Archives every done note shown here, one hub call per film they live on, as one undo step.
+    func archiveAllDone(filmId: UUID) {
+        var idsByOwner: [UUID: [UUID]] = [:]
+        var owners: [UUID] = []
+        for (ownerId, noteId) in doneNotesShown(for: filmId) {
+            if idsByOwner[ownerId] == nil { owners.append(ownerId) }
+            idsByOwner[ownerId, default: []].append(noteId)
+        }
+        let groups = owners.map { (ownerFilmId: $0, noteIds: idsByOwner[$0] ?? []) }
+        guard !groups.isEmpty else { return }
+        if let selected = selectedNoteId, groups.contains(where: { $0.noteIds.contains(selected) }) {
+            selectedNoteId = nil
+        }
+        perform(.archiveNotes) { [self] in
+            var archivedGroups: [(ownerFilmId: UUID, noteIds: [UUID])] = []
+            defer {
+                if !archivedGroups.isEmpty {
+                    registerUndoArchive(archivedGroups, actionName: "Archive Notes")
+                }
+            }
+            for group in groups {
+                _ = try await hub.archiveNotes(filmId: group.ownerFilmId, noteIds: group.noteIds)
+                archivedGroups.append(group)
+            }
+        }
+    }
+
+    func restoreArchivedNotes(filmId: UUID, noteIds: [UUID]) {
+        perform(.restoreArchivedNote) { [self] in
+            _ = try await hub.unarchiveNotes(filmId: filmId, noteIds: noteIds)
+            registerUndoRestore(filmId: filmId, noteIds: noteIds)
+        }
+    }
+
+    func deleteArchivedNote(filmId: UUID, noteId: UUID) {
+        perform(.deleteArchivedNote) { [self] in
+            try await hub.deleteArchivedNote(filmId: filmId, noteId: noteId)
+        }
+    }
+
+    /// ⌘Z after archiving brings the notes back; redo archives them again.
+    private func registerUndoArchive(_ groups: [(ownerFilmId: UUID, noteIds: [UUID])], actionName: String) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.undoArchive(groups, actionName: actionName)
+            }
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    private func undoArchive(_ groups: [(ownerFilmId: UUID, noteIds: [UUID])], actionName: String) {
+        undoManager?.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.redoArchive(groups, actionName: actionName)
+            }
+        }
+        undoManager?.setActionName(actionName)
+        perform(.restoreArchivedNote) { [self] in
+            for group in groups {
+                _ = try await hub.unarchiveNotes(filmId: group.ownerFilmId, noteIds: group.noteIds)
+            }
+        }
+    }
+
+    private func redoArchive(_ groups: [(ownerFilmId: UUID, noteIds: [UUID])], actionName: String) {
+        undoManager?.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.undoArchive(groups, actionName: actionName)
+            }
+        }
+        undoManager?.setActionName(actionName)
+        perform(.archiveNotes) { [self] in
+            for group in groups {
+                _ = try await hub.archiveNotes(filmId: group.ownerFilmId, noteIds: group.noteIds)
+            }
+        }
+    }
+
+    /// ⌘Z after restoring from the archive puts the notes back in it; redo restores them again.
+    private func registerUndoRestore(filmId: UUID, noteIds: [UUID]) {
+        guard let undoManager else { return }
+        let name = noteIds.count == 1 ? "Restore Note" : "Restore Notes"
+        undoManager.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.undoRestore(filmId: filmId, noteIds: noteIds, actionName: name)
+            }
+        }
+        undoManager.setActionName(name)
+    }
+
+    private func undoRestore(filmId: UUID, noteIds: [UUID], actionName: String) {
+        undoManager?.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.restoreArchivedNotes(filmId: filmId, noteIds: noteIds)
+            }
+        }
+        undoManager?.setActionName(actionName)
+        perform(.archiveNotes) { [self] in
+            _ = try await hub.archiveNotes(filmId: filmId, noteIds: noteIds)
         }
     }
 
