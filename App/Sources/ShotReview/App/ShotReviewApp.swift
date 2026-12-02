@@ -270,9 +270,13 @@ private struct FilmDetailView: View {
         viewModel.displayNotes(for: film.id)
     }
 
-    /// "from v1" for the carried-over notes, by note id.
+    /// "from v1" for the carried-over notes, by note id; in the Archived view, for the archived notes
+    /// of older versions shown here.
     private var carriedBadges: [UUID: CarriedNoteBadge] {
-        viewModel.carriedNotesById(for: film.id).mapValues { carried in
+        let carriedById = viewModel.showingArchivedNotes
+            ? viewModel.archivedCarriedNotesById(for: film.id)
+            : viewModel.carriedNotesById(for: film.id)
+        return carriedById.mapValues { carried in
             CarriedNoteBadge(
                 fromLabel: carried.fromLabel,
                 ownerFilm: viewModel.films.first { $0.id == carried.ownerFilmId }
@@ -484,6 +488,34 @@ private struct FilmDetailView: View {
                     },
                     onCheckFixes: {
                         viewModel.showingCheckFixesSheet = true
+                    },
+                    archivedNotes: viewModel.archivedNotes(for: film.id),
+                    isShowingArchived: viewModel.showingArchivedNotes,
+                    canArchiveNote: { note in
+                        viewModel.canArchiveNote(note, filmId: film.id)
+                    },
+                    canReopenNote: { note in
+                        viewModel.canReopenNote(note, filmId: film.id)
+                    },
+                    archiveAllCount: viewModel.doneNotesShown(for: film.id).count,
+                    archiveAllRequested: viewModel.confirmArchiveAllRequested,
+                    onArchiveAllRequestHandled: {
+                        viewModel.confirmArchiveAllRequested = false
+                    },
+                    onArchiveNote: { note in
+                        viewModel.archiveNote(filmId: film.id, noteId: note.id)
+                    },
+                    onArchiveAllDone: {
+                        viewModel.archiveAllDone(filmId: film.id)
+                    },
+                    onToggleArchived: {
+                        viewModel.showingArchivedNotes.toggle()
+                    },
+                    onRestoreNote: { note in
+                        viewModel.restoreArchivedNotes(filmId: film.id, noteIds: [note.id])
+                    },
+                    onDeleteArchivedNote: { note in
+                        viewModel.deleteArchivedNote(filmId: film.id, noteId: note.id)
                     }
                 )
                 .frame(width: MainWindowLayout.notesPanelWidth)
@@ -669,6 +701,9 @@ private struct FilmDetailView: View {
                 activeJobs: viewModel.jobs,
                 onApprove: { note in
                     viewModel.approveNote(filmId: film.id, noteId: note.id)
+                },
+                onApproveAll: { notes in
+                    viewModel.approveNotes(filmId: film.id, noteIds: notes.map(\.id))
                 },
                 onReopen: { note, reply in
                     viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)

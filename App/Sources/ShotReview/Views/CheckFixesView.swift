@@ -36,6 +36,8 @@ struct CheckFixesView: View {
     let fixedNotes: [Note]
     let activeJobs: [RenderJob]
     let onApprove: (Note) -> Void
+    /// Approves every fixed note in the list at once (shown when there is more than one).
+    var onApproveAll: ([Note]) -> Void = { _ in }
     let onReopen: (Note, String) -> Void
     let onRenderPreview: (UUID) -> Void
     let onJumpToNote: (Note) -> Void
@@ -56,6 +58,7 @@ struct CheckFixesView: View {
     @State private var showDrawing: Bool = true
     @State private var wipePosition: CGFloat = 0.5
     @State private var isReopening: Bool = false
+    @State private var confirmingApproveAll: Bool = false
     @State private var reopenReplyText: String = ""
     @FocusState private var reopenFieldFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -692,6 +695,15 @@ struct CheckFixesView: View {
                 .transition(.opacity)
             } else {
                 HStack(spacing: Brand.Space.s12) {
+                    if fixedNotes.count > 1 {
+                        Button {
+                            confirmingApproveAll = true
+                        } label: {
+                            Label("Approve All", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(BrandGlassCapsuleButtonStyle())
+                    }
+
                     Button {
                         withAnimation(BrandMotion.panel(reduceMotion: reduceMotion)) {
                             isReopening = true
@@ -722,6 +734,16 @@ struct CheckFixesView: View {
                         }
                         .buttonStyle(BrandGlassCapsuleButtonStyle())
                     }
+                }
+                .confirmationDialog(
+                    "Approve all \(fixedNotes.count) fixed notes?",
+                    isPresented: $confirmingApproveAll
+                ) {
+                    Button("Approve All") {
+                        onApproveAll(fixedNotes)
+                        onDismiss()
+                    }
+                    Button("Cancel", role: .cancel) {}
                 }
             }
         }

@@ -202,6 +202,26 @@ struct ShotReviewCommands: Commands {
                 viewModel.isPresentingSheet
                     || (viewModel.selectedFilm.map { viewModel.fixedNotes(for: $0.id).isEmpty } ?? true)
             )
+
+            Divider()
+
+            // Same confirmation as the ⋯ item in the Notes panel: the panel opens it.
+            Button("Archive Done Notes…") {
+                openWindow(id: ShotReviewWindowID.main)
+                // The panel reads this with `initial: true` and always resets it, so it can't stay stuck.
+                viewModel.confirmArchiveAllRequested = true
+            }
+            .keyboardShortcut(.delete, modifiers: [.command, .option])
+            .disabled(
+                viewModel.isPresentingSheet
+                    || (viewModel.selectedFilm.map { viewModel.doneNotesShown(for: $0.id).isEmpty } ?? true)
+            )
+
+            Button(viewModel.showingArchivedNotes ? "Show Notes" : "Show Archived Notes") {
+                openWindow(id: ShotReviewWindowID.main)
+                viewModel.showingArchivedNotes.toggle()
+            }
+            .disabled(noFilm)
         }
     }
 

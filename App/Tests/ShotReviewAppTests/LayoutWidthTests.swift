@@ -228,3 +228,61 @@ struct RoomForWordsTests {
         #expect(oneLine < 40)
     }
 }
+
+// MARK: - Notes Panel Header
+
+/// The Notes panel with `noteCount` notes on a .blend film, `archivedCount` of them archived.
+@MainActor
+private func notesPanel(noteCount: Int, archiveAllCount: Int, archivedCount: Int, showingArchived: Bool) -> some View {
+    let film = makeBlendFilm()
+    let shot = film.shots[1]
+    let statuses: [NoteStatus] = [.draft, .sent, .fixed, .approved]
+    let notes = (0..<noteCount).map { index in
+        Note(
+            shotId: shot.id, blendFrame: 101 + index, filmFrame: 100 + index,
+            text: "Note \(index): move the lamp a little to the left.", status: statuses[index % statuses.count]
+        )
+    }
+    let archived = (0..<archivedCount).map { index in
+        Note(
+            shotId: shot.id, blendFrame: 101 + index, filmFrame: 100 + index,
+            text: "Archived \(index)", status: .approved, archivedAt: Date(timeIntervalSinceNow: -86_400)
+        )
+    }
+    return NotesPanelView(
+        film: film,
+        notes: notes,
+        pendingSendCount: 12,
+        channel: ChannelState(),
+        selectedNoteId: nil,
+        copiedFeedback: false,
+        onSelectNote: { _ in },
+        onDeleteNote: { _ in },
+        onApproveNote: { _ in },
+        onReopenNote: { _, _ in },
+        onConfirmImported: { _ in },
+        onAnswerQuestion: { _, _ in },
+        onSendToClaude: {},
+        onCopyAsMessage: {},
+        onCheckFixes: {},
+        archivedNotes: archived,
+        isShowingArchived: showingArchived,
+        canArchiveNote: { $0.status == .approved },
+        archiveAllCount: archiveAllCount
+    )
+}
+
+@MainActor
+@Suite("Notes panel header")
+struct NotesPanelHeaderTests {
+    @Test("The ⋯ menu beside the count doesn't widen the 320 pt Notes panel")
+    func notesPanelHeaderFitsAt320() {
+        let width = MainWindowLayout.notesPanelWidth
+        for showingArchived in [false, true] {
+            let panel = notesPanel(noteCount: 60, archiveAllCount: 52, archivedCount: 12, showingArchived: showingArchived)
+            let controller = NSHostingController(rootView: panel)
+            let fitting = controller.sizeThatFits(in: CGSize(width: width, height: 800))
+            #expect(fitting.width <= width, "showingArchived: \(showingArchived)")
+        }
+    }
+}

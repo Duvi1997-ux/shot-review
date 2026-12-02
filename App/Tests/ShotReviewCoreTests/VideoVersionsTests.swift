@@ -110,6 +110,18 @@ private func frameShown(_ image: CGImage) -> Int {
 
 @Suite("Video versions")
 struct VideoVersionsTests {
+    /// The "from vN" badge: the last `_v<N>` of the stem, even with a `_half` or `_phone` suffix after it.
+    @Test func labelFindsVersionBeforeSuffix() {
+        func film(_ stem: String) -> Film {
+            Film(name: stem, mainBlendPath: "/f/\(stem).mp4", folder: "/f", kind: .video)
+        }
+        #expect(VideoVersions.label(of: film("Voltik_test_v2")) == "v2")
+        #expect(VideoVersions.label(of: film("Voltik_ori_notes_prefinal_v005_half")) == "v005")
+        #expect(VideoVersions.label(of: film("Voltik_ori_notes_prefinal_v005_phone")) == "v005")
+        #expect(VideoVersions.label(of: film("Voltik_v1_cut_v3")) == "v3")
+        #expect(VideoVersions.label(of: film("Voltik_final")) == "Voltik_final")
+    }
+
     @Test func testPreviousLinksVersions() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()
@@ -400,22 +412,26 @@ struct VideoVersionsTests {
         #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.map(\.id) == [carried.id])
     }
 
-    @Test func testOnlyClosedNotesCanBeReopenedOnNewerVersion() async throws {
+    @Test func testOnlyClosedOrStuckNotesCanBeReopenedOnNewerVersion() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()
-        var refused: [UUID] = []
+        // Stuck notes (sent, working, question) Claude isn't holding reopen like closed ones do.
+        var stuck: [UUID] = []
         for status in [NoteStatus.sent, .working, .question] {
-            refused.append(try await f.note(v1, status: status).id)
+            stuck.append(try await f.note(v1, status: status).id)
         }
+        // A note already reopened can't be reopened again.
+        let reopened = try await f.note(v1, status: .reopened)
         let v2 = try await f.openV2().film
-        for id in refused {
-            await #expect(throws: HubServiceError.self) {
-                _ = try await f.hub.reopenCarriedNote(noteId: id, onFilmId: v2.id)
-            }
+        for id in stuck {
+            let note = try await f.hub.reopenCarriedNote(noteId: id, onFilmId: v2.id)
+            #expect(note.status == .reopened)
+            #expect(note.shownOnFilmId == v2.id)
         }
-        for id in refused {
-            #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == id }?.shownOnFilmId == nil)
+        await #expect(throws: HubServiceError.self) {
+            _ = try await f.hub.reopenCarriedNote(noteId: reopened.id, onFilmId: v2.id)
         }
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == reopened.id }?.shownOnFilmId == nil)
     }
 
     // MARK: Chains of three versions (I2)

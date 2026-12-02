@@ -34,6 +34,25 @@ public struct CreateNoteRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct ArchiveNotesRequest: Codable, Equatable, Sendable {
+    public var noteIds: [UUID]?
+    /// `true` archives every done note of the film (fixed, approved, noted or won't fix).
+    public var allDone: Bool?
+
+    public init(noteIds: [UUID]? = nil, allDone: Bool? = nil) {
+        self.noteIds = noteIds
+        self.allDone = allDone
+    }
+}
+
+public struct UnarchiveNotesRequest: Codable, Equatable, Sendable {
+    public var noteIds: [UUID]
+
+    public init(noteIds: [UUID]) {
+        self.noteIds = noteIds
+    }
+}
+
 public struct UpdateNoteRequest: Codable, Equatable, Sendable {
     public var text: String?
     public var drawing: [DrawingShape]?
