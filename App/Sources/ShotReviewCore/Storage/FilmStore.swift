@@ -87,7 +87,7 @@ public struct FilmStore: Sendable {
     public enum ArchivedNotesLoad: Sendable {
         /// The archive's notes; empty when the file doesn't exist.
         case notes([Note])
-        /// The file exists but can't be decoded.
+        /// The file exists but couldn't be read or decoded.
         case unreadable
     }
 

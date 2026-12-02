@@ -375,6 +375,8 @@ public actor HubService {
     var notesByFilm: [UUID: [Note]] = [:]
     /// Notes Duvan put away, per film (`notes-archive.json`). Claude never sees them.
     var archivedNotesByFilm: [UUID: [Note]] = [:]
+    /// Films whose archive file couldn't be read or moved aside: it is left alone, so archive changes are refused.
+    private var archiveLockedFilmIds: Set<UUID> = []
     private var channelsByFilm: [UUID: ChannelState] = [:]
     private var settings: AppSettings = AppSettings()
     private var jobs: [RenderJob] = []
@@ -974,6 +976,7 @@ public actor HubService {
         guard let film = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try requireWritableArchive(filmId)
         let held = heldNoteIds(for: filmId)
         let wanted = Set(noteIds)
         var notes = notesByFilm[filmId] ?? []
@@ -993,10 +996,25 @@ public actor HubService {
         notes.removeAll { archivedIds.contains($0.id) }
         var archive = archivedNotesByFilm[filmId] ?? []
         archive.append(contentsOf: moved)
+        // Archive first: if the second write fails the note exists twice, not nowhere.
+        try persistArchivedNotes(archive, film: film)
         notesByFilm[filmId] = notes
         archivedNotesByFilm[filmId] = archive
         try persistNotes(notes, film: film)
-        try persistArchivedNotes(archive, film: film)
+        // An archived note must not reach Claude through an event still waiting in the inbox.
+        var channel = channelsByFilm[filmId] ?? ChannelState()
+        let before = channel.inbox
+        channel.inbox = before.compactMap { event in
+            guard !Set(event.noteIds).isDisjoint(with: archivedIds) else { return event }
+            var copy = event
+            copy.noteIds.removeAll { archivedIds.contains($0) }
+            return copy.noteIds.isEmpty ? nil : copy
+        }
+        if channel.inbox != before {
+            channelsByFilm[filmId] = channel
+            try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+            broadcast(.channelChanged(filmId: filmId))
+        }
         broadcast(.notesChanged(filmId: filmId))
         return moved
     }
@@ -1012,6 +1030,7 @@ public actor HubService {
         guard let film = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try requireWritableArchive(filmId)
         let wanted = Set(noteIds)
         var archive = archivedNotesByFilm[filmId] ?? []
         let found = archive.filter { wanted.contains($0.id) }
@@ -1044,6 +1063,7 @@ public actor HubService {
         guard let film = films.first(where: { $0.id == filmId }) else {
             throw HubServiceError.filmNotFound(filmId)
         }
+        try requireWritableArchive(filmId)
         var archive = archivedNotesByFilm[filmId] ?? []
         guard let index = archive.firstIndex(where: { $0.id == noteId }) else {
             throw HubServiceError.noteNotFound(noteId)
@@ -2880,6 +2900,7 @@ public actor HubService {
         films.remove(at: index)
         notesByFilm.removeValue(forKey: filmId)
         archivedNotesByFilm.removeValue(forKey: filmId)
+        archiveLockedFilmIds.remove(filmId)
         channelsByFilm.removeValue(forKey: filmId)
         recentDeliveries = recentDeliveries.filter { $0.value.filmId != filmId }
         graceExpiryTasks.removeValue(forKey: filmId.uuidString)?.cancel()
@@ -3676,8 +3697,15 @@ public actor HubService {
         }
     }
 
+    private func requireWritableArchive(_ filmId: UUID) throws {
+        guard !archiveLockedFilmIds.contains(filmId) else {
+            throw HubServiceError.validationError("The archive file for this film couldn't be read or moved aside; nothing was changed.")
+        }
+    }
+
     /// Saves `notes-archive.json` and records its notes as saved on this Mac, like `persistNotes`.
     func persistArchivedNotes(_ notes: [Note], film: Film) throws {
+        try requireWritableArchive(film.id)
         try store.saveArchivedNotes(notes, mainBlendPath: film.mainBlendPath)
         var changed = false
         for note in notes where trust.record(note) {
@@ -3733,8 +3761,16 @@ public actor HubService {
     /// Loads a film's notes (flagging the ones not saved on this Mac as imported, and fixing
     /// fix revisions written by older builds) and its channel (empty for a foreign film).
     private func loadNotesAndChannel(for film: Film, foreign: Bool) {
-        let notes = flagImports(store.loadNotes(mainBlendPath: film.mainBlendPath))
-        archivedNotesByFilm[film.id] = flagImports(loadArchiveKeepingUnreadable(for: film))
+        var notes = flagImports(store.loadNotes(mainBlendPath: film.mainBlendPath))
+        let archive = flagImports(loadArchiveKeepingUnreadable(for: film))
+        archivedNotesByFilm[film.id] = archive
+        // A note in both files (an interrupted archive) lives only in the archive.
+        let archivedIds = Set(archive.map(\.id))
+        let live = notes.filter { !archivedIds.contains($0.id) }
+        if live.count != notes.count {
+            logger.log("Dropped \(notes.count - live.count) note(s) of '\(film.name)' from notes.json: they are already in the archive", category: "hub")
+            notes = live
+        }
         let migrated = migrateLegacyFixRevisions(notes, filmId: film.id)
         notesByFilm[film.id] = migrated
         if migrated != notes {
@@ -3768,13 +3804,20 @@ public actor HubService {
             return notes
         case .unreadable:
             let url = AppPaths.notesArchiveJSONURL(forMainBlendPath: film.mainBlendPath)
-            let aside = url.deletingLastPathComponent().appendingPathComponent("notes-archive.unreadable.json")
             let fm = FileManager.default
-            try? fm.removeItem(at: aside)
+            var aside = url.deletingLastPathComponent().appendingPathComponent("notes-archive.unreadable.json")
+            if fm.fileExists(atPath: aside.path) {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "yyyyMMdd-HHmmss"
+                aside = aside.deletingLastPathComponent()
+                    .appendingPathComponent("notes-archive.unreadable-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(4)).json")
+            }
             do {
                 try fm.moveItem(at: url, to: aside)
                 logger.log("Could not read the note archive of '\(film.name)'; kept it as \(aside.lastPathComponent) and started an empty archive", category: "hub")
             } catch {
+                archiveLockedFilmIds.insert(film.id)
                 logger.log("Could not read the note archive of '\(film.name)' and could not move it aside: \(error)", category: "hub")
             }
             return []

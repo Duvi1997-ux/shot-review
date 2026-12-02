@@ -66,8 +66,11 @@ struct NoteArchiveTests {
         let f = try await ArchiveFixture.make()
         defer { f.cleanup() }
         let draft = try await f.note("draft")
-        await #expect(throws: HubServiceError.self) {
+        do {
             try await f.hub.archiveNotes(filmId: f.film.id, noteIds: [draft.id])
+            Issue.record("Expected archiving a draft to fail")
+        } catch {
+            #expect(error.localizedDescription == "Only finished notes, or notes Claude isn't working on, can be archived.")
         }
         _ = try await f.hub.sendNotes(filmId: f.film.id)
         _ = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
@@ -232,6 +235,47 @@ struct NoteArchiveTests {
         try await f.hub.archiveNotes(filmId: film.id, noteIds: [note.id])
         #expect(FileManager.default.fileExists(atPath: url.path))
         #expect(try String(contentsOf: aside, encoding: .utf8) == "not json at all")
+
+        // A second unreadable file keeps both copies.
+        try Data("second bad file".utf8).write(to: url)
+        let hub2 = f.makeHub()
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        _ = try await hub2.openFilm(at: f.blend.path, focusUI: false)
+        let names = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+            .filter { $0.hasPrefix("notes-archive.unreadable") }
+        #expect(names.count == 2)
+        #expect(try String(contentsOf: aside, encoding: .utf8) == "not json at all")
+        let contents = try names.map { try String(contentsOf: url.deletingLastPathComponent().appendingPathComponent($0), encoding: .utf8) }
+        #expect(Set(contents) == ["not json at all", "second bad file"])
+    }
+
+    @Test func noteInBothFilesLivesOnlyInArchive() async throws {
+        let f = try await ArchiveFixture.make()
+        defer { f.cleanup() }
+        let fixed = try await f.note("a", status: .fixed)
+        let keep = try await f.note("keep")
+        // An interrupted archive: the note is in notes.json and in the archive.
+        var copy = fixed
+        copy.archivedAt = Date(timeIntervalSince1970: 1_000)
+        try FilmStore(paths: f.paths).saveArchivedNotes([copy], mainBlendPath: f.blend.path)
+        let hub2 = f.makeHub()
+        await hub2.loadStateWithoutHTTP(startRenderProcessing: false)
+        let film = try await hub2.openFilm(at: f.blend.path, focusUI: false)
+        #expect(await hub2.archivedNotes(for: film.id).map(\.id) == [fixed.id])
+        #expect(try await hub2.listNotes(filmId: film.id).map(\.id) == [keep.id])
+    }
+
+    @Test func archivedSentNoteIsNotDeliveredAfterRestore() async throws {
+        let f = try await ArchiveFixture.make()
+        defer { f.cleanup() }
+        let note = try await f.note("sent")
+        _ = try await f.hub.sendNotes(filmId: f.film.id)
+        try await f.hub.archiveNotes(filmId: f.film.id, noteIds: [note.id])
+        let restored = try await f.hub.unarchiveNotes(filmId: f.film.id, noteIds: [note.id])
+        #expect(restored.first?.status == .reopened)
+        let delivered = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        #expect(delivered.notes.isEmpty)
+        #expect(try await f.hub.listNotes(filmId: f.film.id).first?.status == .reopened)
     }
 
     @Test func removeFilmDropsArchive() async throws {
