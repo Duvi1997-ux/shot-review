@@ -698,6 +698,9 @@ private struct FilmDetailView: View {
                 onApprove: { note in
                     viewModel.approveNote(filmId: film.id, noteId: note.id)
                 },
+                onApproveAll: { notes in
+                    viewModel.approveNotes(filmId: film.id, noteIds: notes.map(\.id))
+                },
                 onReopen: { note, reply in
                     viewModel.reopenNote(filmId: film.id, noteId: note.id, reply: reply)
                 },
