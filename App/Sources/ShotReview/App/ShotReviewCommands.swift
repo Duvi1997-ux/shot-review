@@ -208,8 +208,7 @@ struct ShotReviewCommands: Commands {
             // Same confirmation as the ⋯ item in the Notes panel: the panel opens it.
             Button("Archive Done Notes…") {
                 openWindow(id: ShotReviewWindowID.main)
-                // False first, so a stale true still counts as a change.
-                viewModel.confirmArchiveAllRequested = false
+                // The panel reads this with `initial: true` and always resets it, so it can't stay stuck.
                 viewModel.confirmArchiveAllRequested = true
             }
             .keyboardShortcut(.delete, modifiers: [.command, .option])

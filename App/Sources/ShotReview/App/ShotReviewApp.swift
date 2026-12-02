@@ -270,9 +270,13 @@ private struct FilmDetailView: View {
         viewModel.displayNotes(for: film.id)
     }
 
-    /// "from v1" for the carried-over notes, by note id.
+    /// "from v1" for the carried-over notes, by note id; in the Archived view, for the archived notes
+    /// of older versions shown here.
     private var carriedBadges: [UUID: CarriedNoteBadge] {
-        viewModel.carriedNotesById(for: film.id).mapValues { carried in
+        let carriedById = viewModel.showingArchivedNotes
+            ? viewModel.archivedCarriedNotesById(for: film.id)
+            : viewModel.carriedNotesById(for: film.id)
+        return carriedById.mapValues { carried in
             CarriedNoteBadge(
                 fromLabel: carried.fromLabel,
                 ownerFilm: viewModel.films.first { $0.id == carried.ownerFilmId }

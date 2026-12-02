@@ -216,8 +216,42 @@ final class AppViewModel {
         return note
     }
 
+    /// The archive shown in this film's Notes panel: its own archived notes plus, on the newest version
+    /// of a video, those of its older versions (carried notes are archived on the film they live on),
+    /// each placed on this video's matching frame like a live carried note.
     func archivedNotes(for filmId: UUID) -> [Note] {
-        archivedNotesByFilm[filmId] ?? []
+        let own = archivedNotesByFilm[filmId] ?? []
+        let older = archivedFromOlderVersions(for: filmId)
+        guard !older.isEmpty, let film = films.first(where: { $0.id == filmId }) else { return own }
+        return own + older.map { Self.displayCopy(of: $0, on: film) }
+    }
+
+    /// Archived notes of the older versions shown on `filmId`, by note id (for the "from vN" badge and
+    /// to send restore and delete to the film each note lives on).
+    func archivedCarriedNotesById(for filmId: UUID) -> [UUID: CarriedNote] {
+        Dictionary(archivedFromOlderVersions(for: filmId).map { ($0.note.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Only the newest version of a video shows the older versions' archives, as with the live carry.
+    private func archivedFromOlderVersions(for filmId: UUID) -> [CarriedNote] {
+        guard let film = films.first(where: { $0.id == filmId }), film.isVideo,
+              !films.contains(where: { $0.id != filmId && $0.isVideo && $0.video?.previousFilmId == filmId })
+        else { return [] }
+        return VideoVersions.olderVersions(of: film, films: films).reversed().flatMap { owner -> [CarriedNote] in
+            let label = VideoVersions.label(of: owner)
+            return (archivedNotesByFilm[owner.id] ?? []).map { note in
+                let match = VideoVersions.match(for: note, in: film)
+                return CarriedNote(
+                    note: note, ownerFilmId: owner.id, displayVideoFrame: match.frame, fromLabel: label, matched: match.matched
+                )
+            }
+        }
+    }
+
+    /// The film an archived note shown on `filmId` lives on.
+    private func archivedOwnerFilmId(of noteId: UUID, shownOn filmId: UUID) -> UUID {
+        if archivedNotesByFilm[filmId]?.contains(where: { $0.id == noteId }) == true { return filmId }
+        return archivedCarriedNotesById(for: filmId)[noteId]?.ownerFilmId ?? filmId
     }
 
     /// The film a note lives on: its own version, or the older one a carried note was made on.
@@ -962,16 +996,35 @@ final class AppViewModel {
         }
     }
 
+    /// Restores archived notes shown on `filmId`, one hub call per film they live on, as one undo step.
     func restoreArchivedNotes(filmId: UUID, noteIds: [UUID]) {
+        var idsByOwner: [UUID: [UUID]] = [:]
+        var owners: [UUID] = []
+        for noteId in noteIds {
+            let ownerId = archivedOwnerFilmId(of: noteId, shownOn: filmId)
+            if idsByOwner[ownerId] == nil { owners.append(ownerId) }
+            idsByOwner[ownerId, default: []].append(noteId)
+        }
+        let groups = owners.map { (ownerFilmId: $0, noteIds: idsByOwner[$0] ?? []) }
+        guard !groups.isEmpty else { return }
         perform(.restoreArchivedNote) { [self] in
-            _ = try await hub.unarchiveNotes(filmId: filmId, noteIds: noteIds)
-            registerUndoRestore(filmId: filmId, noteIds: noteIds)
+            var restoredGroups: [(ownerFilmId: UUID, noteIds: [UUID])] = []
+            defer {
+                if !restoredGroups.isEmpty {
+                    registerUndoRestore(restoredGroups, actionName: noteIds.count == 1 ? "Restore Note" : "Restore Notes")
+                }
+            }
+            for group in groups {
+                _ = try await hub.unarchiveNotes(filmId: group.ownerFilmId, noteIds: group.noteIds)
+                restoredGroups.append(group)
+            }
         }
     }
 
     func deleteArchivedNote(filmId: UUID, noteId: UUID) {
+        let ownerId = archivedOwnerFilmId(of: noteId, shownOn: filmId)
         perform(.deleteArchivedNote) { [self] in
-            try await hub.deleteArchivedNote(filmId: filmId, noteId: noteId)
+            try await hub.deleteArchivedNote(filmId: ownerId, noteId: noteId)
         }
     }
 
@@ -1014,28 +1067,16 @@ final class AppViewModel {
         }
     }
 
-    /// ⌘Z after restoring from the archive puts the notes back in it; redo restores them again.
-    private func registerUndoRestore(filmId: UUID, noteIds: [UUID]) {
+    /// ⌘Z after restoring from the archive puts the notes back in it; redo restores them again. Undoing
+    /// a restore is archiving the same groups again, so it reuses the archive's redo/undo pair.
+    private func registerUndoRestore(_ groups: [(ownerFilmId: UUID, noteIds: [UUID])], actionName: String) {
         guard let undoManager else { return }
-        let name = noteIds.count == 1 ? "Restore Note" : "Restore Notes"
         undoManager.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.undoRestore(filmId: filmId, noteIds: noteIds, actionName: name)
+                self?.redoArchive(groups, actionName: actionName)
             }
         }
-        undoManager.setActionName(name)
-    }
-
-    private func undoRestore(filmId: UUID, noteIds: [UUID], actionName: String) {
-        undoManager?.registerUndo(withTarget: noteUndoTarget) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.restoreArchivedNotes(filmId: filmId, noteIds: noteIds)
-            }
-        }
-        undoManager?.setActionName(actionName)
-        perform(.archiveNotes) { [self] in
-            _ = try await hub.archiveNotes(filmId: filmId, noteIds: noteIds)
-        }
+        undoManager.setActionName(actionName)
     }
 
     func reopenNote(filmId: UUID, noteId: UUID, reply: String) {
