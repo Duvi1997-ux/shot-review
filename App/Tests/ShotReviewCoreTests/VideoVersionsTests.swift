@@ -400,22 +400,26 @@ struct VideoVersionsTests {
         #expect(try await f.hub.sendNotes(filmId: v1.id).sentNotes.map(\.id) == [carried.id])
     }
 
-    @Test func testOnlyClosedNotesCanBeReopenedOnNewerVersion() async throws {
+    @Test func testOnlyClosedOrStuckNotesCanBeReopenedOnNewerVersion() async throws {
         let f = try await VVFixture.make()
         let v1 = try await f.openV1()
-        var refused: [UUID] = []
+        // Stuck notes (sent, working, question) Claude isn't holding reopen like closed ones do.
+        var stuck: [UUID] = []
         for status in [NoteStatus.sent, .working, .question] {
-            refused.append(try await f.note(v1, status: status).id)
+            stuck.append(try await f.note(v1, status: status).id)
         }
+        // A note already reopened can't be reopened again.
+        let reopened = try await f.note(v1, status: .reopened)
         let v2 = try await f.openV2().film
-        for id in refused {
-            await #expect(throws: HubServiceError.self) {
-                _ = try await f.hub.reopenCarriedNote(noteId: id, onFilmId: v2.id)
-            }
+        for id in stuck {
+            let note = try await f.hub.reopenCarriedNote(noteId: id, onFilmId: v2.id)
+            #expect(note.status == .reopened)
+            #expect(note.shownOnFilmId == v2.id)
         }
-        for id in refused {
-            #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == id }?.shownOnFilmId == nil)
+        await #expect(throws: HubServiceError.self) {
+            _ = try await f.hub.reopenCarriedNote(noteId: reopened.id, onFilmId: v2.id)
         }
+        #expect(await f.hub.getNotes(filmId: v1.id).first { $0.id == reopened.id }?.shownOnFilmId == nil)
     }
 
     // MARK: Chains of three versions (I2)

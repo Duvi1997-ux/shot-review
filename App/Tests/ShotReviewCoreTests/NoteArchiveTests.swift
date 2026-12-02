@@ -278,6 +278,66 @@ struct NoteArchiveTests {
         #expect(try await f.hub.listNotes(filmId: f.film.id).first?.status == .reopened)
     }
 
+    @Test func staleInboxEventNeverDeliversRestoredOrReopenedNote() async throws {
+        let f = try await ArchiveFixture.make()
+        defer { f.cleanup() }
+        // (a) A delivered note is fixed and archived; the delivery is put back, so its event names the
+        // archived note again. Restoring it must not let Claude receive it.
+        let note = try await f.note("a")
+        _ = try await f.hub.sendNotes(filmId: f.film.id)
+        let first = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        let deliveryId = try #require(first.deliveryId)
+        _ = try await f.hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: .fixed, reply: "done"))
+        try await f.hub.archiveNotes(filmId: f.film.id, noteIds: [note.id])
+        #expect(await f.hub.requeueDelivery(id: deliveryId))
+        #expect(await f.hub.getChannel(filmId: f.film.id).inbox.contains { $0.noteIds.contains(note.id) })
+        _ = try await f.hub.unarchiveNotes(filmId: f.film.id, noteIds: [note.id])
+        #expect(await !f.hub.getChannel(filmId: f.film.id).inbox.contains { $0.noteIds.contains(note.id) })
+        let afterRestore = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        #expect(afterRestore.notes.isEmpty)
+
+        // (b) A note named by an event waiting in the inbox that Duvan has reopened is not delivered.
+        let other = try await f.note("b")
+        _ = try await f.hub.sendNotes(filmId: f.film.id)
+        let second = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        #expect(await f.hub.requeueDelivery(id: try #require(second.deliveryId)))
+        _ = try await f.hub.updateNote(noteId: other.id, request: UpdateNoteRequest(status: .reopened))
+        #expect(await f.hub.getChannel(filmId: f.film.id).inbox.contains { $0.noteIds.contains(other.id) })
+        let third = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        #expect(!third.notes.contains { $0.id == other.id })
+    }
+
+    @Test func approvalEventStillDeliversApprovedNote() async throws {
+        let f = try await ArchiveFixture.make()
+        defer { f.cleanup() }
+        let note = try await f.note("a", status: .fixed)
+        _ = try await f.hub.updateNote(noteId: note.id, request: UpdateNoteRequest(status: .approved))
+        let delivered = await f.hub.waitForEvents(filmId: f.film.id, seconds: 1)
+        #expect(delivered.events.contains { $0.kind == .noteApproved })
+        #expect(delivered.notes.map(\.id) == [note.id])
+    }
+
+    @Test func stuckCarriedNoteReopensOnNewerVersion() async throws {
+        let v = try await VersionsFixture.make()
+        defer { v.cleanup() }
+        // Sent but never delivered (Claude isn't holding it): stuck, carried to v2 with a Reopen button.
+        let stuck = try await v.hub.createNote(filmId: v.film1.id, shotId: v.shot.id, blendFrame: 3, filmFrame: 3, text: "stuck")
+        _ = try await v.hub.updateNote(noteId: stuck.id, request: UpdateNoteRequest(status: .sent))
+        #expect(await v.hub.carriedNotes(for: v.film2.id).map(\.note.id) == [stuck.id])
+        let reopened = try await v.hub.reopenCarriedNote(noteId: stuck.id, onFilmId: v.film2.id)
+        #expect(reopened.status == .reopened)
+        #expect(reopened.shownOnFilmId == v.film2.id)
+
+        // One Claude is holding still refuses.
+        let held = try await v.hub.createNote(filmId: v.film1.id, shotId: v.shot.id, blendFrame: 4, filmFrame: 4, text: "held")
+        _ = try await v.hub.sendNotes(filmId: v.film1.id)
+        _ = await v.hub.waitForEvents(filmId: v.film1.id, seconds: 1)
+        #expect(await v.hub.heldNoteIds(for: v.film1.id).contains(held.id))
+        await #expect(throws: HubServiceError.self) {
+            try await v.hub.reopenCarriedNote(noteId: held.id, onFilmId: v.film2.id)
+        }
+    }
+
     @Test func removeFilmDropsArchive() async throws {
         let f = try await ArchiveFixture.make()
         defer { f.cleanup() }
@@ -334,6 +394,43 @@ private final class TrashRecorder: @unchecked Sendable {
     private var stored: [URL] = []
     func add(_ url: URL) { lock.lock(); stored.append(url); lock.unlock() }
     var urls: [URL] { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+/// Two versions of a video (v2's `previous` is v1) sharing one .blend source.
+private struct VersionsFixture {
+    let root: URL
+    let hub: HubService
+    let film1: Film
+    let film2: Film
+    let shot: Shot
+
+    static func make() async throws -> VersionsFixture {
+        let root = VideoTestFixtures.testRoot("NoteArchiveVersions")
+        let films = root.appendingPathComponent("Films", isDirectory: true)
+        let dir1 = films.appendingPathComponent("test_v1", isDirectory: true)
+        let dir2 = films.appendingPathComponent("test_v2", isDirectory: true)
+        for dir in [dir1, dir2] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let v1 = dir1.appendingPathComponent("Voltik_test_v1.mov")
+        let v2 = dir2.appendingPathComponent("Voltik_test_v2.mov")
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 10), to: v1)
+        try FileManager.default.copyItem(at: try await VideoTestFixtures.MovieCache.shared.movie(frames: 10), to: v2)
+        let oner = films.appendingPathComponent("ONER_final.blend")
+        try Data().write(to: oner)
+        let hub = HubService(
+            paths: AppPaths(appSupportDir: root.appendingPathComponent("AppSupport", isDirectory: true)),
+            detector: ArchiveNoDetector(),
+            portRange: 0...0,
+            trashItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        await hub.loadStateWithoutHTTP(startRenderProcessing: false)
+        let segment = { VideoMapSegment(name: "ONER", videoStart: 1, videoEnd: 10, sources: [VideoMapSource(blend: oner.path, blendStart: 1)]) }
+        let film1 = try await hub.openVideo(at: v1.path, map: VideoMap(previous: nil, segments: [segment()])).film
+        let film2 = try await hub.openVideo(at: v2.path, map: VideoMap(previous: "../test_v1/Voltik_test_v1.mov", segments: [segment()])).film
+        let shot = try #require(film1.shots.first { $0.name == "ONER" })
+        return VersionsFixture(root: root, hub: hub, film1: film1, film2: film2, shot: shot)
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: root) }
 }
 
 private struct ArchiveFixture {

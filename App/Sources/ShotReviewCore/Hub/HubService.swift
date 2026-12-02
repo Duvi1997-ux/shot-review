@@ -1002,21 +1002,31 @@ public actor HubService {
         archivedNotesByFilm[filmId] = archive
         try persistNotes(notes, film: film)
         // An archived note must not reach Claude through an event still waiting in the inbox.
-        var channel = channelsByFilm[filmId] ?? ChannelState()
-        let before = channel.inbox
-        channel.inbox = before.compactMap { event in
-            guard !Set(event.noteIds).isDisjoint(with: archivedIds) else { return event }
-            var copy = event
-            copy.noteIds.removeAll { archivedIds.contains($0) }
-            return copy.noteIds.isEmpty ? nil : copy
-        }
-        if channel.inbox != before {
-            channelsByFilm[filmId] = channel
-            try? store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
-            broadcast(.channelChanged(filmId: filmId))
-        }
+        removeFromInbox(archivedIds, film: film)
         broadcast(.notesChanged(filmId: filmId))
         return moved
+    }
+
+    /// Drops these note ids from the events waiting in the film's inbox (and events left empty), so an
+    /// archived or restored note never reaches Claude through an old event. A failed channel write is
+    /// logged, not thrown: the archive change itself already happened.
+    private func removeFromInbox(_ noteIds: Set<UUID>, film: Film) {
+        var channel = channelsByFilm[film.id] ?? ChannelState()
+        let before = channel.inbox
+        channel.inbox = before.compactMap { event in
+            guard !Set(event.noteIds).isDisjoint(with: noteIds) else { return event }
+            var copy = event
+            copy.noteIds.removeAll { noteIds.contains($0) }
+            return copy.noteIds.isEmpty ? nil : copy
+        }
+        guard channel.inbox != before else { return }
+        channelsByFilm[film.id] = channel
+        do {
+            try store.saveChannel(channel, mainBlendPath: film.mainBlendPath)
+        } catch {
+            logger.log("Failed saving channel.json for '\(film.name)' after an archive change: \(error.localizedDescription)", category: "channel")
+        }
+        broadcast(.channelChanged(filmId: film.id))
     }
 
     @discardableResult
@@ -1055,6 +1065,9 @@ public actor HubService {
         archivedNotesByFilm[filmId] = archive
         try persistNotes(notes, film: film)
         try persistArchivedNotes(archive, film: film)
+        // A restored note goes out again only through a new Send, never through an event left over
+        // from before it was archived (e.g. one a requeued delivery put back).
+        removeFromInbox(restoredIds, film: film)
         broadcast(.notesChanged(filmId: filmId))
         return restored
     }
@@ -1452,7 +1465,11 @@ public actor HubService {
         }
 
         // Notes from another Mac's `.shotreview` folder reach Claude only after Duvan confirms them (S1).
-        let deliveredNotes = notes.filter { referencedNoteIds.contains($0.id) && $0.imported != true } + carriedDelivered
+        // Only notes that are out with Claude go: an old event can still name a note that was reopened,
+        // restored from the archive or answered since. An approval event still brings its approved note.
+        let approvedIds = Set(events.filter { $0.kind == .noteApproved }.flatMap(\.noteIds))
+        let deliveredNotes = (notes.filter { referencedNoteIds.contains($0.id) && $0.imported != true } + carriedDelivered)
+            .filter { $0.status == .sent || $0.status == .working || ($0.status == .approved && approvedIds.contains($0.id)) }
 
         var imagePaths: [String: CompositedNoteImages] = [:]
         if let film {

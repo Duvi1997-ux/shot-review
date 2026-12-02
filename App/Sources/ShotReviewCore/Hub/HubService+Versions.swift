@@ -91,8 +91,12 @@ extension HubService {
         guard let carried = carriedNotes(for: onFilmId).first(where: { $0.note.id == noteId }) else {
             throw HubServiceError.noteNotFound(noteId)
         }
-        guard carried.note.canBeReopened else {
-            throw HubServiceError.validationError("Only a fixed, noted or won't-fix note can be reopened.")
+        // A stuck note (sent, working, question) Claude isn't holding can be reopened too, as on its own version.
+        let held = heldNoteIds(for: carried.ownerFilmId).contains(noteId)
+        guard carried.note.canBeReopened(heldByClaude: held) else {
+            throw HubServiceError.validationError(
+                "Only a fixed, noted or won't-fix note, or a sent note Claude isn't working on, can be reopened."
+            )
         }
         var updated = try updateNote(
             filmId: carried.ownerFilmId,

@@ -36,7 +36,7 @@ public struct CreateNoteRequest: Codable, Equatable, Sendable {
 
 public struct ArchiveNotesRequest: Codable, Equatable, Sendable {
     public var noteIds: [UUID]?
-    /// `true` archives every fixed or noted note of the film.
+    /// `true` archives every done note of the film (fixed, approved, noted or won't fix).
     public var allDone: Bool?
 
     public init(noteIds: [UUID]? = nil, allDone: Bool? = nil) {
